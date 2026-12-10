@@ -23,10 +23,10 @@ for f in lib/*.sh lib/*/*.sh completions/*.sh scripts/*.sh container/*.sh tests/
 # 2. ShellCheck (any of these)
 shellcheck -x -S warning bin/* lib/*.sh lib/*/*.sh install.sh entrypoint.sh scripts/*.sh container/*.sh completions/*.sh tests/*.sh
 # …or without a local install (pinned image, same as CI's tool version):
-docker run --rm -v "$PWD:/mnt" -w /mnt koalaman/shellcheck:v0.10.0 -x -S warning bin/* lib/*.sh lib/*/*.sh install.sh entrypoint.sh scripts/*.sh container/*.sh
+docker run --rm -v "$PWD:/mnt" -w /mnt koalaman/shellcheck:v0.12.0 -x -S warning bin/* lib/*.sh lib/*/*.sh install.sh entrypoint.sh scripts/*.sh container/*.sh
 
 # 3. Dockerfile
-cat Dockerfile | docker run --rm -i hadolint/hadolint:v2.12.0 hadolint --config /dev/null -
+cat Dockerfile | docker run --rm -i hadolint/hadolint:v2.16.1 hadolint --config /dev/null -
 
 # 4. Guard + wrapper tests (Node.js 22.6+ for the extension test)
 for f in extensions/pi-security-guard/*.mjs container/*.mjs; do node --check "$f"; done

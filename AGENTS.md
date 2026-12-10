@@ -105,7 +105,7 @@ DRY_RUN=true pi-dockerized run                # Print the docker command
 bash -n bin/pi-dockerized install.sh entrypoint.sh
 for f in lib/*.sh lib/*/*.sh completions/*.sh scripts/*.sh container/*.sh tests/*.sh; do bash -n "$f"; done
 shellcheck -x -S warning bin/* lib/*.sh lib/*/*.sh install.sh entrypoint.sh scripts/*.sh container/*.sh completions/*.sh tests/*.sh
-cat Dockerfile | docker run --rm -i hadolint/hadolint:v2.12.0 hadolint -
+cat Dockerfile | docker run --rm -i hadolint/hadolint:v2.16.1 hadolint -
 for f in extensions/pi-security-guard/*.mjs container/*.mjs; do node --check "$f"; done
 node tests/security-guard.test.mjs
 node tests/guard-extension.test.mjs

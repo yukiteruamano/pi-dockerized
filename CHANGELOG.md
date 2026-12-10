@@ -30,6 +30,11 @@ Maintainers tag releases (`vX.Y.Z`); tags trigger the image workflow.
   cosign 2.x, so signatures stay verifiable by hosts with cosign 2.
 - The guard tests also run on Node 26 (LTS); the image stays on Node 24.
 
+### Docs
+
+- Lint images in the contributor commands: shellcheck v0.12.0 and
+  hadolint v2.16.1.
+
 ## 0.18.0 — guard 10
 
 ### Image
