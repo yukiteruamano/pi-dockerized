@@ -5,6 +5,22 @@ Notable changes per release. The wrapper version is `WRAPPER_VERSION` in
 `extensions/pi-security-guard/policy.mjs` (shown by `pi-dockerized version`).
 Maintainers tag releases (`vX.Y.Z`); tags trigger the image workflow.
 
+## Unreleased
+
+### Image
+
+- Pi 1.8.0 (from 1.6.0). No tool or parameter changes reach the guard. Pi
+  1.6.1 replaced `showCacheMissNotices` with `notices.*`: the baked settings
+  use the new keys (all off, as before) and `notices` is a host preference;
+  `showCacheMissNotices` stays accepted, Pi migrates it on load. Pi 1.7
+  dropped install telemetry (`enableInstallTelemetry`, `PI_TELEMETRY`); both
+  are still pinned off for images built with an older `--pi-version`. Pi 1.9.0
+  is left out until it has aged past the release-age window.
+- pnpm 12.27.0, uv 0.13.13 and yt-dlp 2026.12.6. The uv installer checksum is
+  repinned after review (only its version and binary checksums changed), and
+  so is the unversioned pnpm installer (upstream added loong64 and musl/arm64
+  checks; no new hosts or verification changes).
+
 ## 0.18.0 — guard 10
 
 ### Image

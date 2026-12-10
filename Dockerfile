@@ -17,14 +17,14 @@ SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 # together with their *_INSTALL_SHA256 (Renovate does not manage them).
 ARG NVM_VERSION=v0.41.0
 # renovate: datasource=npm depName=pnpm
-ARG PNPM_VERSION=12.23.0
+ARG PNPM_VERSION=12.27.0
 # uv release; override with --build-arg UV_VERSION=x.y.z
-ARG UV_VERSION=0.13.9
+ARG UV_VERSION=0.13.13
 # Node.js major installed through nvm (Pi requires >= 22.19). The minor/patch
 # floats inside the major so security fixes are picked up on rebuild.
 ARG NODE_VERSION=24
 # Pi CLI release; override with --build-arg PI_VERSION=x.y.z
-ARG PI_VERSION=v1.6.0
+ARG PI_VERSION=v1.8.0
 # qmd (on-device markdown search) release
 # renovate: datasource=npm depName=@tobilu/qmd
 ARG QMD_VERSION=2.9.0
@@ -33,12 +33,12 @@ ARG QMD_VERSION=2.9.0
 # both together). The pnpm installer is not versioned upstream: if it changes
 # the build stops here so the new script can be reviewed.
 ARG NVM_INSTALL_SHA256=045932fe05f0d4247c946f2ec0ec4026dbfd8ce88a5f67ea28d8ea833227f48b
-ARG UV_INSTALL_SHA256=ccc888115ac831bd9c30855c1d4abeae32fce679701d2aac8e72eb0beffb41c2
-ARG PNPM_INSTALL_SHA256=1bf54cf5560709ca7bd09e0676ffa6ce3ddd3db843258cbf74e67a72b783a846
+ARG UV_INSTALL_SHA256=6a1d7a83617dc91eaf8a991bc49a9995582d729805fb49eccc4706e9066c0f4d
+ARG PNPM_INSTALL_SHA256=853da9b9fadf7304e1dfa00a2d642f6311581c4a577fa7885e599c27efd18625
 # yt-dlp release (PyPI). Pinned so a rebuild never pulls an unreviewed release;
 # Renovate bumps it, which also keeps the extractors fresh.
 # renovate: datasource=pypi depName=yt-dlp
-ARG YT_DLP_VERSION=2026.11.23
+ARG YT_DLP_VERSION=2026.12.6
 # Fingerprint of the Docker apt repository's signing key (primary key). The key
 # is downloaded over TLS and only trusted when it matches.
 ARG DOCKER_GPG_FINGERPRINT=9DC858229FC7DD38854AE2D88D81803C0EBFCD88
@@ -189,7 +189,7 @@ RUN --mount=type=cache,target=/home/coder/.local/share/pnpm/store,uid=1000,gid=1
 
 # Install the Pi coding agent CLI globally with pnpm.
 # ARG PI_BUILD_TIME is only passed during 'update' to bust cache.
-# ARG PI_VERSION pins the release (default v1.6.0).
+# ARG PI_VERSION pins the release (default v1.8.0).
 ARG PI_BUILD_TIME=0
 RUN --mount=type=cache,target=/home/coder/.local/share/pnpm/store,uid=1000,gid=1000 \
     pnpm add -g @earendil-works/pi-coding-agent@"${PI_VERSION}" --allow-build=@earendil-works/pi-coding-agent && pi --version

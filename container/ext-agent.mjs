@@ -50,6 +50,9 @@ export const PREFERENCE_KEYS = [
   "$schema",
   "defaultThinkingLevel",
   "hideThinkingBlock",
+  "notices",
+  // Replaced by `notices` in Pi 1.6.1, which migrates it on load; kept so
+  // host files seeded before that still pass `check --host`.
   "showCacheMissNotices",
   "cacheWarming",
   "steeringMode",

@@ -99,6 +99,8 @@ build_common_docker_args() {
     DOCKER_COMMON_ARGS+=(-e "PI_DOCKERIZED_SETTINGS_SOURCE=$(settings_source)")
 
     # Install/update telemetry off by default (override with PI_TELEMETRY=1).
+    # Pi 1.7 dropped the telemetry; kept for images built with an older
+    # `update --pi-version`.
     DOCKER_COMMON_ARGS+=(-e "PI_TELEMETRY=${PI_TELEMETRY:-0}")
 
     # Security policy mode consumed by the baked security-guard extension

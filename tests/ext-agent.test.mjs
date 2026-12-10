@@ -174,6 +174,10 @@ for (const key of ["packages", "extensions", "skills", "prompts", "themes", "npm
   check(`host file may not set ${key}`, violations({ ...base, [key]: "x" }, base, { host: true }).length === 1);
 }
 check("host file may set a preference", violations({ ...base, theme: "dark" }, base, { host: true }).length === 0);
+// Pi 1.6.1 replaced showCacheMissNotices with notices.*; host files seeded
+// before that still carry the old key and must keep passing.
+check("host file may set notices", violations({ ...base, notices: { cacheMisses: true } }, base, { host: true }).length === 0);
+check("host file may keep the legacy showCacheMissNotices", violations({ ...base, showCacheMissNotices: false }, base, { host: true }).length === 0);
 check("host mode still pins the security keys", violations({ ...base, defaultProjectTrust: "always" }, base, { host: true }).length === 1);
 check("without --host, extra keys stay allowed (the packages file)", violations({ ...base, packages: ["npm:x"] }, base).length === 0);
 dir = fresh("host");
