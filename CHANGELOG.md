@@ -21,6 +21,15 @@ Maintainers tag releases (`vX.Y.Z`); tags trigger the image workflow.
   so is the unversioned pnpm installer (upstream added loong64 and musl/arm64
   checks; no new hosts or verification changes).
 
+### CI
+
+- Actions moved to their Node 24 releases (GitHub-hosted runners dropped
+  Node 20 on 2026-09-16): checkout v7.0.1, setup-node v7.2.0,
+  setup-buildx v4.4.1, build-push v7.4.0, setup-qemu v4.4.0, login v4.8.0,
+  gitleaks v3.0.0 and hadolint-action v3.5.0. cosign-installer v3.10.1 keeps
+  cosign 2.x, so signatures stay verifiable by hosts with cosign 2.
+- The guard tests also run on Node 26 (LTS); the image stays on Node 24.
+
 ## 0.18.0 — guard 10
 
 ### Image
