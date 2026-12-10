@@ -148,7 +148,7 @@ project session (`run`, `shell`) starts with a summary of what it can reach:
 
 ```text
 ℹ Project:    /home/me/src/app
-ℹ Container:  pi-app-150c1d9d (image 0.18.0, Pi 1.8.0, guard 10)
+ℹ Container:  pi-app-150c1d9d (image 0.18.1, Pi 1.8.0, guard 10)
 ℹ Profile:    default
 ℹ Sandbox:    network=host policy=balanced
 ℹ Git:        repo=yes read-only=on hardening=on ro-mounts=2 post-session-check=on
