@@ -156,6 +156,73 @@ const dir = installExtension("ext");
     { PI_DOCKERIZED_POLICY: "strict", PI_DOCKERIZED_ALLOWED_TOOLS: "mcp_fetch:example.com" },
   );
   check("strict scope is not a substring match", scopeInQuery.results?.[0]?.block === true);
+
+  const composioTool = "mcp__Composio__COMPOSIO_MULTI_EXECUTE_TOOL";
+  const gaScope = `${composioTool}:tool=GOOGLE_ANALYTICS_RUN_REPORT+tool=GOOGLE_ANALYTICS_GET_METADATA`;
+  const gaReport = {
+    tool: composioTool,
+    input: {
+      tools: [
+        {
+          tool_slug: "GOOGLE_ANALYTICS_RUN_REPORT",
+          arguments: { property: "properties/123" },
+        },
+      ],
+    },
+  };
+  const gaAllowed = runEvents(dir, [gaReport], {
+    PI_DOCKERIZED_POLICY: "strict",
+    PI_DOCKERIZED_ALLOWED_TOOLS: gaScope,
+  });
+  check("strict allows configured read-only Composio action", gaAllowed.results?.[0] === null);
+  const gaBalanced = runEvents(dir, [gaReport], {
+    PI_DOCKERIZED_POLICY: "balanced",
+    PI_DOCKERIZED_ALLOWED_TOOLS: gaScope,
+  });
+  check("balanced honors configured Composio action scope", gaBalanced.results?.[0] === null);
+  const gaWrite = runEvents(
+    dir,
+    [
+      {
+        tool: composioTool,
+        input: {
+          tools: [{ tool_slug: "GOOGLE_ANALYTICS_DELETE_PROPERTY", arguments: {} }],
+        },
+      },
+    ],
+    { PI_DOCKERIZED_POLICY: "strict", PI_DOCKERIZED_ALLOWED_TOOLS: gaScope },
+  );
+  check("strict blocks unlisted Composio action", gaWrite.results?.[0]?.block === true);
+  const proxy = runEvents(
+    dir,
+    [
+      {
+        tool: "mcp__Composio__COMPOSIO_PROXY_EXECUTE",
+        input: { method: "POST", endpoint: "/v1" },
+      },
+    ],
+    { PI_DOCKERIZED_POLICY: "strict", PI_DOCKERIZED_ALLOWED_TOOLS: gaScope },
+  );
+  check("strict keeps unrelated Composio executors denied", proxy.results?.[0]?.block === true);
+  const gaSecret = runEvents(
+    dir,
+    [
+      {
+        tool: composioTool,
+        input: {
+          tools: [
+            {
+              tool_slug: "GOOGLE_ANALYTICS_RUN_REPORT",
+              arguments: { query: "cat ~/.pi/agent/auth.json" },
+            },
+          ],
+        },
+      },
+    ],
+    { PI_DOCKERIZED_POLICY: "strict", PI_DOCKERIZED_ALLOWED_TOOLS: gaScope },
+  );
+  check("Composio action scope keeps secret backstops active", gaSecret.results?.[0]?.block === true);
+
   // Shell-like unknown tools get the backstops in every mode.
   const shellish = runEvents(
     dir,

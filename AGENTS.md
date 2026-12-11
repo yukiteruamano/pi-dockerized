@@ -217,12 +217,14 @@ stderr so command output stays pipeable. Color codes are plain variables
   `PI_DOCKERIZED_ALLOWED_TOOLS`, `PI_DOCKERIZED_GIT_HARDENING`,
   `PI_DOCKERIZED_ALLOW_FILE`, `PI_DOCKERIZED_AUDIT_FILE`).
 - `build_git_readonly_args` / `git_watch_start` / `git_watch_report`
-  (`git-protect.sh`) — `setting.git_hardening` (default on, forced for
-  `--untrusted`): nested repositories (`GIT_SCAN_DEPTH`, `GIT_MOUNT_MAX`,
-  `node_modules` skipped) and in-project gitfile/symlink targets are mounted
-  read-only like the project's `.git`; `launch_session` reports Git hooks and
-  risky config changed during the session (by ctime, statically: git is never
-  run on the project). The guard refuses destructive git (`gitDestructive`).
+  (`git-protect.sh`) — `setting.git_readonly` (default on; forced on for
+  `--untrusted`) controls the project's `.git`/`.gitmodules` read-only mounts.
+  When it is false, those read-only mounts are omitted and normal Git writes can
+  work if the active filesystem mount is writable. `setting.git_hardening`
+  (default on; forced for `--untrusted`) adds nested Git-metadata mounts only
+  while read-only mode is on, reports hook/risky config changes by ctime, and
+  keeps destructive-Git checks active when read-only mode is off. Unsafe
+  `git config` writes remain limited to the safe-key allow-list in every mode.
 - `print_session_header` (`session.sh`) / `print_session_exposure`
   (`prompts.sh`) — the startup summary of `run` and `shell`, printed after
   `prepare_session` so its setup messages come first. One line per aspect
@@ -378,12 +380,16 @@ reports unknown settings, invalid values and stray lines with their line number.
   evaluates, `backstops.mjs` holds the deny-lists, `shell.mjs` de-obfuscates,
   `selftest.mjs` is the fail-closed boot check run by `entrypoint.sh`); bump
   `GUARD_VERSION` in `policy.mjs` when behavior changes (CI enforces it).
-- Writes are allowed only inside the project directory and `/tmp/pi`, and never
-  to anything under a `.git` path component or `.gitmodules` (Git on the host
-  executes `.git/config`, hooks, `commondir`, submodule configs, …); `git
-  config` writes are limited to a harmless allow-list (`backstops.mjs`). The
-  structural layer is `build_git_readonly_args` (`.git`/`.gitmodules` mounted
-  read-only, `setting.git_readonly`); the guard rules are defense in depth.
+- File tools and shell redirects never write to a `.git` path component or
+  `.gitmodules`, even when `setting.git_readonly=false`; unsafe `git config`
+  writes are also blocked (`backstops.mjs`). Normal Git CLI operations that
+  update metadata (such as `add`, `commit`, `stash`, `fetch` and `tag`) must not
+  be refused solely because they write under `.git` when the effective
+  `setting.git_readonly=false` and the active mount is writable. With
+  `git_hardening=true`, `clean -f`, `reset --hard` and force/mirror/delete
+  pushes remain blocked; ordinary pushes still require user approval. Never
+  directly edit `.git/config` or `.git/hooks`; `--untrusted` forces read-only
+  mode on.
 - Prefer a policy mode, `config allow edit` (host `allow.json`) or
   `policies/allow-patterns.json` over editing the vendored `policies/*.json`;
   refresh the vendored files with `scripts/refresh-policies.sh`.
@@ -410,8 +416,8 @@ Host paths are relative to the profile directory (`profiles/<name>/`).
 | `home/.cache/qmd/` | `/home/coder/.cache/qmd/` | rw | qmd index and models |
 | `home/.pi-lens/` | `/home/coder/.pi-lens/` | rw | pi-lens state |
 | `~/.claude/skills/`, `~/.agents/skills/` | idem | ro | Compat skills (never the whole directories) |
-| `$PROJECT_DIR/.git`, `.gitmodules` | idem | **ro** | Git metadata (`setting.git_readonly`, default on) |
-| Nested `.git`/`.gitmodules`, in-project gitdir and symlink targets | idem | **ro** | `setting.git_hardening` (default on, with `git_readonly`) |
+| `$PROJECT_DIR/.git`, `.gitmodules` | idem | **ro by default; rw when `setting.git_readonly=false`** | Git metadata; normal Git writes need a writable effective mount |
+| Nested `.git`/`.gitmodules`, in-project gitdir and symlink targets | idem | **ro only when both settings are on** | `setting.git_hardening` (default on, with `git_readonly`) |
 | `~/.composio/` | idem | rw | Composio CLI (custom mount) |
 | `/var/run/docker.sock` | idem | rw (opt-in) | Docker socket |
 | `home/.gnupg-sessions/<pid>/` | `/home/coder/.gnupg/` | rw (opt-in) | This session's mirrored public GnuPG material (removed when it ends) |

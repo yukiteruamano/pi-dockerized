@@ -5,6 +5,15 @@ Notable changes per release. The wrapper version is `WRAPPER_VERSION` in
 `extensions/pi-security-guard/policy.mjs` (shown by `pi-dockerized version`).
 Maintainers tag releases (`vX.Y.Z`); tags trigger the image workflow.
 
+## Unreleased — guard 11
+
+### Security
+
+- `setting.allowed_tools` can scope Composio's multi-execute tool to exact action
+  slugs (`tool=...`), so strict sessions can use selected read-only app tools
+  without allowing every action behind the generic executor. Explicit action
+  scopes also constrain that executor in balanced mode; standard scans remain on.
+
 ## 0.18.1 — guard 10
 
 ### Image

@@ -411,9 +411,14 @@ patterns:
 
 `strict` also refuses tools the guard does not model (MCP tools, other
 extensions) unless they are listed in `setting.allowed_tools`; in `balanced`
-their values are scanned with the vendored patterns. The `balanced` exclusions
-live in `extensions/pi-security-guard/balanced-excluded.json`, grouped with the
-reason for each.
+their values are scanned with the vendored patterns. For Composio's generic
+multi-execute tool, `name:tool=SLUG+tool=SLUG` restricts every batched app action
+to exact tool slugs; this explicit action scope is honored in balanced too.
+Arguments remain subject to the same policy and built-in backstops. See
+[`docs/config-reference.md`](docs/config-reference.md) for a read-only Google
+Analytics example. The `balanced` exclusions live in
+`extensions/pi-security-guard/balanced-excluded.json`, grouped with the reason
+for each.
 
 Behavior worth knowing:
 

@@ -1059,8 +1059,69 @@ check("normalizeShell folds bare $IFS", normalizeShell("cat$IFS.env") === "cat .
   check(
     "allowedScope parses entries",
     JSON.stringify(allowedScope(["a", "b:x+y"], "b")) === '["x","y"]' &&
+      JSON.stringify(allowedScope(["b", "b:x+y"], "b")) === '["x","y"]' &&
+      allowedScope(["b:x", "b"], "b") === "*" &&
       allowedScope(["a"], "z") === null &&
       allowedScope(["a:"], "a") === "*",
+  );
+}
+
+// Composio's generic executor is constrained by its inner action slugs.
+{
+  const tool = "mcp__Composio__COMPOSIO_MULTI_EXECUTE_TOOL";
+  const allowedTools = [
+    tool,
+    `${tool}:tool=GOOGLE_ANALYTICS_RUN_REPORT+tool=GOOGLE_ANALYTICS_GET_METADATA`,
+  ];
+  const execute = (slugs, options = {}) =>
+    evaluateToolCall({
+      tool: options.tool ?? tool,
+      input: { tools: slugs.map((tool_slug) => ({ tool_slug, arguments: {} })) },
+      cwd: PROJECT,
+      unsafePatterns: [],
+      injectionPatterns: [],
+      allowPatterns: [],
+      unknownTools: options.unknownTools ?? "deny",
+      allowedTools: options.allowedTools ?? allowedTools,
+    });
+  check(
+    "Composio action scope allows a read-only GA report",
+    execute(["GOOGLE_ANALYTICS_RUN_REPORT"]) === undefined,
+  );
+  check(
+    "Composio action scope allows multiple listed reads",
+    execute(["GOOGLE_ANALYTICS_RUN_REPORT", "GOOGLE_ANALYTICS_GET_METADATA"]) === undefined,
+  );
+  check(
+    "Composio action scope blocks an unlisted action",
+    execute(["GOOGLE_ANALYTICS_DELETE_PROPERTY"])?.rule === "backstop/unknown-tool-scope",
+  );
+  check(
+    "Composio action scope blocks a mixed batch",
+    execute(["GOOGLE_ANALYTICS_RUN_REPORT", "GOOGLE_ANALYTICS_DELETE_PROPERTY"])?.rule ===
+      "backstop/unknown-tool-scope",
+  );
+  check("Composio action scope blocks malformed input", evaluateToolCall({
+    tool,
+    input: { tools: [{ arguments: {} }] },
+    cwd: PROJECT,
+    unsafePatterns: [],
+    injectionPatterns: [],
+    allowPatterns: [],
+    unknownTools: "deny",
+    allowedTools,
+  })?.rule === "backstop/unknown-tool-scope");
+  check(
+    "action scope rejects non-Composio executor tools",
+    execute(["GOOGLE_ANALYTICS_RUN_REPORT"], {
+      tool: "mcp_fetch",
+      allowedTools: ["mcp_fetch:tool=GOOGLE_ANALYTICS_RUN_REPORT"],
+    })?.rule === "backstop/unknown-tool-scope",
+  );
+  check(
+    "Composio action scope also applies in balanced",
+    execute(["GOOGLE_ANALYTICS_DELETE_PROPERTY"], { unknownTools: "scan" })?.rule ===
+      "backstop/unknown-tool-scope",
   );
 }
 

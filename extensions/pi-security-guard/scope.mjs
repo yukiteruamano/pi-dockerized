@@ -1,8 +1,7 @@
 // pi-dockerized security guard — strict-mode tool scopes.
 //
-// `setting.allowed_tools` entries (`name:scope+scope`) restrict a tool this
-// policy does not model to URLs (by host and path) and absolute paths (by
-// prefix). Pure, no I/O; policy.mjs re-exports the public functions.
+// `setting.allowed_tools` URL/path scopes are checked here; policy.mjs also
+// handles `tool=SLUG` scopes for Composio's multi-execute tool. Pure, no I/O.
 
 /** Lexically normalize a path (resolve `.`/`..`/duplicate slashes). */
 export function normalizeLexical(p) {
@@ -23,24 +22,26 @@ export function normalizeLexical(p) {
 /**
  * Scope entries in `allowedTools` for one unknown tool. Entries are `name`
  * (or `name:*`, same thing: the tool is allowed, its values still scanned)
- * or `name:scope1+scope2` (allowed only inside a scope, see inScope).
- * Plain names keep working exactly as before. Returns null when the
- * tool is not listed, "*" for unrestricted, or the scope array (last scoped
- * entry wins, but a later unrestricted entry still overrides it).
+ * or `name:scope1+scope2` (checked by inScope). Composio action scopes are
+ * interpreted by policy.mjs. Plain names keep working exactly as before.
+ * Returns null when the tool is not listed, "*" for unrestricted, or the scope
+ * array; the last matching entry wins.
  */
 export function allowedScope(allowedTools, tool) {
   let scoped = null;
   for (const raw of allowedTools) {
     const entry = String(raw).trim();
-    if (entry === tool) return "*";
+    if (entry === tool) {
+      scoped = "*";
+      continue;
+    }
     if (entry.startsWith(tool + ":")) {
       const scopes = entry
         .slice(tool.length + 1)
         .split("+")
         .map((s) => s.trim())
         .filter(Boolean);
-      if (scopes.length === 0 || scopes.includes("*")) return "*";
-      scoped = scopes;
+      scoped = scopes.length === 0 || scopes.includes("*") ? "*" : scopes;
     }
   }
   return scoped;

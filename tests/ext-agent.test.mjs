@@ -161,11 +161,24 @@ check("check fails on a missing file", run(["check", join(dir, "nope.json")]).st
 check("check fails closed without the baked reference", run(["check", baseFile], { PI_DOCKERIZED_BASE_SETTINGS: join(dir, "nope.json") }).status === 1);
 
 // The reference override only works in test mode: a session cannot point it elsewhere.
-const live = spawnSync(process.execPath, [script, "check", baseFile], {
+const bakedPath = "/usr/local/lib/pi-dockerized/settings.base.json";
+const bakedTarget = existsSync(bakedPath) ? bakedPath : baseFile;
+const live = spawnSync(process.execPath, [script, "check", bakedTarget], {
   encoding: "utf8",
-  env: { ...process.env, PI_DOCKERIZED_TEST: "", PI_DOCKERIZED_BASE_SETTINGS: baseFile },
+  env: {
+    ...process.env,
+    PI_DOCKERIZED_TEST: "",
+    PI_DOCKERIZED_BASE_SETTINGS: join(root, "override.json"),
+  },
 });
-check("the baked reference path is not overridable outside test mode", live.status === 1 && /usr\/local\/lib/.test(live.stderr), live.stderr);
+const overrideIgnored = existsSync(bakedPath)
+  ? live.status === 0
+  : live.status === 1 && live.stderr.includes(bakedPath);
+check(
+  "the baked reference path is not overridable outside test mode",
+  overrideIgnored,
+  live.stderr,
+);
 
 // --- host settings (check --host): preferences only -------------------------------------------------
 check("the baked settings are a valid host file", run(["check", baseFile, "--host"]).status === 0);

@@ -26,6 +26,12 @@ Session behavior:
   non-interactive prompts). `exec` returns Pi's exit code.
 - `Blocked by ... (pi-policy/...)` → `pi-dockerized audit --explain` names the
   rule, its reason, and the exact allow/session-flag to proceed.
-- `tool ... is not allowed in strict mode` → add it to `setting.allowed_tools`
-  (`name` or `name:scope+scope`); see `docs/config-reference.md`.
+- `tool ... is not allowed in strict mode` → get the exact Pi tool name from
+  `pi-dockerized audit --explain` and add that name to `setting.allowed_tools`;
+  the Composio app/server label is not enough. Allowlisted calls still pass the
+  pattern and built-in safety checks; see `docs/config-reference.md`.
+- `backstop/unknown-tool-scope` on Composio multi-execute → make sure every
+  `tools[].tool_slug` in the batch is listed as `tool=SLUG` under the exact Pi
+  tool name. Other Composio executors remain denied in strict unless separately
+  allowed.
 - `stop --all` refuses → pass `--yes` (scripts must opt in).

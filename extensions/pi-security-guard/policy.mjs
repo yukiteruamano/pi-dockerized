@@ -48,7 +48,7 @@ export {
 
 // Bump when guard behavior changes. Single source of truth: the wrapper's
 // `version`/`doctor` read it from the image through selftest.mjs.
-export const GUARD_VERSION = 10;
+export const GUARD_VERSION = 11;
 
 // Longest value evaluated. Several vendored and backstop patterns scan with
 // `[^\n|;&]*`, which is quadratic on long lines. Beyond the cap the call is
@@ -94,7 +94,10 @@ const loadBalancedExcluded = () => {
 // `strict` keeps them all. Grouped with reasons in balanced-excluded.json.
 export const BALANCED_EXCLUDED_IDS = loadBalancedExcluded();
 
-/** Read one JSON rule array from a file URL; `warn(message)` reports problems. */
+/**
+ * Read one JSON rule array from a file URL; `warn(message)` reports problems.
+ * @param {(message: string) => void} warn
+ */
 export function loadRuleFile(url, warn = () => {}) {
   const name = url.pathname.replace(/.*\//, "");
   try {
@@ -126,6 +129,7 @@ export function cachedRegExp(pattern, flags) {
   }
   return re;
 }
+/** @param {(rule: unknown) => void} onSkip */
 export function compile(rules, onSkip = () => {}) {
   return rules
     .map((rule) => {
@@ -508,6 +512,69 @@ function hardLinked(path) {
   }
 }
 
+// Composio multiplexes many app actions through one MCP tool; scope each call by its exact slug.
+const isComposioExecutor = (tool) =>
+  typeof tool === "string" &&
+  (tool === "COMPOSIO_MULTI_EXECUTE_TOOL" ||
+    tool.endsWith("__COMPOSIO_MULTI_EXECUTE_TOOL"));
+const COMPOSIO_ACTION_SCOPE = /^tool=([A-Za-z0-9_-]+)$/;
+
+function composioToolCalls(tool, input) {
+  if (!isComposioExecutor(tool)) return null;
+  const calls =
+    input && typeof input === "object" && !Array.isArray(input) ? input.tools : null;
+  if (!Array.isArray(calls) || calls.length === 0) return null;
+  return calls.every(
+    (call) =>
+      call &&
+      typeof call === "object" &&
+      !Array.isArray(call) &&
+      typeof call.tool_slug === "string" &&
+      /^[A-Za-z0-9_-]+$/.test(call.tool_slug),
+  )
+    ? calls
+    : null;
+}
+
+function composioActionScopeMatches(tool, input, scopes) {
+  const actionScopes = scopes.filter((scope) => scope.startsWith("tool="));
+  if (actionScopes.length === 0) return undefined;
+  if (
+    actionScopes.length !== scopes.length ||
+    actionScopes.some((scope) => !COMPOSIO_ACTION_SCOPE.test(scope))
+  ) {
+    return false;
+  }
+  const calls = composioToolCalls(tool, input);
+  if (!calls) return false;
+  const allowedSlugs = new Set(actionScopes.map((scope) => scope.slice("tool=".length)));
+  return calls.every((call) => allowedSlugs.has(call.tool_slug));
+}
+
+function unknownToolBlock(tool, input, strings, unknownTools, allowedTools) {
+  if (KNOWN_TOOLS.has(tool)) return undefined;
+  const scope = allowedScope(allowedTools, tool);
+  if (scope === null) {
+    return unknownTools === "deny"
+      ? blocked(
+          `Blocked by pi-dockerized security policy: tool "${tool}" is not allowed in strict mode (list it in setting.allowed_tools)`,
+          "backstop/unknown-tool",
+        )
+      : undefined;
+  }
+  if (scope === "*") return undefined;
+  const actionScope = composioActionScopeMatches(tool, input, scope);
+  const outsideScope =
+    actionScope === false ||
+    (actionScope === undefined && unknownTools === "deny" && !inScope(scope, strings));
+  return outsideScope
+    ? blocked(
+        `Blocked by pi-dockerized security policy: tool "${tool}" is outside its configured scope (setting.allowed_tools)`,
+        "backstop/unknown-tool-scope",
+      )
+    : undefined;
+}
+
 /**
  * Evaluate one Pi tool call against the security policy.
  * Returns `{ block: true, reason, rule }` to block, or `undefined` to allow.
@@ -515,13 +582,15 @@ function hardLinked(path) {
  * `unknownTools` decides what happens to tools this policy does not model
  * (MCP tools, other extensions): "scan" runs the vendored patterns over their
  * values, "deny" also refuses any tool not listed in `allowedTools` (see
- * allowedScope: `name` allows the tool, `name:scope+scope` restricts it to
- * inputs inside a scope, see inScope). Unknown tools always get the shell
- * backstops over every value: an MCP or package tool may well run commands.
+ * allowedScope: `name` allows the tool, `name:scope+scope` restricts URL/path
+ * values, and `name:tool=SLUG+tool=SLUG` restricts Composio multi-execute calls
+ * to listed action slugs. Unknown tools always get the shell backstops over
+ * every value: an MCP or package tool may well run commands.
  * @param {{
  *   tool: string, input: unknown, cwd: string,
  *   unsafePatterns: any[], injectionPatterns: any[], allowPatterns: any[],
  *   unknownTools?: "scan" | "deny", allowedTools?: Iterable<string>,
+ *   gitHardening?: boolean,
  * }} args
  */
 export function evaluateToolCall({
@@ -543,21 +612,8 @@ export function evaluateToolCall({
   // Shell-like: the shell tools and anything unknown (`Bash`, `run_command`).
   const shellLike = SHELL_TOOLS.has(tool) || !known;
 
-  if (!known && unknownTools === "deny") {
-    const scope = allowedScope(allowedTools, tool);
-    if (scope === null) {
-      return blocked(
-        `Blocked by pi-dockerized security policy: tool "${tool}" is not allowed in strict mode (list it in setting.allowed_tools)`,
-        "backstop/unknown-tool",
-      );
-    }
-    if (scope !== "*" && !inScope(scope, rawStrings)) {
-      return blocked(
-        `Blocked by pi-dockerized security policy: tool "${tool}" is outside its allowed scope in strict mode (setting.allowed_tools)`,
-        "backstop/unknown-tool-scope",
-      );
-    }
-  }
+  const toolBlock = unknownToolBlock(tool, obj, rawStrings, unknownTools, allowedTools);
+  if (toolBlock) return toolBlock;
 
   // Cap each value first: one huge field (e.g. edit oldText under an unknown
   // schema, where every string is evaluated) must not reach the quadratic
