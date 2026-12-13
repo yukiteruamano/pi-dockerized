@@ -40,7 +40,9 @@ cleanup() {
     rm -rf "$work"
 }
 trap cleanup EXIT
-unset PI_DOCKERIZED_TEST PI_GUARD_SYSTEM_DIR
+# Never see a real system install (/opt/pi-guard) on this machine: the user
+# mode tests point the system dir at a path that does not exist.
+export PI_DOCKERIZED_TEST=1 PI_GUARD_SYSTEM_DIR="$work/no-system/pi-guard"
 
 export HOME="$work/home"
 unset XDG_DATA_HOME XDG_CONFIG_HOME PI_CODING_AGENT_DIR
@@ -125,6 +127,17 @@ printf 'mount.ro=~/.ssh\n' >>"$HOME/.config/pi-guard/config"
 mkdir -p "$HOME/.ssh"
 expect "protected mounts are refused" 2 run_guarded --check
 sed -i '/^mount.ro=~\/.ssh/d' "$HOME/.config/pi-guard/config"
+# A default mount that resolves to a protected place (a toolbox ~/.gitconfig
+# linked to the host's) is skipped, not fatal; the same path in config is.
+mkdir -p "$HOME/.ssh"
+printf '[user]\n\tname = x\n' >"$HOME/.ssh/gitconfig"
+ln -s "$HOME/.ssh/gitconfig" "$HOME/.gitconfig"
+out=$(run_guarded --check 2>&1) || fail "a protected default mount does not stop the launch ($out)"
+grep -q 'default mount ~/.gitconfig skipped' <<<"$out" || fail "a skipped default mount is reported"
+printf 'mount.ro=~/.gitconfig\n' >>"$HOME/.config/pi-guard/config"
+expect "a protected configured mount is refused" 2 run_guarded --check
+sed -i '/^mount.ro=~\/.gitconfig/d' "$HOME/.config/pi-guard/config"
+rm -f "$HOME/.gitconfig"
 printf 'agent.rw=settings.json\n' >>"$HOME/.config/pi-guard/config"
 expect "agent.rw cannot open settings.json" 2 run_guarded --check
 sed -i '/^agent.rw=settings.json/d' "$HOME/.config/pi-guard/config"

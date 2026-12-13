@@ -149,6 +149,11 @@ ENV_PASS=(TERM COLORTERM LANG LC_ALL LC_CTYPE TZ NO_COLOR)
 MOUNT_RO=("~/.local/bin" "~/.gitconfig")
 # shellcheck disable=SC2088 # expanded by expand_tilde
 MOUNT_RW=("~/.npm" "~/.pi-lens")
+# The defaults above are conveniences: one that resolves to a protected place
+# (a toolbox ~/.gitconfig linked to the host's) is skipped with a warning.
+# Mounts from auto.conf or config that do are an error.
+DEFAULT_RO_COUNT=${#MOUNT_RO[@]}
+DEFAULT_RW_COUNT=${#MOUNT_RW[@]}
 AGENT_RW=()
 HIDE=()
 
@@ -567,19 +572,29 @@ build_bwrap_args() {
     fi
 
     # Extra home content, read-only then read-write.
-    local src
-    for src in "${MOUNT_RO[@]}"; do
-        src=$(expand_tilde "$src")
+    local src i
+    for i in "${!MOUNT_RO[@]}"; do
+        src=$(expand_tilde "${MOUNT_RO[$i]}")
         [ -e "$src" ] || continue
         src=$(canonical "$src")
-        protected_source "$src" && die "$E_CONFIG" "mount.ro '$src' is a protected location"
+        if protected_source "$src"; then
+            [ "$i" -lt "$DEFAULT_RO_COUNT" ] ||
+                die "$E_CONFIG" "mount.ro '$src' is a protected location"
+            warn "default mount ${MOUNT_RO[$i]} skipped: it resolves to a protected location ($src)"
+            continue
+        fi
         ro_bind "$src"
     done
-    for src in "${MOUNT_RW[@]}"; do
-        src=$(expand_tilde "$src")
+    for i in "${!MOUNT_RW[@]}"; do
+        src=$(expand_tilde "${MOUNT_RW[$i]}")
         [ -e "$src" ] || continue
         src=$(canonical "$src")
-        protected_source "$src" && die "$E_CONFIG" "mount.rw '$src' is a protected location"
+        if protected_source "$src"; then
+            [ "$i" -lt "$DEFAULT_RW_COUNT" ] ||
+                die "$E_CONFIG" "mount.rw '$src' is a protected location"
+            warn "default mount ${MOUNT_RW[$i]} skipped: it resolves to a protected location ($src)"
+            continue
+        fi
         rw_bind "$src"
     done
     # The host allow rules, read-only, where the guard is told to read them.
