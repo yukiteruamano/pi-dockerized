@@ -418,7 +418,11 @@ if [ "$DRY_RUN" = true ]; then
     ok) info "settings.json: holds the security keys" ;;
     create) info "settings.json: missing; would be created with the security keys" ;;
     fix)
-        info "settings.json: needs --enforce-settings:"
+        if [ "$ENFORCE_SETTINGS" = true ]; then
+            info "settings.json: would be fixed (backup in settings.json.bak):"
+        else
+            info "settings.json: needs --enforce-settings:"
+        fi
         node "$SHARE_DIR/ext-agent.mjs" --base "$SHARE_DIR/settings.base.json" \
             check "$AGENT_DIR/settings.json" 2>&1 | sed 's/^/    /' || true
         ;;
