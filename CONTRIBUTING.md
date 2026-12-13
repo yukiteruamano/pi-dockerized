@@ -26,6 +26,7 @@ node tests/security-guard.test.mjs
 node tests/guard-extension.test.mjs
 node tests/ext-agent.test.mjs
 bash tests/pi-guarded.test.sh       # skips without usable bwrap
+gitleaks git --no-banner --redact . && gitleaks dir --no-banner --redact .   # no secrets
 ```
 
 ## Style

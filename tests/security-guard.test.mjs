@@ -812,9 +812,9 @@ check("shellVariants keeps the original", shellVariants("ls")[0] === "ls" && she
 
 // Audit redaction never leaks credential-looking values.
 for (const [input, secret] of [
-  ["API_KEY=abcdef123456 run", "abcdef123456"],
+  ["API_KEY=abcdef123456 run", "abcdef123456"], // gitleaks:allow (fake value)
   ['export TOKEN="s3cr3t value"', "s3cr3t"],
-  ["curl -H 'Authorization: Bearer abc.def.ghi' x", "abc.def.ghi"],
+  ["curl -H 'Authorization: Bearer abc.def.ghi' x", "abc.def.ghi"], // gitleaks:allow (fake value)
   ["use sk-ant-1234567890abcdef", "1234567890abcdef"],
 ]) {
   check(`redact hides ${secret}`, !redact(input).includes(secret), redact(input));

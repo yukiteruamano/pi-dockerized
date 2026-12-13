@@ -50,6 +50,27 @@ step.
   and sandbox, user and system mode; skips without usable bwrap).
 - `README.md`, `SECURITY.md`, `CONTRIBUTING.md`, `CHANGELOG.md`.
 
+## Secrets: gitleaks
+
+> **No secret, token or `.env` value ever enters Git.** gitleaks guards it:
+> `.github/workflows/security.yml` scans the new commits of every push and
+> pull request and the full history weekly, and fails on any finding. Run it
+> locally before every commit (it is installed in the toolbox):
+>
+> ```bash
+> gitleaks git --no-banner --redact .   # every commit
+> gitleaks dir --no-banner --redact .   # the working tree, before committing
+> ```
+>
+> - Never commit `.env*` (except `.env.example`), `~/.config/pi-guard/env`,
+>   `auth.json`, `mcp-auth.json`, `*.pem`, `*.key`, tokens or credentials;
+>   provider keys travel only through the env file or `env.pass` (by name).
+> - A finding is a real leak until proven otherwise: rotate the secret and
+>   rewrite the history; do not just silence it.
+> - Fake values in tests are the only exception: mark the line with a
+>   `gitleaks:allow` comment, and list a historical finding's fingerprint in
+>   `.gitleaksignore` with the reason.
+
 ## Build / Test / Lint Commands
 
 ```bash
@@ -66,11 +87,13 @@ node tests/security-guard.test.mjs
 node tests/guard-extension.test.mjs
 node tests/ext-agent.test.mjs
 bash tests/pi-guarded.test.sh
+gitleaks git --no-banner --redact . && gitleaks dir --no-banner --redact .
 ```
 
 CI (`.github/workflows/ci.yml`) runs `bash -n`, ShellCheck, the guard tests
 (Node 22, 24, 26), the install/sandbox test and, on pull requests and pushes
-to master, the GUARD_VERSION-increase check. `security.yml` runs gitleaks.
+to master, the GUARD_VERSION-increase check. `security.yml` runs gitleaks
+(see "Secrets: gitleaks" above).
 Actions are pinned by commit SHA. `shellcheck` is not installed in the
 toolbox: use `uvx --from shellcheck-py shellcheck`.
 
@@ -125,6 +148,7 @@ loader/runtime keys.
   `~/.local/share/containers`, `/run/host` or `/run/user`.
 - File tools and shell redirects never write to a `.git` component or
   `.gitmodules`; unsafe `git config` writes stay blocked in every mode.
-- Never commit `.env`, `auth.json`, `*.pem`, `*.key` or credentials.
+- Never commit `.env`, `auth.json`, `*.pem`, `*.key` or credentials; gitleaks
+  must pass locally and in CI (see "Secrets: gitleaks").
 - Prefer a policy mode or `~/.config/pi-guard/allow.json` over editing the
   vendored `policies/*.json`; refresh those with `scripts/refresh-policies.sh`.

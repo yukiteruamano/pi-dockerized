@@ -1,0 +1,6 @@
+# Findings gitleaks may ignore (fingerprint per line). Only fake values from
+# tests belong here; the current tree marks them inline with gitleaks:allow.
+# Audit-redaction fixtures in tests/security-guard.test.mjs (fake API key and
+# bearer token), as first committed:
+d79c779389793dc08b881301e477a59ed12343eb:tests/security-guard.test.mjs:curl-auth-header:460
+d79c779389793dc08b881301e477a59ed12343eb:tests/security-guard.test.mjs:generic-api-key:458
