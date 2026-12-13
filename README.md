@@ -27,7 +27,7 @@ Two layers, both installed by `install.sh`:
 
 ```
 install.sh              installer (user side; --system adds the root step)
-install-system.sh       the only root step: copies a checked stage to /etc/pi-guard
+install-system.sh       the only root step: copies a checked stage to /opt/pi-guard
 bin/pi-guarded          the launcher
 share/                  AGENTS.md (sandbox rules), settings.base.json,
                         ext-agent.mjs, config.example, allow.json.example
@@ -54,7 +54,7 @@ pi-guarded                                # Pi, sandboxed
 ### System install (`--system`, recommended)
 
 The guard, its manifest, the launcher, `AGENTS.md` and `system.conf` go to the
-**toolbox's** `/etc/pi-guard` (the container's own `/etc`, never the
+**toolbox's** `/opt/pi-guard` (the container's own `/opt`, never the
 immutable host's), owned by root: without the toolbox's `sudo` password no
 process of yours can change them, so the manifest is a real trust anchor.
 
@@ -76,7 +76,7 @@ process of yours can change them, so the manifest is a real trust anchor.
   self-test and the settings.
   Inside the sandbox the root-owned guard and `AGENTS.md` are bound in place
   whatever your agent dir holds; `extensions/` is read-only there.
-- A user-mode launcher (or the repo's) hands over to `/etc/pi-guard/bin/pi-guarded`.
+- A user-mode launcher (or the repo's) hands over to `/opt/pi-guard/bin/pi-guarded`.
 - `install.sh --system --uninstall` removes it (sudo again).
 
 Without `--system` everything is user-owned (below): fine where there is no
@@ -151,7 +151,7 @@ plain `pi` outside the sandbox (`pi-guarded` refuses them), then
   closes this up to the next point.
 - **System install: the toolbox's storage is yours on the host.** Its layers
   live in the host's `~/.local/share/containers`; from the host (or `podman
-  unshare`) they can be rewritten, `/etc/pi-guard` included. The sandbox
+  unshare`) they can be rewritten, `/opt/pi-guard` included. The sandbox
   hides that tree and the guard refuses `~/.local/share/containers`,
   `podman unshare` and `nsenter`, but a process of yours outside both can.
   The link in `~/.pi/agent/extensions` is also yours: removed, a plain `pi`

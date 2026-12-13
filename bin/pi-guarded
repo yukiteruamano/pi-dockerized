@@ -4,10 +4,10 @@ set -e # Exit on first error
 # pi-guarded — run a native Pi (no Docker) inside a bubblewrap sandbox with the
 # pi-security-guard extension, for toolbox/distrobox installs on immutable
 # hosts (Fedora Kinoite/Silverblue). Installed by install.sh: with
-# --system into the toolbox's /etc/pi-guard (root-owned; ~/.local/bin holds a
+# --system into the toolbox's /opt/pi-guard (root-owned; ~/.local/bin holds a
 # link), otherwise into ~/.local/bin. Nothing goes to /usr.
 #
-# System mode (/etc/pi-guard exists): the guard, its manifest, this launcher,
+# System mode (/opt/pi-guard exists): the guard, its manifest, this launcher,
 # AGENTS.md and system.conf are root-owned. The launcher checks that ownership,
 # binds that guard and AGENTS.md into the sandbox whatever the user's agent dir
 # holds, and applies system.conf as floors the user config and --policy cannot
@@ -38,7 +38,7 @@ E_GUARD=5
 AGENT_DIR="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"
 GUARD_DIR="$AGENT_DIR/extensions/pi-security-guard"
 DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/pi-guard"
-SYSTEM_DIR=/etc/pi-guard
+SYSTEM_DIR=/opt/pi-guard
 LOCK_UID=0
 # Test seam (tests/native-guarded.test.sh): another system dir, owned by the
 # test user. Only with PI_DOCKERIZED_TEST=1; never for root.
@@ -534,7 +534,7 @@ build_bwrap_args() {
         [ -e "$path" ] || [ -L "$path" ] || continue
         entry="${path##*/}"
         case "$entry" in *.lock) continue ;; esac
-        # System mode: extensions/ and AGENTS.md come from /etc (below).
+        # System mode: extensions/ and AGENTS.md come from /opt (below).
         if [ "$SYSTEM_MODE" = true ] && { [ "$entry" = extensions ] || [ "$entry" = AGENTS.md ]; }; then
             continue
         fi

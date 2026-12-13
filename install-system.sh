@@ -3,17 +3,17 @@ set -e # Exit on first error
 
 # install-system.sh — the root half of `install.sh --system`.
 # Copies a stage directory prepared (and self-tested) by the user into
-# /etc/pi-guard, root-owned and read-only for everyone else, and writes the
+# /opt/pi-guard, root-owned and read-only for everyone else, and writes the
 # manifest the launcher checks. It runs no code from the stage: no node, no
 # self-test, nothing but file checks, cp, chown, chmod and sha256sum.
 #
 #   sudo install-system.sh install <stage-dir>
 #   sudo install-system.sh uninstall
 #
-# Inside a toolbox, /etc belongs to the toolbox container (writable with its
+# Inside a toolbox, /opt belongs to the toolbox container (writable with its
 # sudo), never to the immutable host.
 
-SYSTEM_DIR=/etc/pi-guard
+SYSTEM_DIR=/opt/pi-guard
 # Every file a stage may (and must) hold, relative to it. guard/ is checked
 # separately: its files are the guard's.
 REQUIRED=(system.conf AGENTS.md ext-agent.mjs settings.base.json bin/pi-guarded guard/index.ts guard/site.json guard/selftest.mjs)

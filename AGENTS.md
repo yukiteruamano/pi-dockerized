@@ -14,7 +14,7 @@ step.
 **Key files:**
 - `install.sh` — the installer, run as the user. `--system` (recommended)
   stages and self-tests everything in `/tmp`, then runs `install-system.sh`
-  through `sudo`, and links the user side to `/etc/pi-guard`
+  through `sudo`, and links the user side to `/opt/pi-guard`
   (`~/.pi/agent/extensions/pi-security-guard`, `~/.local/bin/pi-guarded`,
   `~/.pi/agent/AGENTS.md` when absent). Without it everything is user-owned
   under `$HOME` (guard in the agent dir, manifest and support files in
@@ -23,7 +23,7 @@ step.
   the guard's `site.json`, seed/enforce `settings.json` and verify by starting
   Pi in the sandbox. `--dry-run` writes nothing; `--uninstall` removes it.
 - `install-system.sh` — the only root step: checks a stage holds only regular
-  files in the expected layout, copies it to `/etc/pi-guard`, `root:root`,
+  files in the expected layout, copies it to `/opt/pi-guard`, `root:root`,
   `0644`/`0755`, writes `manifest.sha256`, swaps it in. Runs no repo code.
 - `bin/pi-guarded` — the launcher (also sourced by `install.sh` for its
   refusal lists; `main` runs only when executed). Loads config layers
@@ -101,7 +101,7 @@ The real install needs the user's `sudo` password; never run it unasked.
 INI-style `key=value`, read in layers: launcher defaults → `auto.conf`
 (detected, rewritten by every install; skipped with `setting.autodetect=false`
 in `config`) → `~/.config/pi-guard/config` (the user's, never rewritten) →
-`/etc/pi-guard/system.conf` floors (system mode). Keys: `setting.security_policy`,
+`/opt/pi-guard/system.conf` floors (system mode). Keys: `setting.security_policy`,
 `setting.allowed_tools`, `setting.git_readonly`, `setting.git_hardening`,
 `setting.network` (`host|none`), `setting.env_file`, `setting.path`,
 `setting.autodetect`, and the repeatable `env.pass`, `mount.ro`, `mount.rw`,

@@ -3,7 +3,7 @@ set -e # Exit on first error
 
 # install.sh — install the pi-security-guard and the pi-guarded launcher
 # for a native Pi (no Docker), e.g. inside a toolbox on Fedora Kinoite.
-# Nothing is written to /usr (with --system: the toolbox's /etc). Run it from the
+# Nothing is written to /usr (with --system: the toolbox's /opt). Run it from the
 # shell you use Pi from: the PATH and the exported variables are detected.
 #
 #   install.sh --system [--policy MODE] [--git-writable] [--network-none]
@@ -13,7 +13,7 @@ set -e # Exit on first error
 #   install.sh [--system] --uninstall
 #
 # --system puts the guard, its manifest, the launcher, AGENTS.md and
-# system.conf in the toolbox's /etc/pi-guard, root-owned: the only step that
+# system.conf in the toolbox's /opt/pi-guard, root-owned: the only step that
 # runs as root is install-system.sh (through sudo, which asks for the
 # password), and it runs no code from the repo. system.conf holds floors the
 # user config cannot lower: --policy MODE (default balanced), git read-only
@@ -58,7 +58,7 @@ SCRATCH_DIR=/tmp/pi
 HOME_REAL=$(readlink -f "$HOME")
 HOST_HOME_REAL=$(getent passwd "$(id -un)" 2>/dev/null | cut -d: -f6)
 [ -n "$HOST_HOME_REAL" ] && HOST_HOME_REAL=$(readlink -m "$HOST_HOME_REAL")
-SYSTEM_DIR=/etc/pi-guard
+SYSTEM_DIR=/opt/pi-guard
 # Test seam (tests/native-guarded.test.sh), as in pi-guarded and
 # install-system.sh: never honored for root.
 SYSTEM_TEST=false
@@ -353,7 +353,7 @@ agents_md() {
 }
 
 system_conf() {
-    printf '# /etc/pi-guard/system.conf: floors for every pi-guarded session of this\n'
+    printf '# /opt/pi-guard/system.conf: floors for every pi-guarded session of this\n'
     printf '# toolbox. The user config and --policy may be stricter, never weaker.\n'
     printf '# Written by install.sh --system; root-owned.\n'
     printf 'setting.security_policy=%s\n' "$FLOOR_POLICY"

@@ -231,7 +231,7 @@ export const DENY_BASH = [
   /\b(?:secret-tool|kwallet-query|kwalletcli|gnome-keyring-daemon)\b/,
   new RegExp(`${COMMAND_START}${ENV_WRAPPERS}(?:[\\w.-]*\\/)*pass(?=\\s*(?:$|[;|&)])|\\s+(?:show|ls|list|find|search|grep|insert|add|edit|generate|git|cp|copy|mv|rename|rm|remove|delete|init|otp)\\b)`),
   // The toolbox's own storage, seen from inside it: rewriting a layer rewrites
-  // the toolbox's /etc (and the guard installed there).
+  // the toolbox's /opt (and the guard installed there).
   /(^|[\s'"=:(<>/])\.local\/share\/containers(?:\/|[\s'";|&)]|$)/,
   /\b(?:podman|buildah)\s+unshare\b/,
   /\bnsenter\b/,

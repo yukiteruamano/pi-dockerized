@@ -7,7 +7,7 @@
 //   { "agentHome": "/var/home/me/toolbox", "agentHomeAliases": ["/home/me/toolbox"],
 //     "scratchDir": "/tmp/pi", "minPolicy": "balanced", "gitHardening": true }
 //
-// minPolicy and gitHardening are floors (a system install in /etc/pi-guard
+// minPolicy and gitHardening are floors (a system install in /opt/pi-guard
 // sets them): the session's PI_DOCKERIZED_POLICY / _GIT_HARDENING may make the
 // guard stricter, never weaker, so a plain `pi` started with
 // PI_DOCKERIZED_POLICY=off still gets the floor.

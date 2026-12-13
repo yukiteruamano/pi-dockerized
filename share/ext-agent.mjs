@@ -23,7 +23,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 // The reference settings installed next to this script (share/, the data
-// dir or /etc/pi-guard). Overridable only in tests.
+// dir or /opt/pi-guard). Overridable only in tests.
 const BASE_PATH =
   process.env.PI_DOCKERIZED_TEST === "1" && process.env.PI_DOCKERIZED_BASE_SETTINGS
     ? process.env.PI_DOCKERIZED_BASE_SETTINGS

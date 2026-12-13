@@ -36,7 +36,7 @@ guard; their entries are kept below for history.
   `settings.json` (`--enforce-settings`), and ends by starting Pi in the
   sandbox; `--dry-run` shows all of it without writing. See `README.md`.
 
-- `install.sh --system` installs into the toolbox's `/etc/pi-guard`,
+- `install.sh --system` installs into the toolbox's `/opt/pi-guard`,
   root-owned: guard, manifest, launcher, AGENTS.md and `system.conf` floors
   (`--policy`, Git read-only/hardening, `--network-none`) that the user config
   and `--policy` cannot lower. Only `install-system.sh` runs as root

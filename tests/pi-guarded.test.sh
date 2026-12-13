@@ -194,12 +194,12 @@ expect "uninstall succeeds" 0 bash "$REPO_ROOT/install.sh" --uninstall
 [ -e "$guard" ] && fail "uninstall removes the guard"
 [ -e "$launcher" ] && fail "uninstall removes the launcher"
 
-# --- system install (/etc/pi-guard, through the test seam) -------------------------------
-# The seam swaps /etc/pi-guard for a temp dir owned by the test user and drops
+# --- system install (/opt/pi-guard, through the test seam) -------------------------------
+# The seam swaps /opt/pi-guard for a temp dir owned by the test user and drops
 # the root-owner check to that user; root never honors it.
-export PI_DOCKERIZED_TEST=1 PI_GUARD_SYSTEM_DIR="$work/etc/pi-guard"
+export PI_DOCKERIZED_TEST=1 PI_GUARD_SYSTEM_DIR="$work/opt/pi-guard"
 sysdir="$PI_GUARD_SYSTEM_DIR"
-mkdir -p "$work/etc"
+mkdir -p "$work/opt"
 expect "system floors need --system" 1 bash "$REPO_ROOT/install.sh" --policy strict
 sysdry=$(bash "$REPO_ROOT/install.sh" --system --dry-run 2>&1) || fail "system dry run succeeds"
 grep -q 'setting.security_policy=balanced' <<<"$sysdry" || fail "system dry run shows system.conf"
