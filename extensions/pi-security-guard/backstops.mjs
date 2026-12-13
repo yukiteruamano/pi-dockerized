@@ -4,11 +4,14 @@
 // secret paths, destructive commands, Git host-execution vectors and Pi
 // self-management. They back up the vendored pattern sets, which are
 // replaceable data. Plus two parsers a regex cannot express (`git config`
-// writes, globs aimed at secret names). Pure, no I/O.
+// writes, globs aimed at secret names). Pure, no I/O (site.mjs reads the
+// optional site.json once, at load).
+
+import { SITE } from "./site.mjs";
 
 // Secret file names/paths referenced from a shell command (any tool).
 export const SECRET_PATH_RE =
-  /(^|[\/\s'"=:(])[\w.-]*auth\.json([\s'"\/):;,]|$)|(^|[\/\s'"=:(])trust\.json([\s'"\/):;,]|$)|(^|[\/\s'"=:(])credentials([\s'"\/.=:;,]|$)|(^|[\/\s'"=:(])\.npmrc([\s'"\/):;,]|$)|(^|[\/\s'"=:(])\.mcp-auth([\/\s'"=:;,]|$)|(^|[\/\s'"=:(])\.gitconfig([\s'"\/):;,]|$)|(^|[\/\s'"=:(])\.composio([\/\s'"=:;,]|$)|(^|[\/\s'"=:(])\.(?:git-credentials|netrc|aws|kube)([\s'"\/):;,]|$)|(^|[\/\s'"=:(])\.docker\/config\.json([\s'"):;,]|$)|(^|[\/\s'"=:(])id_(rsa|dsa|ecdsa|ed25519|ed25519_sk|ecdsa_sk|eddsa)([\s'"\/):;,]|$)/i;
+  /(^|[\/\s'"=:(])[\w.-]*auth\.json([\s'"\/):;,]|$)|(^|[\/\s'"=:(])trust\.json([\s'"\/):;,]|$)|(^|[\/\s'"=:(])credentials([\s'"\/.=:;,]|$)|(^|[\/\s'"=:(])\.npmrc([\s'"\/):;,]|$)|(^|[\/\s'"=:(])\.mcp-auth([\/\s'"=:;,]|$)|(^|[\/\s'"=:(])\.gitconfig([\s'"\/):;,]|$)|(^|[\/\s'"=:(])\.composio([\/\s'"=:;,]|$)|(^|[\/\s'"=:(])\.(?:git-credentials|netrc|aws|kube)([\s'"\/):;,]|$)|(^|[\/\s'"=:(])\.docker\/config\.json([\s'"):;,]|$)|(^|[\/\s'"=:(])id_(rsa|dsa|ecdsa|ed25519|ed25519_sk|ecdsa_sk|eddsa)([\s'"\/):;,]|$)|(^|[\/\s'"=:(])\.(?:config\/(?:gh|gcloud|google-chrome|chromium|BraveSoftware|pi-guard)|local\/share\/keyrings|password-store|mozilla|gnupg|keychain)([\/\s'"):;,]|$)|(^|[\/\s'"=:(])\.claude(?:\.json|\/\.credentials\.json)([\s'"):;,]|$)|(^|[\/\s'"=:(])\.(?:bash|zsh)_history([\s'"):;,]|$)/i;
 
 const LEAK_VERB =
   "cat|tac|less|more|head|tail|grep|egrep|fgrep|rg|sed|awk|cut|strings|xxd|od|" +
@@ -58,6 +61,14 @@ const GIT_WRITE_VERB =
 // Wrappers that run their argument as a command (`command env`, `nohup env`).
 const ENV_WRAPPERS =
   "(?:(?:command|exec|nohup|builtin|time|setsid|busybox|nice(?:\\s+-n)?(?:\\s+-?\\d+)?|timeout(?:\\s+-\\S+)*\\s+\\S+|stdbuf(?:\\s+-\\S+)*)\\s+)*";
+
+// Files the host runs later (shell start-up, autostart, user units, SSH
+// logins) and the PATH directory in front of the system: writing them turns
+// one session into code that runs outside the sandbox, at the next login.
+const PERSIST_TARGET =
+  "(?:\\.(?:bashrc|bash_profile|bash_login|bash_logout|profile|zshrc|zshenv|zprofile|zlogin|zlogout|xprofile|xinitrc|xsessionrc|pam_environment)(?![\\w.-])" +
+  "|\\.config\\/(?:autostart|systemd\\/user|environment\\.d|fish\\/config\\.fish|plasma-workspace\\/env)(?![\\w.-])" +
+  "|\\.local\\/share\\/(?:systemd\\/user|applications)(?![\\w.-])|\\.local\\/bin\\/|authorized_keys2?(?![\\w.-]))";
 
 const KEY_TOKEN = `(?:\\.pem\\b(?!\\.pub\\b)|\\.key\\b(?!\\.pub\\b)|${KEY_FILE}|${BARE_KEY})`;
 
@@ -187,6 +198,43 @@ export const DENY_BASH = [
   // store: auth.json is bind-mounted read-write, so a session could log the
   // user out or plant foreign credentials. Reading auth status stays fine.
   /\bpi\s+auth\s+(?:login|logout)\b/,
+  // A nested `pi` without the guard (`--no-extensions`) or with another agent
+  // dir, extension set or session store, also through the environment.
+  new RegExp(
+    `${COMMAND_START}${ENV_WRAPPERS}(?:[\\w.-]*\\/)*pi(?=\\s)(?=[^\\n|;&]*\\s(?:--no-extensions|-ne|--agent-dir|--session-dir|--extension|-e)(?=[\\s=]|$))`,
+  ),
+  /\bPI_CODING_AGENT_(?:DIR|SESSION_DIR)\s*=/,
+  // Native installs (toolbox/distrobox under pi-guarded): commands that run on
+  // the host outside the container, the host's root filesystem and the
+  // session D-Bus (which reaches the host through flatpak-spawn and portals).
+  /\b(?:flatpak-spawn|host-spawn|distrobox-host-exec)\b/,
+  /(^|[\s'"=:(<>])\/run\/host(?:\/|[\s'";|&)]|$)/,
+  /(^|[\s'"=:(<>])\/run\/user\/\d+\/(?:bus|gnupg|keyring|podman|systemd)\b/,
+  /\b(?:dbus-send|dbus-monitor|gdbus|qdbus|busctl)\b/,
+  /\bDBUS_(?:SESSION|SYSTEM)_BUS_ADDRESS\s*=/,
+  // Persistence: start-up files, autostart, user units, authorized_keys and
+  // ~/.local/bin, by redirect or by a command that writes what it names.
+  new RegExp(`>{1,2}\\|?\\s*['"]?[^\\s'"|;&<>]*${PERSIST_TARGET}`, "i"),
+  new RegExp(`\\b(?:${GIT_WRITE_VERB})\\b[^\\n|;&]*(?:^|[\\s'"=\\/])${PERSIST_TARGET}`, "i"),
+  /\bsystemctl\b(?=[^\n|;&]*\s--user\b)[^\n|;&]*\s(?:enable|start|restart|link|edit|revert|preset|daemon-reload|import-environment|set-environment|add-wants|add-requires)\b/,
+  /\bsystemd-run\b/,
+  new RegExp(`${COMMAND_START}${ENV_WRAPPERS}(?:[\\w.-]*\\/)*crontab\\b(?![^\\n|;&]*\\s-l\\b)`),
+  // `at` with a time or its options (`at now`, `at 18:00`, `at -f job`);
+  // `at least one` is prose. `batch` reads the job from stdin.
+  new RegExp(
+    `${COMMAND_START}${ENV_WRAPPERS}(?:[\\w.-]*\\/)*(?:at\\s+(?:now|noon|midnight|teatime|today|tomorrow|next|\\d|-[fmMqtv]\\b)|batch(?=\\s|$|[;&|)]))`,
+    "i",
+  ),
+  // Privilege changes besides the always-refused one above.
+  new RegExp(`${COMMAND_START}${ENV_WRAPPERS}(?:[\\w.-]*\\/)*(?:pkexec|su|doas|run0)(?=\\s|$|[;&|)])`),
+  // Desktop secret stores.
+  /\b(?:secret-tool|kwallet-query|kwalletcli|gnome-keyring-daemon)\b/,
+  new RegExp(`${COMMAND_START}${ENV_WRAPPERS}(?:[\\w.-]*\\/)*pass(?=\\s*(?:$|[;|&)])|\\s+(?:show|ls|list|find|search|grep|insert|add|edit|generate|git|cp|copy|mv|rename|rm|remove|delete|init|otp)\\b)`),
+  // The toolbox's own storage, seen from inside it: rewriting a layer rewrites
+  // the toolbox's /etc (and the guard installed there).
+  /(^|[\s'"=:(<>/])\.local\/share\/containers(?:\/|[\s'";|&)]|$)/,
+  /\b(?:podman|buildah)\s+unshare\b/,
+  /\bnsenter\b/,
 ];
 
 // --- git config -------------------------------------------------------------
@@ -532,10 +580,13 @@ export function globTargetsGit(command) {
 // listed entries may be named; the directory itself, `~/.pi`, any other entry
 // and `..` out of a listed one are refused, so `grep -r . ~/.pi/agent` or
 // `jq . ~/.pi/agent/a*.json` cannot sweep it.
-export const AGENT_HOME = "/home/coder";
+// The home comes from site.mjs: /home/coder in the image, the host's (plus
+// its symlinked spellings, e.g. /home -> /var/home) in a native install.
+export const AGENT_HOME = SITE.agentHome;
+export const AGENT_HOMES = [AGENT_HOME, ...SITE.agentHomeAliases];
 export const AGENT_DIR = `${AGENT_HOME}/.pi/agent`;
 export const AGENT_SAFE_ENTRIES = ["sessions", "skills", "prompts", "themes", "AGENTS.md", "settings.json", "mcp.json"];
-const HOME_REF = "(?:~|\\$HOME|\\$\\{HOME\\}|\\/home\\/coder)";
+const HOME_REF = `(?:~|\\$HOME|\\$\\{HOME\\}|${AGENT_HOMES.map(escapeRe).join("|")})`;
 const SEP = "\\/+(?:\\.\\/+)*";
 const WORD_END = "(?=[\\s'\"|;&)<>`]|$)";
 const SAFE_ENTRY = `(?:${AGENT_SAFE_ENTRIES.map(escapeRe).join("|")})(?:\\/|${WORD_END})`;
@@ -551,7 +602,16 @@ export const AGENT_DIR_RE = new RegExp(
 
 // Recursive readers aimed at the home or root directory reach the agent dir
 // too (`grep -r sk- ~`, `rg token /`, `cp -r ~ /tmp/pi/x`, `find ~ -exec`).
-const ANCESTOR = `[\\s'"=](?:${HOME_REF}\\/*|\\/home\\/*|\\/+)${WORD_END}`;
+// Every proper ancestor of each home spelling (`/home`, `/var/home/me`, ...).
+const homeAncestors = () => {
+  const out = new Set();
+  for (const home of AGENT_HOMES) {
+    const parts = home.split("/").filter(Boolean);
+    for (let i = 1; i < parts.length; i++) out.add("/" + parts.slice(0, i).join("/"));
+  }
+  return [...out].map((p) => p.split("/").map(escapeRe).join("\\/+"));
+};
+const ANCESTOR = `[\\s'"=](?:${HOME_REF}\\/*|${homeAncestors().map((a) => `${a}\\/*|`).join("")}\\/+)${WORD_END}`;
 export const ANCESTOR_SWEEP = [
   new RegExp(
     `\\b(?:grep|egrep|fgrep|zgrep)\\b${allOf("\\s-(?:[a-zA-Z]*[rR][a-zA-Z]*|-recursive|-dereference-recursive)\\b", ANCESTOR)}`,
@@ -566,7 +626,7 @@ export const ANCESTOR_SWEEP = [
 // exempt the SAFE_KEY_WORDS (a path component that IS exactly such a word);
 // `monkey.key` or `hotkey_key` still match through the other branches.
 const DENY_READ_BASE =
-  /^\/proc\/(?:[^/]+\/)+environ$|(^|\/)\.env(\.(?!example$)|$)|\.pem$|\.key$|(^|\/)auth\.json$|(^|\/)mcp-auth\.json$|(^|\/)trust\.json$|(^|\/)id_(rsa|dsa|ecdsa|ed25519|ed25519_sk|ecdsa_sk|eddsa)$|(^|\/)\.ssh(\/|$)|(^|\/)\.npmrc$|(^|\/)\.mcp-auth(\/|$)|(^|\/)credentials(\.|$)|(^|\/)private-keys-v1\.d(\/|$)|(^|\/)\.gitconfig$|(^|\/)\.composio(\/|$)|(^|\/)\.(?:git-credentials|netrc)$|(^|\/)\.(?:aws|kube)(\/|$)|(^|\/)\.docker\/config\.json$|(^|\/)[\w.-]*(?:_key|-key|_priv)$/i;
+  /^\/proc\/(?:[^/]+\/)+environ$|(^|\/)\.env(\.(?!example$)|$)|\.pem$|\.key$|(^|\/)auth\.json$|(^|\/)mcp-auth\.json$|(^|\/)trust\.json$|(^|\/)id_(rsa|dsa|ecdsa|ed25519|ed25519_sk|ecdsa_sk|eddsa)$|(^|\/)\.ssh(\/|$)|(^|\/)\.npmrc$|(^|\/)\.mcp-auth(\/|$)|(^|\/)credentials(\.|$)|(^|\/)private-keys-v1\.d(\/|$)|(^|\/)\.gitconfig$|(^|\/)\.composio(\/|$)|(^|\/)\.(?:git-credentials|netrc)$|(^|\/)\.(?:aws|kube)(\/|$)|(^|\/)\.docker\/config\.json$|(^|\/)[\w.-]*(?:_key|-key|_priv)$|(^|\/)\.(?:config\/(?:gh|gcloud|google-chrome|chromium|BraveSoftware|pi-guard)|local\/share\/(?:keyrings|containers)|password-store|mozilla|gnupg|keychain)(\/|$)|(^|\/)\.claude(?:\.json|\/\.credentials\.json)$|(^|\/)\.(?:bash|zsh)_history$|^\/run\/host(\/|$)|^\/run\/user\/\d+(\/|$)/i;
 export const DENY_READ = new RegExp(
   `${DENY_READ_BASE.source}|(^|\\/)(?!(?:${SAFE_KEY_WORDS})$)[\\w.-]*key$`,
   "i",

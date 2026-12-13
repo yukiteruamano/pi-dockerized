@@ -34,6 +34,7 @@ import {
   shellVariants,
 } from "./shell.mjs";
 import { allowedScope, inScope, normalizeLexical } from "./scope.mjs";
+import { SITE } from "./site.mjs";
 
 export {
   DENY_BASH,
@@ -48,7 +49,7 @@ export {
 
 // Bump when guard behavior changes. Single source of truth: the wrapper's
 // `version`/`doctor` read it from the image through selftest.mjs.
-export const GUARD_VERSION = 11;
+export const GUARD_VERSION = 12;
 
 // Longest value evaluated. Several vendored and backstop patterns scan with
 // `[^\n|;&]*`, which is quadratic on long lines. Beyond the cap the call is
@@ -226,7 +227,7 @@ export const KNOWN_TOOLS = new Set([
   ...WRITE_TOOLS,
 ]);
 // Extra writable locations beyond the project root.
-export const EXTRA_WRITE_ROOTS = ["/tmp/pi"];
+export const EXTRA_WRITE_ROOTS = [SITE.scratchDir];
 
 // Git metadata inside the project: the project directory is shared with the
 // host, and git there runs what its git dir names (hooks, config, commondir,

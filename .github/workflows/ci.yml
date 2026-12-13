@@ -18,7 +18,7 @@ jobs:
 
       - name: Syntax check
         run: |
-          bash -n bin/pi-dockerized install.sh entrypoint.sh
+          bash -n bin/pi-dockerized install.sh entrypoint.sh native/install.sh native/install-system.sh native/pi-guarded
           for f in lib/*.sh lib/*/*.sh completions/*.sh scripts/*.sh container/*.sh tests/*.sh; do
             bash -n "$f"
           done
@@ -95,6 +95,12 @@ jobs:
 
       - name: Pi Packages settings guard
         run: node tests/ext-agent.test.mjs
+
+      # Skips itself where bubblewrap cannot create user namespaces.
+      - name: Native install (pi-guarded)
+        run: |
+          sudo apt-get install -y --no-install-recommends bubblewrap >/dev/null || true
+          bash tests/native-guarded.test.sh
 
   guard-version:
     name: Guard version bump

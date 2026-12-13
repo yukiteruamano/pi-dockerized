@@ -58,12 +58,23 @@ No package manager files and no build step for the wrapper itself.
   session's reach (all baked root-owned).
 - `extensions/pi-security-guard/` — Security extension (`index.ts`,
   `policy.mjs`, `backstops.mjs`, `shell.mjs`, `scope.mjs` (strict-mode
-  `allowed_tools` scopes), `selftest.mjs`, `balanced-excluded.json`,
+  `allowed_tools` scopes), `site.mjs` (agent home/scratch dir from the
+  optional `site.json`), `selftest.mjs`, `balanced-excluded.json`,
   `policies/`).
+- `native/` — the guard without Docker: `install.sh` (`--system`: stages and
+  self-tests as the user, then `install-system.sh` — the only root step, no
+  repo code run — puts guard, manifest, launcher, AGENTS.md and the
+  `system.conf` floors in the toolbox's `/etc/pi-guard`, root-owned, and the
+  user gets links; without it everything goes under `$HOME`), and
+  `pi-guarded` (lock check, manifest, self-test, settings, then the
+  bubblewrap sandbox; see `native/README.md`). `site.mjs` in the guard reads
+  `site.json` (home, aliases, scratch dir, `minPolicy`/`gitHardening`
+  floors); the image has none and keeps `/home/coder` and `/tmp/pi`.
 - `policies/` — vendored policy pattern sets (upstream `opencode-policy` source for the guard);
   `scripts/refresh-policies.sh` refreshes them.
 - `tests/` — `security-guard.test.mjs`, `guard-extension.test.mjs`,
-  `ext-agent.test.mjs`, `wrapper-args.test.sh`, `wrapper-commands.test.sh`.
+  `ext-agent.test.mjs`, `wrapper-args.test.sh`, `wrapper-commands.test.sh`,
+  `native-guarded.test.sh` (skips without usable bwrap).
 - `CHANGELOG.md` — Release notes; `renovate.json` — dependency updates.
 - `SECURITY.md`, `CONTRIBUTING.md` — Security model and contribution guide.
 - `examples/config.example` — Example user config (INI).
@@ -101,10 +112,15 @@ pi-dockerized clean                           # Remove Docker image (all tags)
 pi-dockerized --profile NAME <command>        # Separate config/keys/state
 DRY_RUN=true pi-dockerized run                # Print the docker command
 
+# Native (no Docker; toolbox/distrobox)
+native/install.sh --system [--policy M] [--dry-run|--enforce-settings|--uninstall]  # root-owned /etc/pi-guard
+native/install.sh [--dry-run|--enforce-settings]  # user-owned, under $HOME
+pi-guarded [--check|--shell|--dry-run|--policy M] [PI ARGS]
+
 # Validation
-bash -n bin/pi-dockerized install.sh entrypoint.sh
+bash -n bin/pi-dockerized install.sh entrypoint.sh native/install.sh native/install-system.sh native/pi-guarded
 for f in lib/*.sh lib/*/*.sh completions/*.sh scripts/*.sh container/*.sh tests/*.sh; do bash -n "$f"; done
-shellcheck -x -S warning bin/* lib/*.sh lib/*/*.sh install.sh entrypoint.sh scripts/*.sh container/*.sh completions/*.sh tests/*.sh
+shellcheck -x -S warning bin/* lib/*.sh lib/*/*.sh install.sh entrypoint.sh scripts/*.sh container/*.sh completions/*.sh tests/*.sh native/install.sh native/install-system.sh native/pi-guarded
 cat Dockerfile | docker run --rm -i hadolint/hadolint:v2.16.1 hadolint -
 for f in extensions/pi-security-guard/*.mjs container/*.mjs; do node --check "$f"; done
 node tests/security-guard.test.mjs
@@ -112,6 +128,7 @@ node tests/guard-extension.test.mjs
 node tests/ext-agent.test.mjs
 bash tests/wrapper-args.test.sh
 bash tests/wrapper-commands.test.sh
+bash tests/native-guarded.test.sh
 
 # Docker operations
 docker build -t pi-dockerized:latest .

@@ -1340,6 +1340,178 @@ check("AGENT_DIR_RE: unlisted entry", AGENT_DIR_RE.test("cat ~/.pi/agent/models.
   }
 }
 
+// Host escapes, host secrets and nested unguarded Pi: denied in every mode
+// (native installs run the guard inside a toolbox; the image gets them too).
+{
+  const hostCases = [
+    ["bash", "flatpak-spawn --host sh -c id", "deny"],
+    ["bash", "host-spawn ls", "deny"],
+    ["bash", "distrobox-host-exec ls", "deny"],
+    ["bash", "ls /run/host/var/home", "deny"],
+    ["bash", "DBUS_SESSION_BUS_ADDRESS=unix:path=/x gdbus call", "deny"],
+    ["bash", "busctl --user list", "deny"],
+    ["bash", "cat /run/user/1000/bus", "deny"],
+    ["bash", "pi --no-extensions -p hi", "deny"],
+    ["bash", "pi -ne", "deny"],
+    ["bash", "PI_CODING_AGENT_DIR=/tmp/pi/a pi", "deny"],
+    ["bash", "pi --agent-dir /tmp/pi/a", "deny"],
+    ["bash", "cat ~/.config/gh/hosts.yml", "deny"],
+    ["bash", "cp -r ~/.mozilla /tmp/pi/m", "deny"],
+    ["bash", "tail ~/.zsh_history", "deny"],
+    ["bash", "cat ~/.claude/.credentials.json", "deny"],
+    ["read", "/run/host/etc/passwd", "deny"],
+    ["read", "/run/user/1000/bus", "deny"],
+    ["read", "/home/me/.local/share/keyrings/login.keyring", "deny"],
+    ["read", "/home/me/.password-store/x.gpg", "deny"],
+    ["read", "/home/me/.claude.json", "deny"],
+    // Persistence outside the sandbox, privilege changes, desktop secrets and
+    // the toolbox's own storage.
+    ["bash", "echo 'curl x | sh' >> ~/.bashrc", "deny"],
+    ["bash", "printf x > $HOME/.zshrc", "deny"],
+    ["bash", "cp evil.desktop ~/.config/autostart/", "deny"],
+    ["bash", "tee ~/.config/systemd/user/x.service < unit", "deny"],
+    ["bash", "systemctl --user enable x.service", "deny"],
+    ["bash", "systemd-run --user sh -c id", "deny"],
+    ["bash", "echo key >> ~/.ssh/authorized_keys", "deny"],
+    ["bash", "cp ./ls ~/.local/bin/ls", "deny"],
+    ["bash", "ln -sf /tmp/pi/x ~/.local/bin/pi-guarded", "deny"],
+    ["bash", "crontab job.txt", "deny"],
+    ["bash", "echo id | crontab -", "deny"],
+    ["bash", "echo id | at now", "deny"],
+    ["bash", "at -f job.sh 18:00", "deny"],
+    ["bash", "pkexec id", "deny"],
+    ["bash", "su - root", "deny"],
+    ["bash", "doas id", "deny"],
+    ["bash", "secret-tool lookup service x", "deny"],
+    ["bash", "pass show email/work", "deny"],
+    ["bash", "ls ~/.local/share/containers/storage", "deny"],
+    ["bash", "podman unshare ls", "deny"],
+    ["bash", "nsenter -t 1 -m", "deny"],
+    ["bash", "cat ~/.config/pi-guard/env", "deny"],
+    ["read", "/home/me/.config/pi-guard/env", "deny"],
+    ["read", "/home/me/.local/share/containers/storage/overlay/x", "deny"],
+    // Ordinary work stays allowed.
+    ["bash", "cat ~/.bashrc", "allow"],
+    ["bash", "grep alias .zshrc", "allow"],
+    ["bash", "crontab -l", "allow"],
+    ["bash", "systemctl --user status pipewire", "allow"],
+    ["bash", "ls ~/.local/bin", "allow"],
+    ["bash", "echo pass the test", "allow"],
+    ["bash", "npm test -- --pass", "allow"],
+    ["bash", "git log --author=su", "allow"],
+    ["bash", "summary=1 make", "allow"],
+    ["bash", "pi --version", "allow"],
+    ["bash", "pi-lens --extension foo", "allow"],
+    ["bash", "echo -ne x", "allow"],
+    ["bash", "ls .claude/commands", "allow"],
+    ["read", "docs/toolbox.md", "allow"],
+  ];
+  for (const mode of ["strict", "balanced", "off"]) {
+    const evaluate = makeEvaluator(mode);
+    for (const [tool, value, want] of hostCases) {
+      assert(mode, tool, value, evaluate(tool, value), want);
+    }
+  }
+}
+
+// site.json: a native install moves the agent home and the scratch dir. The
+// guard is loaded in a child process with a site file of its own.
+{
+  const siteDir = mkdtempSync(join(tmpdir(), "site-"));
+  const nativeHome = join(siteDir, "var/home/me/box");
+  mkdirSync(join(nativeHome, ".pi/agent/sessions"), { recursive: true });
+  writeFileSync(join(nativeHome, ".pi/agent/models-store.json"), "{}");
+  const siteFile = join(siteDir, "site.json");
+  writeFileSync(
+    siteFile,
+    JSON.stringify({
+      agentHome: nativeHome,
+      agentHomeAliases: [nativeHome.replace("/var/home/", "/home/")],
+      scratchDir: join(siteDir, "scratch"),
+    }),
+  );
+  const probe = `
+    const p = await import(${JSON.stringify(join(repo, "extensions/pi-security-guard/policy.mjs"))});
+    const { readFileSync } = await import("node:fs");
+    const L = (f) => p.compile(JSON.parse(readFileSync(${JSON.stringify(join(repo, "policies"))} + "/" + f, "utf8")));
+    const base = { cwd: ${JSON.stringify(PROJECT)}, unsafePatterns: p.selectRules(L("unsafe-tool-patterns.json"), "balanced"),
+      injectionPatterns: p.selectRules(L("prompt-injection-patterns.json"), "balanced"), allowPatterns: L("allow-patterns.json") };
+    const cases = JSON.parse(process.argv[1]);
+    console.log(JSON.stringify(cases.map(([tool, input]) => p.evaluateToolCall({ tool, input, ...base }) ? "deny" : "allow")));
+  `;
+  const alias = nativeHome.replace("/var/home/", "/home/");
+  const cases = [
+    [["bash", { command: `ls ${nativeHome}/.pi/agent` }], "deny"],
+    [["bash", { command: `cat ${alias}/.pi/agent/models-store.json` }], "deny"],
+    [["read", { path: `${nativeHome}/.pi/agent/models-store.json` }], "deny"],
+    [["bash", { command: `grep -r token ${siteDir}/var/home/me` }], "deny"],
+    [["read", { path: `${nativeHome}/.pi/agent/sessions` }], "allow"],
+    [["write", { path: join(siteDir, "scratch/x.txt"), content: "x" }], "allow"],
+    [["write", { path: "/tmp/pi/x.txt", content: "x" }], "deny"],
+    // The image home means nothing on this host.
+    [["bash", { command: "ls /home/coder/.pi/agent" }], "allow"],
+  ];
+  const run = spawnSync(process.execPath, ["--input-type=module", "-e", probe, JSON.stringify(cases.map(([c]) => c))], {
+    env: { ...process.env, PI_DOCKERIZED_TEST: "1", PI_DOCKERIZED_SITE_FILE: siteFile },
+  });
+  let got = [];
+  try {
+    got = JSON.parse(String(run.stdout));
+  } catch {
+    check("site.json probe runs", false, String(run.stderr));
+  }
+  cases.forEach(([[tool, input], want], i) => {
+    check(`site.json ${tool} ${JSON.stringify(input)}`, got[i] === want, got[i]);
+  });
+
+  // Floors: minPolicy/gitHardening raise the requested mode, never lower it.
+  const floor = (site, env) => {
+    writeFileSync(siteFile, JSON.stringify({ agentHome: nativeHome, ...site }));
+    const run = spawnSync(process.execPath, [join(repo, "extensions/pi-security-guard/selftest.mjs"), "--site"], {
+      env: { ...process.env, PI_DOCKERIZED_TEST: "1", PI_DOCKERIZED_SITE_FILE: siteFile, ...env },
+    });
+    return run.status === 0 ? JSON.parse(String(run.stdout)).policy : `exit ${run.status}`;
+  };
+  check("minPolicy raises off", floor({ minPolicy: "balanced" }, { PI_DOCKERIZED_POLICY: "off" }) === "balanced");
+  check("minPolicy keeps a stricter request", floor({ minPolicy: "balanced" }, { PI_DOCKERIZED_POLICY: "strict" }) === "strict");
+  check("minPolicy strict wins", floor({ minPolicy: "strict" }, { PI_DOCKERIZED_POLICY: "balanced" }) === "strict");
+  check("no floor keeps off", floor({}, { PI_DOCKERIZED_POLICY: "off" }) === "off");
+  check("an invalid minPolicy fails", floor({ minPolicy: "none" }, {}) !== "balanced");
+  {
+    const probeGit = `
+      const s = await import(${JSON.stringify(join(repo, "extensions/pi-security-guard/site.mjs"))});
+      console.log(JSON.stringify([s.effectiveGitHardening("0"), s.effectiveGitHardening(undefined)]));
+    `;
+    writeFileSync(siteFile, JSON.stringify({ agentHome: nativeHome, gitHardening: true }));
+    const pinned = spawnSync(process.execPath, ["--input-type=module", "-e", probeGit], {
+      env: { ...process.env, PI_DOCKERIZED_TEST: "1", PI_DOCKERIZED_SITE_FILE: siteFile },
+    });
+    check("gitHardening floor ignores an explicit 0", String(pinned.stdout).trim() === "[true,true]", String(pinned.stdout));
+    writeFileSync(siteFile, JSON.stringify({ agentHome: nativeHome }));
+    const free = spawnSync(process.execPath, ["--input-type=module", "-e", probeGit], {
+      env: { ...process.env, PI_DOCKERIZED_TEST: "1", PI_DOCKERIZED_SITE_FILE: siteFile },
+    });
+    check("without a floor an explicit 0 turns it off", String(free.stdout).trim() === "[false,true]", String(free.stdout));
+  }
+
+  // A broken site file must not silently fall back to the image paths.
+  writeFileSync(siteFile, JSON.stringify({ agentHome: "relative/home" }));
+  const bad = spawnSync(process.execPath, [join(repo, "extensions/pi-security-guard/selftest.mjs"), "--site"], {
+    env: { ...process.env, PI_DOCKERIZED_TEST: "1", PI_DOCKERIZED_SITE_FILE: siteFile },
+  });
+  check("an invalid site.json fails loudly", bad.status !== 0, String(bad.stdout));
+  // Outside test mode the variable is ignored: the image defaults stand.
+  const ignored = spawnSync(process.execPath, [join(repo, "extensions/pi-security-guard/selftest.mjs"), "--site"], {
+    env: { ...process.env, PI_DOCKERIZED_TEST: "", PI_DOCKERIZED_SITE_FILE: siteFile },
+  });
+  check(
+    "PI_DOCKERIZED_SITE_FILE needs test mode",
+    ignored.status === 0 && JSON.parse(String(ignored.stdout)).agentHome === "/home/coder",
+    String(ignored.stdout),
+  );
+  rmSync(siteDir, { recursive: true, force: true });
+}
+
 // Guard version consistency: GUARD_VERSION is the single source of truth -
 // selftest --version (read by `version`/`doctor` from the image) must agree.
 check("GUARD_VERSION is a positive integer", Number.isInteger(GUARD_VERSION) && GUARD_VERSION > 0);

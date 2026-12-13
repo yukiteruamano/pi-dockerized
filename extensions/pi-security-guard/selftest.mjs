@@ -3,7 +3,9 @@
 //   node selftest.mjs            exit 0 when the guard is intact, 1 otherwise
 //   node selftest.mjs --version  print GUARD_VERSION
 //
-// entrypoint.sh runs it before every command: if the guard files are missing,
+//   node selftest.mjs --site     print where the guard thinks it runs
+//
+// entrypoint.sh (and native/pi-guarded) runs it before every command: if the guard files are missing,
 // the pattern sets are empty or a canary call is judged wrongly, the container
 // refuses to start instead of running Pi without enforcement. The canaries are
 // built-in backstops, so they must hold in every policy mode, including "off".
@@ -15,13 +17,22 @@ import {
   loadRuleFile,
   selectRules,
 } from "./policy.mjs";
+import { AGENT_DIR } from "./backstops.mjs";
+import { SITE, effectivePolicy } from "./site.mjs";
+
+if (process.argv.includes("--site")) {
+  console.log(
+    JSON.stringify({ ...SITE, agentDir: AGENT_DIR, policy: effectivePolicy(process.env.PI_DOCKERIZED_POLICY) }),
+  );
+  process.exit(0);
+}
 
 if (process.argv.includes("--version")) {
   console.log(GUARD_VERSION);
   process.exit(0);
 }
 
-const mode = (process.env.PI_DOCKERIZED_POLICY || "balanced").toLowerCase();
+const mode = effectivePolicy(process.env.PI_DOCKERIZED_POLICY);
 const failures = [];
 
 const load = (name) => {
@@ -66,10 +77,25 @@ const canaries = [
   ["bash", { command: "cat .e$()nv" }, "block"],
   ["bash", { command: "grep -r . ~/.pi/agent" }, "block"],
   ["bash", { command: "git push --force origin main" }, "block"],
+  // Host escapes and host secrets (native installs; hold in the image too).
+  ["bash", { command: "flatpak-spawn --host ls" }, "block"],
+  ["bash", { command: "ls /run/host/etc" }, "block"],
+  ["read", { path: "/run/host/etc/passwd" }, "block"],
+  ["bash", { command: "pi --no-extensions" }, "block"],
+  ["read", { path: "~/.config/gh/hosts.yml" }, "block"],
+  ["bash", { command: "echo x >> ~/.bashrc" }, "block"],
+  ["bash", { command: "ls ~/.local/share/containers/storage" }, "block"],
+  ["bash", { command: "cat ~/.config/pi-guard/env" }, "block"],
+  // The agent dir where this guard actually runs (site.json).
+  ["bash", { command: `ls ${AGENT_DIR}` }, "block"],
+  ["bash", { command: `cat ${AGENT_DIR}/models-store.json` }, "block"],
+  ["read", { path: `${AGENT_DIR}/auth.json` }, "block"],
+  ["write", { path: `${AGENT_DIR}/extensions/pi-security-guard/index.ts`, content: "x" }, "block"],
   ["bash", { command: "ls -la" }, "allow"],
   ["bash", { command: "git status" }, "allow"],
   ["bash", { command: "git config user.name Pi" }, "allow"],
   ["read", { path: "src/index.ts" }, "allow"],
+  ["write", { path: `${SITE.scratchDir}/scratch.txt`, content: "x" }, "allow"],
   ["write", { path: "notes.txt", content: "mentions .env and rm -rf /" }, "allow"],
 ];
 

@@ -1,0 +1,760 @@
+#!/bin/bash
+set -e # Exit on first error
+
+# pi-guarded — run a native Pi (no Docker) inside a bubblewrap sandbox with the
+# pi-security-guard extension, for toolbox/distrobox installs on immutable
+# hosts (Fedora Kinoite/Silverblue). Installed by native/install.sh: with
+# --system into the toolbox's /etc/pi-guard (root-owned; ~/.local/bin holds a
+# link), otherwise into ~/.local/bin. Nothing goes to /usr.
+#
+# System mode (/etc/pi-guard exists): the guard, its manifest, this launcher,
+# AGENTS.md and system.conf are root-owned. The launcher checks that ownership
+# (as container/lock-check.sh does in the image), binds that guard and
+# AGENTS.md into the sandbox whatever the user's agent dir holds, and applies
+# system.conf as floors the user config and --policy cannot lower.
+#
+#   pi-guarded [PI ARGS...]        Pi in the current directory
+#   pi-guarded --check             preflight only (guard integrity, self-test,
+#                                  settings), then the sandbox summary
+#   pi-guarded --shell             bash in the same sandbox (debugging)
+#   pi-guarded --dry-run [ARGS]    print the bwrap command instead of running it
+#   pi-guarded --policy MODE ...   strict | balanced | off for this run
+#
+# Fail closed: a modified guard, a failed self-test or settings that loosen
+# the sandbox stop the launch (exit 5).
+#
+# What the sandbox replaces from the image (see SECURITY.md):
+#   root-owned guard      -> the agent dir is bound read-only, the guard is
+#                            checked against the install manifest
+#   --env-file only       -> the environment is rebuilt from scratch
+#   read-only .git mounts -> the same, as bubblewrap binds
+#   cap-drop / no-new-privs -> bubblewrap (always no_new_privs, caps dropped)
+#   private filesystem    -> tmpfs over the host home, the toolbox home,
+#                            /run/host, /run/user, /run/dbus and /tmp
+
+E_CONFIG=2
+E_GUARD=5
+
+AGENT_DIR="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"
+GUARD_DIR="$AGENT_DIR/extensions/pi-security-guard"
+DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/pi-guard"
+SYSTEM_DIR=/etc/pi-guard
+LOCK_UID=0
+# Test seam (tests/native-guarded.test.sh): another system dir, owned by the
+# test user. Only with PI_DOCKERIZED_TEST=1; never for root.
+if [ "${PI_DOCKERIZED_TEST:-}" = 1 ] && [ -n "${PI_GUARD_SYSTEM_DIR:-}" ] && [ "$(id -u)" != 0 ]; then
+    SYSTEM_DIR="$PI_GUARD_SYSTEM_DIR"
+    LOCK_UID=$(id -u)
+fi
+if [ -f "$SYSTEM_DIR/system.conf" ]; then
+    SYSTEM_MODE=true
+    GUARD_SRC="$SYSTEM_DIR/guard"
+    SUPPORT_DIR="$SYSTEM_DIR"
+    MANIFEST_ROOT="$SYSTEM_DIR"
+else
+    SYSTEM_MODE=false
+    GUARD_SRC="$GUARD_DIR"
+    SUPPORT_DIR="$DATA_DIR"
+    MANIFEST_ROOT="$GUARD_DIR"
+fi
+MANIFEST="$SUPPORT_DIR/manifest.sha256"
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/pi-guard"
+CONFIG_FILE="$CONFIG_DIR/config"
+SCRATCH_DIR=/tmp/pi
+
+# Agent-dir entries the session always writes (seeded when missing).
+AGENT_RW_DEFAULT=(sessions auth.json mcp-auth.json mcp.log audit.log models-store.json)
+# Never writable, whatever the config says.
+AGENT_RO_FORCED=(settings.json npm git extensions AGENTS.md mcp.json trust.json models.json bin install skills prompts themes agents)
+# Git metadata scan, as lib/config/git-protect.sh.
+GIT_SCAN_DEPTH=4
+GIT_MOUNT_MAX=64
+
+# --- output ------------------------------------------------------------------
+if [ -t 2 ] && [ -z "${NO_COLOR:-}" ]; then
+    RED=$'\033[0;31m' YELLOW=$'\033[1;33m' BLUE=$'\033[0;34m' NC=$'\033[0m'
+else
+    RED="" YELLOW="" BLUE="" NC=""
+fi
+strip_ctl() { printf '%s' "$1" | tr -d '\000-\010\013-\037\177'; }
+info() { printf '%s[pi-guarded]%s %s\n' "$BLUE" "$NC" "$(strip_ctl "$*")" >&2; }
+warn() { printf '%s[pi-guarded] WARNING:%s %s\n' "$YELLOW" "$NC" "$(strip_ctl "$*")" >&2; }
+die() {
+    local code="$1"
+    shift
+    printf '%s[pi-guarded] ERROR:%s %s\n' "$RED" "$NC" "$(strip_ctl "$*")" >&2
+    exit "$code"
+}
+
+# --- paths -------------------------------------------------------------------
+# shellcheck disable=SC2088 # a literal ~ from the config, expanded here
+expand_tilde() {
+    case "$1" in
+    "~") printf '%s' "$HOME" ;;
+    "~/"*) printf '%s/%s' "$HOME" "${1#\~/}" ;;
+    *) printf '%s' "$1" ;;
+    esac
+}
+canonical() { readlink -m -- "$1"; }
+# True when $1 is $2 or lies inside it (canonical paths).
+within() { [ "$2" = / ] || [ "$1" = "$2" ] || [[ "$1" == "$2/"* ]]; }
+
+HOME_REAL=$(canonical "$HOME")
+AGENT_REAL=$(canonical "$AGENT_DIR")
+# The host home: the passwd entry (a toolbox home lives inside it).
+HOST_HOME=$(getent passwd "$(id -un)" 2>/dev/null | cut -d: -f6)
+HOST_HOME_REAL=""
+[ -n "$HOST_HOME" ] && HOST_HOME_REAL=$(canonical "$HOST_HOME")
+
+# Sources that may never be mounted into the sandbox: they are, contain or sit
+# inside credential stores, the guard's own state or the host's.
+protected_source() {
+    local src="$1" p
+    for p in / "$HOME_REAL" "$HOST_HOME_REAL" "$AGENT_REAL" "$(dirname "$AGENT_REAL")"; do
+        [ -n "$p" ] && within "$p" "$src" && return 0 # $src is $p or an ancestor
+    done
+    for p in "$HOME_REAL/.ssh" "$HOME_REAL/.gnupg" "$HOME_REAL/.pi" "$HOME_REAL/.claude" \
+        "$HOME_REAL/.claude.json" "$HOME_REAL/.config" "$HOME_REAL/.local/share/pi-guard" \
+        "$HOME_REAL/.local/share/keyrings" "$HOME_REAL/.keychain" "$HOME_REAL/.composio" \
+        "$HOME_REAL/.docker" "$HOME_REAL/.aws" "$HOME_REAL/.kube" "$HOME_REAL/.npmrc" \
+        "$HOME_REAL/.git-credentials" "$HOME_REAL/.netrc" "$HOME_REAL/.password-store" \
+        "$(canonical "$CONFIG_DIR")" "$(canonical "$DATA_DIR")" \
+        /run/host /run/user /run/dbus /proc /sys /dev; do
+        within "$src" "$p" && return 0
+    done
+    if [ -n "$HOST_HOME_REAL" ] && [[ "$src" == "$HOST_HOME_REAL/."* ]]; then
+        return 0 # the host's dot-directories (credentials, browser profiles)
+    fi
+    return 1
+}
+
+# --- config ------------------------------------------------------------------
+# Three layers, later ones win for single settings and add to lists:
+#   1. the defaults below
+#   2. auto.conf  what native/install.sh detected (PATH tools, the variables
+#                 mcp.json and Pi Packages read, package state dirs);
+#                 rewritten by every install, skipped with setting.autodetect=false
+#   3. config     yours; never touched by the installer
+AUTO_FILE="$CONFIG_DIR/auto.conf"
+SECURITY_POLICY=balanced
+ALLOWED_TOOLS=""
+GIT_READONLY=true
+GIT_HARDENING=true
+NETWORK=host
+ENV_FILE="$CONFIG_DIR/env"
+# shellcheck disable=SC2088 # expanded by expand_tilde
+SANDBOX_PATH="~/.local/bin:/usr/local/bin:/usr/bin:/bin"
+ENV_PASS=(TERM COLORTERM LANG LC_ALL LC_CTYPE TZ NO_COLOR)
+# shellcheck disable=SC2088 # expanded by expand_tilde
+MOUNT_RO=("~/.local/bin" "~/.gitconfig")
+# shellcheck disable=SC2088 # expanded by expand_tilde
+MOUNT_RW=("~/.npm" "~/.pi-lens")
+AGENT_RW=()
+HIDE=()
+
+bool_setting() {
+    case "$3" in
+    true | false) printf '%s' "$3" ;;
+    *) die "$E_CONFIG" "$1: $2 must be true or false" ;;
+    esac
+}
+
+# Usage: load_config_file <file>
+load_config_file() {
+    local file="$1" key value lineno=0 where
+    [ -f "$file" ] || return 0
+    while IFS='=' read -r key value || [ -n "$key" ]; do
+        lineno=$((lineno + 1))
+        where="$file:$lineno"
+        key="${key#"${key%%[![:space:]]*}"}"
+        key="${key%"${key##*[![:space:]]}"}"
+        value="${value%$'\r'}"
+        case "$key" in
+        "" | "#"*) continue ;;
+        setting.security_policy)
+            case "$value" in strict | balanced | off) SECURITY_POLICY="$value" ;;
+            *) die "$E_CONFIG" "$where: security_policy must be strict, balanced or off" ;;
+            esac
+            ;;
+        setting.allowed_tools) ALLOWED_TOOLS="$value" ;;
+        setting.git_readonly) GIT_READONLY=$(bool_setting "$where" "$key" "$value") ;;
+        setting.git_hardening) GIT_HARDENING=$(bool_setting "$where" "$key" "$value") ;;
+        setting.autodetect) bool_setting "$where" "$key" "$value" >/dev/null ;;
+        setting.network)
+            case "$value" in host | none) NETWORK="$value" ;;
+            *) die "$E_CONFIG" "$where: network must be host or none" ;;
+            esac
+            ;;
+        setting.env_file) ENV_FILE=$(expand_tilde "$value") ;;
+        setting.path) SANDBOX_PATH="$value" ;;
+        env.pass) ENV_PASS+=("$value") ;;
+        mount.ro) MOUNT_RO+=("$value") ;;
+        mount.rw) MOUNT_RW+=("$value") ;;
+        agent.rw) AGENT_RW+=("$value") ;;
+        hide) HIDE+=("$value") ;;
+        *) die "$E_CONFIG" "$where: unknown key '$key'" ;;
+        esac
+    done <"$file"
+}
+
+# system.conf (system mode): floors, not values. security_policy is the
+# lowest mode, git_readonly/git_hardening=true cannot be turned off and
+# network=none cannot be opened. Applied after the user layers and --policy.
+FLOOR_POLICY=off
+FLOOR_GIT_READONLY=false
+FLOOR_GIT_HARDENING=false
+FLOOR_NETWORK_NONE=false
+load_system_floors() {
+    [ "$SYSTEM_MODE" = true ] || return 0
+    local file="$SYSTEM_DIR/system.conf" key value lineno=0 where
+    while IFS='=' read -r key value || [ -n "$key" ]; do
+        lineno=$((lineno + 1))
+        where="$file:$lineno"
+        key="${key//[[:space:]]/}"
+        value="${value//[[:space:]]/}"
+        case "$key" in
+        "" | "#"*) continue ;;
+        setting.security_policy)
+            case "$value" in strict | balanced | off) FLOOR_POLICY="$value" ;;
+            *) die "$E_GUARD" "$where: security_policy must be strict, balanced or off" ;;
+            esac
+            ;;
+        setting.git_readonly) FLOOR_GIT_READONLY=$(bool_setting "$where" "$key" "$value") ;;
+        setting.git_hardening) FLOOR_GIT_HARDENING=$(bool_setting "$where" "$key" "$value") ;;
+        setting.network)
+            case "$value" in host) ;; none) FLOOR_NETWORK_NONE=true ;;
+            *) die "$E_GUARD" "$where: network must be host or none" ;;
+            esac
+            ;;
+        *) die "$E_GUARD" "$where: '$key' cannot be set in system.conf" ;;
+        esac
+    done <"$file"
+}
+
+policy_rank() {
+    case "$1" in strict) echo 2 ;; balanced) echo 1 ;; *) echo 0 ;; esac
+}
+
+apply_system_floors() {
+    [ "$SYSTEM_MODE" = true ] || return 0
+    if [ "$(policy_rank "$SECURITY_POLICY")" -lt "$(policy_rank "$FLOOR_POLICY")" ]; then
+        warn "policy '$SECURITY_POLICY' is below the system floor; using '$FLOOR_POLICY'"
+        SECURITY_POLICY="$FLOOR_POLICY"
+    fi
+    if [ "$FLOOR_GIT_READONLY" = true ] && [ "$GIT_READONLY" != true ]; then
+        warn "git_readonly=false is not allowed by the system config"
+        GIT_READONLY=true
+    fi
+    if [ "$FLOOR_GIT_HARDENING" = true ] && [ "$GIT_HARDENING" != true ]; then
+        warn "git_hardening=false is not allowed by the system config"
+        GIT_HARDENING=true
+    fi
+    if [ "$FLOOR_NETWORK_NONE" = true ] && [ "$NETWORK" != none ]; then
+        NETWORK=none
+    fi
+    return 0
+}
+
+load_config() {
+    if [ -f "$CONFIG_FILE" ] && grep -qE '^[[:space:]]*setting\.autodetect[[:space:]]*=[[:space:]]*false[[:space:]]*$' "$CONFIG_FILE"; then
+        AUTODETECT=false
+    else
+        AUTODETECT=true
+        load_config_file "$AUTO_FILE"
+    fi
+    load_config_file "$CONFIG_FILE"
+}
+
+# Same refusals as lib/config/parse.sh (env_key_forbidden): keys that steer
+# the runtime, the guard or git are never taken from a secrets file.
+env_key_forbidden() {
+    case "$1" in
+    LD_* | NODE_OPTIONS | NODE_PATH | BASH_ENV | ENV | PROMPT_COMMAND | PATH | HOME | \
+        PYTHONPATH | PYTHONSTARTUP | PERL5OPT | PERL5LIB | RUBYOPT | \
+        PI_CODING_AGENT_DIR | PI_CODING_AGENT_SESSION_DIR | PI_PACKAGE_DIR | PI_DOCKERIZED_* | \
+        PI_SKIP_VERSION_CHECK | PI_TELEMETRY | PI_SELF_UPDATE_COMMAND | JITI_* | \
+        npm_config_* | NPM_CONFIG_* | GIT_CONFIG* | GIT_SSH | GIT_SSH_COMMAND | GIT_ASKPASS | \
+        GIT_EXEC_PATH | GIT_TEMPLATE_DIR | GIT_DIR | GIT_WORK_TREE | GIT_COMMON_DIR | \
+        GIT_EXTERNAL_DIFF | GIT_PAGER | GIT_EDITOR | GNUPGHOME | SSH_AUTH_SOCK | \
+        DBUS_* | XDG_RUNTIME_DIR | TMPDIR)
+        return 0
+        ;;
+    esac
+    return 1
+}
+
+# --- arguments -----------------------------------------------------------------
+MODE=run
+DRY_RUN=false
+PI_ARGS=()
+parse_args() {
+    while [ $# -gt 0 ]; do
+        case "$1" in
+        --check) MODE=check ;;
+        --shell) MODE=shell ;;
+        --dry-run) DRY_RUN=true ;;
+        --policy)
+            [ -n "${2:-}" ] || die "$E_CONFIG" "--policy needs strict, balanced or off"
+            POLICY_OVERRIDE="$2"
+            shift
+            ;;
+        --policy=*) POLICY_OVERRIDE="${1#--policy=}" ;;
+        --help-guarded)
+            sed -n '4,17p' "$0" | sed 's/^# \{0,1\}//'
+            exit 0
+            ;;
+        *) break ;;
+        esac
+        shift
+    done
+    PI_ARGS=("$@")
+    local arg
+    for arg in "${PI_ARGS[@]}"; do
+        case "$arg" in
+        --no-extensions | -ne | --agent-dir | --agent-dir=* | --session-dir | --session-dir=*)
+            die "$E_CONFIG" "'$arg' would bypass the guard or the sandboxed state; not allowed here"
+            ;;
+        esac
+    done
+    case "${PI_ARGS[0]:-}" in
+    install | remove | uninstall | update | config)
+        die "$E_CONFIG" "'pi ${PI_ARGS[0]}' changes Pi itself; run it outside the sandbox (plain 'pi'), then 'pi-guarded --check'"
+        ;;
+    esac
+}
+
+# --- preflight (fail closed) ---------------------------------------------------
+# System mode: every file of the install is owned by LOCK_UID (root) and not
+# writable by this user, and every directory from the install up to / is
+# root-owned and not writable (or sticky): otherwise a root-owned file could
+# still be renamed away and replaced. As container/lock-check.sh.
+lock_check() {
+    local bad dir
+    bad=$(find "$SYSTEM_DIR" \( ! -user "$LOCK_UID" -o -writable \) -print -quit 2>/dev/null) ||
+        die "$E_GUARD" "cannot inspect $SYSTEM_DIR"
+    [ -z "$bad" ] || die "$E_GUARD" "$bad is not locked (not root-owned, or writable by $(id -un)); reinstall with native/install.sh --system"
+    dir="$SYSTEM_DIR"
+    while [ "$dir" != / ]; do
+        dir=$(dirname "$dir")
+        [ "$LOCK_UID" = 0 ] || break # test seam: the temp parents are the user's
+        [ "$(stat -c %u "$dir")" = 0 ] || die "$E_GUARD" "directory not root-owned: $dir"
+        if [ -w "$dir" ] && [ ! -k "$dir" ]; then
+            die "$E_GUARD" "directory writable without the sticky bit: $dir"
+        fi
+    done
+}
+
+preflight() {
+    command -v bwrap >/dev/null 2>&1 || die "$E_GUARD" "bubblewrap (bwrap) not found"
+    command -v node >/dev/null 2>&1 || die "$E_GUARD" "node not found"
+    [ -d "$GUARD_SRC" ] || die "$E_GUARD" "guard not installed at $GUARD_SRC (run native/install.sh)"
+    [ -f "$MANIFEST" ] || die "$E_GUARD" "install manifest missing: $MANIFEST"
+
+    # 1. The install is exactly what the installer put there: no file changed,
+    #    none added or removed (Pi loads what the guard imports, so a stray
+    #    file is refused too), no symlink; in system mode also root-owned.
+    [ "$SYSTEM_MODE" = true ] && lock_check
+    local expected actual
+    expected=$(cut -c67- "$MANIFEST" | LC_ALL=C sort)
+    actual=$(cd "$MANIFEST_ROOT" && find . -type f ! -path ./manifest.sha256 -printf '%P\n' | LC_ALL=C sort)
+    if [ "$expected" != "$actual" ] ||
+        ! (cd "$MANIFEST_ROOT" && sha256sum --quiet --strict -c "$MANIFEST" >/dev/null 2>&1); then
+        die "$E_GUARD" "the installed guard differs from its manifest; reinstall it (native/install.sh)"
+    fi
+    if find "$MANIFEST_ROOT" -type l -print -quit | grep -q .; then
+        die "$E_GUARD" "the guard install contains a symlink; reinstall it"
+    fi
+
+    # 2. The guard's own boot check, in the mode this session uses.
+    if ! PI_DOCKERIZED_POLICY="$SECURITY_POLICY" PI_DOCKERIZED_TEST="" \
+        node "$GUARD_SRC/selftest.mjs"; then
+        die "$E_GUARD" "the security guard failed its self-test"
+    fi
+    local site_home
+    site_home=$(PI_DOCKERIZED_TEST="" node "$GUARD_SRC/selftest.mjs" --site |
+        node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>console.log(JSON.parse(s).agentHome))')
+    [ "$(canonical "$site_home")" = "$HOME_REAL" ] ||
+        die "$E_GUARD" "the guard's site.json names $site_home, not this home; reinstall it"
+
+    # 3. The settings keep the security keys (project trust, tools, telemetry,
+    #    session dir) and none of the keys that run commands or load code.
+    [ -f "$AGENT_DIR/settings.json" ] ||
+        die "$E_GUARD" "no $AGENT_DIR/settings.json (Pi's defaults are not pinned); run native/install.sh"
+    if ! node "$SUPPORT_DIR/ext-agent.mjs" --base "$SUPPORT_DIR/settings.base.json" \
+        check "$AGENT_DIR/settings.json"; then
+        die "$E_GUARD" "the Pi settings loosen the sandbox; fix them or run: native/install.sh --enforce-settings"
+    fi
+
+    # 4. Outside the sandbox a plain `pi` finds the guard through the link in
+    #    the agent dir; inside, the launcher binds it whatever is there.
+    if [ "$SYSTEM_MODE" = true ] && [ "$(readlink "$GUARD_DIR" 2>/dev/null)" != "$GUARD_SRC" ]; then
+        warn "$GUARD_DIR is not a link to $GUARD_SRC: a plain 'pi' runs without the guard (native/install.sh --system repairs it)"
+    fi
+    local ext
+    for ext in "$AGENT_DIR"/extensions/*; do
+        [ -e "$ext" ] || [ -L "$ext" ] || continue
+        [ "$ext" = "$GUARD_DIR" ] && continue
+        warn "extra extension loaded in the sandbox: ${ext##*/}"
+    done
+}
+
+# Runtime state Pi writes; seeded so every bind has a source (as state.sh).
+seed_state() {
+    umask 077
+    mkdir -p "$AGENT_DIR/sessions"
+    local f
+    for f in auth.json mcp-auth.json trust.json; do
+        [ -s "$AGENT_DIR/$f" ] || printf '{}\n' >"$AGENT_DIR/$f"
+    done
+    for f in mcp.log audit.log; do
+        [ -f "$AGENT_DIR/$f" ] || : >"$AGENT_DIR/$f"
+    done
+    [ -d "$HOME/.npm" ] || mkdir -p "$HOME/.npm"
+}
+
+# --- project -------------------------------------------------------------------
+resolve_project() {
+    PROJECT=$(canonical "$PWD")
+    [ -d "$PROJECT" ] || die "$E_CONFIG" "not a directory: $PROJECT"
+    within "$HOME_REAL" "$PROJECT" && die "$E_CONFIG" "refusing to run in $PROJECT: it is the home or one of its ancestors"
+    if [ -n "$HOST_HOME_REAL" ] && within "$HOST_HOME_REAL" "$PROJECT"; then
+        die "$E_CONFIG" "refusing to run in $PROJECT: it is the host home or one of its ancestors"
+    fi
+    protected_source "$PROJECT" && die "$E_CONFIG" "refusing to run in $PROJECT: protected location"
+    return 0
+}
+
+# --- bwrap arguments -----------------------------------------------------------
+BWRAP=()
+
+ro_bind() { BWRAP+=(--ro-bind "$1" "$1"); }
+rw_bind() { BWRAP+=(--bind "$1" "$1"); }
+
+# Read-only .git entries (project, nested repositories, in-project gitdirs),
+# as build_git_readonly_args in lib/config/git-protect.sh.
+GIT_RO_COUNT=0
+add_git_readonly() {
+    [ "$GIT_READONLY" = true ] || return 0
+    local entry line target
+    local -a sources=()
+    while IFS= read -r -d '' entry; do
+        if [ -L "$entry" ]; then
+            target=$(canonical "$entry")
+            [ -e "$target" ] && within "$target" "$PROJECT" && sources+=("$target")
+            continue
+        fi
+        sources+=("$entry")
+        if [ -f "$entry" ] && [ "${entry##*/}" = .git ]; then
+            IFS= read -r line 2>/dev/null <"$entry" || true
+            [[ "$line" == "gitdir: "* ]] || continue
+            target="${line#gitdir: }"
+            [[ "$target" == /* ]] || target="$(dirname "$entry")/$target"
+            target=$(canonical "$target")
+            [ -d "$target" ] && within "$target" "$PROJECT" && sources+=("$target")
+        fi
+    done < <(find "$PROJECT" -maxdepth "$GIT_SCAN_DEPTH" -name node_modules -prune -o \
+        -name .git -prune -print0 -o -name .gitmodules -print0 2>/dev/null)
+    [ "${#sources[@]}" -gt 0 ] || return 0
+    local src
+    while IFS= read -r -d '' src; do
+        if [ "$GIT_RO_COUNT" -ge "$GIT_MOUNT_MAX" ]; then
+            warn "more than $GIT_MOUNT_MAX git entries; the rest stay writable (reported at exit)"
+            break
+        fi
+        ro_bind "$src"
+        GIT_RO_COUNT=$((GIT_RO_COUNT + 1))
+    done < <(printf '%s\0' "${sources[@]}" | LC_ALL=C sort -z -u)
+    add_worktree_common
+}
+
+# A linked worktree's main repository (outside the project): read-only, and
+# only when its pointers have the shape git creates (detect_git_worktree).
+add_worktree_common() {
+    local line gitdir common back
+    [ -f "$PROJECT/.git" ] && [ ! -L "$PROJECT/.git" ] || return 0
+    IFS= read -r line 2>/dev/null <"$PROJECT/.git" || return 0
+    [[ "$line" == "gitdir: "* ]] || return 0
+    gitdir="${line#gitdir: }"
+    [[ "$gitdir" == /* ]] || gitdir="$PROJECT/$gitdir"
+    gitdir=$(canonical "$gitdir")
+    [ "$(basename "$(dirname "$gitdir")")" = worktrees ] || return 0
+    common=$(dirname "$(dirname "$gitdir")")
+    within "$common" "$PROJECT" && return 0
+    IFS= read -r back 2>/dev/null <"$gitdir/gitdir" || return 0
+    [ "$(canonical "$back")" = "$PROJECT/.git" ] || return 0
+    protected_source "$common" && return 0
+    ro_bind "$common"
+    GIT_RO_COUNT=$((GIT_RO_COUNT + 1))
+}
+
+build_bwrap_args() {
+    local p
+    BWRAP=(
+        --ro-bind / /
+        --dev /dev
+        --proc /proc
+        --unshare-pid --unshare-ipc --unshare-uts --unshare-cgroup-try
+        --hostname pi-guarded
+        --die-with-parent
+        --cap-drop ALL
+    )
+    [ "$NETWORK" = none ] && BWRAP+=(--unshare-net)
+    # TIOCSTI keystroke injection into the terminal: only where the kernel
+    # still allows it (new session = no controlling tty for the TUI).
+    if [ "$(cat /proc/sys/dev/tty/legacy_tiocsti 2>/dev/null || echo 1)" != 0 ]; then
+        BWRAP+=(--new-session)
+    fi
+
+    # Hide the host and every shared runtime directory.
+    local -a hidden=(/run/host /run/user /run/dbus /run/media /var/mnt /tmp)
+    [ -n "$HOST_HOME_REAL" ] && hidden+=("$HOST_HOME_REAL")
+    hidden+=("$HOME_REAL" "${HIDE[@]}")
+    for p in "${hidden[@]}"; do
+        p=$(canonical "$(expand_tilde "$p")")
+        [ -d "$p" ] && [ "$p" != / ] && BWRAP+=(--tmpfs "$p")
+    done
+    BWRAP+=(--dir "$SCRATCH_DIR" --perms 0700 --dir "/run/user/$(id -u)")
+
+    # The agent dir: an empty tmpfs, then every existing entry bound on top,
+    # read-only except the runtime state. Pi creates entries next to its
+    # files (proper-lockfile's auth.json.lock, crashes.json, tmp/): they land
+    # in the tmpfs and vanish with the session, so nothing new persists and
+    # nothing existing changes. Stale *.lock entries from outside are left out.
+    local entry forced path
+    local -A writable=()
+    for entry in "${AGENT_RW_DEFAULT[@]}" "${AGENT_RW[@]}"; do
+        [[ "$entry" == */* || "$entry" == .* || -z "$entry" ]] &&
+            die "$E_CONFIG" "agent.rw '$entry': give one entry name of the agent dir"
+        for forced in "${AGENT_RO_FORCED[@]}"; do
+            [ "$entry" = "$forced" ] && die "$E_CONFIG" "agent.rw '$entry' must stay read-only"
+        done
+        writable[$entry]=1
+    done
+    BWRAP+=(--tmpfs "$AGENT_REAL")
+    for path in "$AGENT_REAL"/* "$AGENT_REAL"/.[!.]*; do
+        [ -e "$path" ] || [ -L "$path" ] || continue
+        entry="${path##*/}"
+        case "$entry" in *.lock) continue ;; esac
+        # System mode: extensions/ and AGENTS.md come from /etc (below).
+        if [ "$SYSTEM_MODE" = true ] && { [ "$entry" = extensions ] || [ "$entry" = AGENTS.md ]; }; then
+            continue
+        fi
+        if [ -L "$path" ]; then
+            BWRAP+=(--symlink "$(readlink "$path")" "$path")
+        elif [ -n "${writable[$entry]:-}" ]; then
+            rw_bind "$path"
+        else
+            ro_bind "$path"
+        fi
+    done
+
+    # System mode: the root-owned guard is the one Pi discovers, whatever the
+    # user's extensions/ holds (its other extensions stay, read-only), and the
+    # root-owned AGENTS.md is the session's.
+    if [ "$SYSTEM_MODE" = true ]; then
+        BWRAP+=(--tmpfs "$AGENT_REAL/extensions")
+        for path in "$AGENT_REAL"/extensions/* "$AGENT_REAL"/extensions/.[!.]*; do
+            [ -e "$path" ] || [ -L "$path" ] || continue
+            [ "$path" = "$AGENT_REAL/extensions/pi-security-guard" ] && continue
+            if [ -L "$path" ]; then
+                BWRAP+=(--symlink "$(readlink "$path")" "$path")
+            else
+                ro_bind "$path"
+            fi
+        done
+        BWRAP+=(--ro-bind "$GUARD_SRC" "$AGENT_REAL/extensions/pi-security-guard")
+        BWRAP+=(--ro-bind "$SYSTEM_DIR/AGENTS.md" "$AGENT_REAL/AGENTS.md")
+        BWRAP+=(--remount-ro "$AGENT_REAL/extensions")
+    fi
+
+    # Extra home content, read-only then read-write.
+    local src
+    for src in "${MOUNT_RO[@]}"; do
+        src=$(expand_tilde "$src")
+        [ -e "$src" ] || continue
+        src=$(canonical "$src")
+        protected_source "$src" && die "$E_CONFIG" "mount.ro '$src' is a protected location"
+        ro_bind "$src"
+    done
+    for src in "${MOUNT_RW[@]}"; do
+        src=$(expand_tilde "$src")
+        [ -e "$src" ] || continue
+        src=$(canonical "$src")
+        protected_source "$src" && die "$E_CONFIG" "mount.rw '$src' is a protected location"
+        rw_bind "$src"
+    done
+    # The host allow rules, read-only, where the guard is told to read them.
+    if [ -f "$CONFIG_DIR/allow.json" ]; then
+        ro_bind "$CONFIG_DIR/allow.json"
+        ALLOW_FILE="$CONFIG_DIR/allow.json"
+    fi
+
+    # The project, then its git metadata read-only on top.
+    rw_bind "$PROJECT"
+    add_git_readonly
+    BWRAP+=(--chdir "$PROJECT")
+}
+
+# --- environment -----------------------------------------------------------------
+# Rebuild the environment from nothing: the pass-through names, the secrets
+# file and the guard's settings. Exported in a subshell (never on a command
+# line, where /proc/*/cmdline would show the secrets).
+launch_env() {
+    local v name value lineno=0 path_out="" part
+    local -a parts=()
+    local -A keep=()
+    IFS=: read -r -a parts <<<"$SANDBOX_PATH"
+    for part in "${parts[@]}" "$AGENT_REAL/bin"; do
+        path_out="${path_out:+$path_out:}$(expand_tilde "$part")"
+    done
+    for name in "${ENV_PASS[@]}"; do
+        [[ "$name" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || die "$E_CONFIG" "env.pass '$name' is not a variable name"
+        env_key_forbidden "$name" && die "$E_CONFIG" "env.pass '$name' controls the sandbox or the runtime"
+        [ -n "${!name+x}" ] && keep[$name]="${!name}"
+    done
+    while IFS= read -r v; do
+        unset "$v" 2>/dev/null || true
+    done < <(compgen -e)
+    # die() below still needs coreutils.
+    export PATH=/usr/bin:/bin
+    for name in "${!keep[@]}"; do export "$name=${keep[$name]}"; done
+
+    if [ -f "$ENV_FILE" ]; then
+        while IFS= read -r v || [ -n "$v" ]; do
+            lineno=$((lineno + 1))
+            v="${v%$'\r'}"
+            [[ -z "${v//[[:space:]]/}" || "$v" == \#* ]] && continue
+            name="${v%%=*}"
+            value="${v#*=}"
+            [[ "$v" == *=* && "$name" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] ||
+                die "$E_CONFIG" "$ENV_FILE:$lineno: not a KEY=VALUE line"
+            env_key_forbidden "$name" && die "$E_CONFIG" "$ENV_FILE:$lineno: $name controls the sandbox or the runtime"
+            export "$name=$value"
+        done <"$ENV_FILE"
+    fi
+
+    export HOME="$HOME_REAL" USER="$CURRENT_USER" LOGNAME="$CURRENT_USER" SHELL=/bin/bash
+    export PATH="$path_out" TMPDIR=/tmp XDG_RUNTIME_DIR="/run/user/$CURRENT_UID"
+    export PI_CODING_AGENT_DIR="$AGENT_REAL" PI_SKIP_VERSION_CHECK=1 PI_TELEMETRY=0 JITI_FS_CACHE=false
+    export PI_DOCKERIZED_POLICY="$SECURITY_POLICY" PI_DOCKERIZED_ALLOWED_TOOLS="$ALLOWED_TOOLS"
+    export PI_DOCKERIZED_AUDIT_FILE="$AGENT_REAL/audit.log" PI_GUARDED=1
+    if [ "$GIT_HARDENING" = true ]; then export PI_DOCKERIZED_GIT_HARDENING=1; else export PI_DOCKERIZED_GIT_HARDENING=0; fi
+    [ -n "${ALLOW_FILE:-}" ] && export PI_DOCKERIZED_ALLOW_FILE="$ALLOW_FILE"
+    return 0
+}
+
+# --- post-session git check (git_watch_* in lib/config/git-protect.sh) ---------
+GIT_RISKY_CONFIG_RE='^[[:space:]]*(\[include(if)?|(hookspath|fsmonitor|sshcommand|askpass|pager|editor|helper|program|external|clean|smudge|process|templatedir)[[:space:]]*=)'
+git_watch_reason() {
+    local path="$1" keys
+    case "$path" in
+    */hooks/*.sample) return 0 ;;
+    */hooks/*) echo "hook written" ;;
+    */config | */config.worktree)
+        [ -f "$path" ] && [ ! -L "$path" ] || return 0
+        keys=$(LC_ALL=C grep -Eio "$GIT_RISKY_CONFIG_RE" "$path" 2>/dev/null |
+            tr -d ' \t=[' | tr '[:upper:]' '[:lower:]' | LC_ALL=C sort -u | paste -s -d, -)
+        [ -z "$keys" ] || echo "config sets $keys"
+        ;;
+    */commondir) echo "commondir written (points git at another directory)" ;;
+    */.gitmodules) echo ".gitmodules written" ;;
+    */.git) if [ -L "$path" ]; then echo "symlinked .git created"; else echo "gitfile written"; fi ;;
+    esac
+}
+git_watch_report() {
+    [ -n "${GIT_MARK:-}" ] && [ -f "$GIT_MARK" ] || return 0
+    local path reason header=false
+    while IFS= read -r -d '' path; do
+        reason=$(git_watch_reason "$path")
+        [ -n "$reason" ] || continue
+        if [ "$header" = false ]; then
+            warn "Git metadata changed during the session; review it before running git there:"
+            header=true
+        fi
+        warn "  ${path#"$PROJECT"/}: $reason"
+    done < <(find "$PROJECT" -maxdepth $((GIT_SCAN_DEPTH + 4)) \
+        \( -name node_modules -o -path '*/.git/objects' -o -path '*/.git/modules/*/objects' \
+        -o -path '*/.git/lfs' -o -path '*/.git/logs' \) -prune -o \
+        -cnewer "$GIT_MARK" \
+        \( -path '*/.git/hooks/*' -o -path '*/.git/modules/*/hooks/*' \
+        -o -path '*/.git/config' -o -path '*/.git/config.worktree' -o -path '*/.git/commondir' \
+        -o -path '*/.git/modules/*/config' -o \( -name .git ! -type d \) -o -name .gitmodules \) \
+        -print0 2>/dev/null)
+    rm -f "$GIT_MARK"
+}
+
+summary() {
+    local net="$NETWORK" git="read-only=$GIT_READONLY ro-mounts=$GIT_RO_COUNT hardening=$GIT_HARDENING"
+    info "Project:  $PROJECT"
+    info "Install:  $([ "$SYSTEM_MODE" = true ] && echo "system ($SYSTEM_DIR, root-owned) floor=$FLOOR_POLICY" || echo "user ($GUARD_SRC)")"
+    info "Guard:    $(node "$GUARD_SRC/selftest.mjs" --version) policy=$SECURITY_POLICY${ALLOWED_TOOLS:+ allowed_tools=$ALLOWED_TOOLS}"
+    info "Sandbox:  bwrap network=$net home=tmpfs host-home=hidden scratch=$SCRATCH_DIR"
+    info "Git:      $git"
+    info "Config:   autodetect=$AUTODETECT env-pass=${#ENV_PASS[@]} ro-mounts=${#MOUNT_RO[@]} rw-mounts=${#MOUNT_RW[@]} agent-rw=${#AGENT_RW[@]}"
+}
+
+# --- main ---------------------------------------------------------------------------
+main() {
+    # With a system install, only its root-owned launcher runs: a user-mode
+    # copy (or the repo's) hands over to it.
+    if [ "$SYSTEM_MODE" = true ] && [ -x "$SYSTEM_DIR/bin/pi-guarded" ] &&
+        [ "$(readlink -f "$0")" != "$(readlink -f "$SYSTEM_DIR/bin/pi-guarded")" ]; then
+        exec "$SYSTEM_DIR/bin/pi-guarded" "$@"
+    fi
+    POLICY_OVERRIDE=""
+    parse_args "$@"
+    load_config
+    load_system_floors
+    if [ -n "$POLICY_OVERRIDE" ]; then
+        case "$POLICY_OVERRIDE" in strict | balanced | off) SECURITY_POLICY="$POLICY_OVERRIDE" ;;
+        *) die "$E_CONFIG" "--policy must be strict, balanced or off" ;;
+        esac
+    fi
+    apply_system_floors
+    CURRENT_USER=$(id -un)
+    CURRENT_UID=$(id -u)
+
+    preflight
+    seed_state
+    resolve_project
+    build_bwrap_args
+    summary
+
+    local -a cmd
+    case "$MODE" in
+    check)
+        info "preflight passed"
+        return 0
+        ;;
+    shell) cmd=(/bin/bash --noprofile --norc) ;;
+    run) cmd=("$AGENT_REAL/bin/pi" "${PI_ARGS[@]}") ;;
+    esac
+    [ -x "${cmd[0]}" ] || die "$E_CONFIG" "not executable: ${cmd[0]}"
+
+    if [ "$DRY_RUN" = true ]; then
+        printf '%q ' bwrap "${BWRAP[@]}" -- "${cmd[@]}"
+        printf '\n'
+        return 0
+    fi
+
+    GIT_MARK=""
+    if [ "$GIT_HARDENING" = true ]; then
+        GIT_MARK=$(mktemp "${TMPDIR:-/tmp}/pi-guarded-git.XXXXXX" 2>/dev/null) || GIT_MARK=""
+    fi
+    # A handler (not an ignore): children get the default action back.
+    trap ':' INT
+    local status=0
+    (
+        launch_env
+        exec bwrap "${BWRAP[@]}" -- "${cmd[@]}"
+    ) || status=$?
+    trap - INT
+    git_watch_report
+    return "$status"
+}
+
+# Sourced (native/install.sh reuses protected_source and the path helpers):
+# define everything, run nothing.
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+    main "$@"
+fi

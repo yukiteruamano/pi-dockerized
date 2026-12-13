@@ -5,9 +5,55 @@ Notable changes per release. The wrapper version is `WRAPPER_VERSION` in
 `extensions/pi-security-guard/policy.mjs` (shown by `pi-dockerized version`).
 Maintainers tag releases (`vX.Y.Z`); tags trigger the image workflow.
 
-## Unreleased — guard 11
+## Unreleased — guard 12
+
+### Native install (no Docker)
+
+- `native/install.sh` and `pi-guarded` run a native Pi (e.g. in a toolbox on
+  Fedora Kinoite/Silverblue) with the guard and a bubblewrap sandbox instead of
+  the image: everything installs under `$HOME`. The launcher fails closed on a
+  guard that differs from its install manifest, a failed self-test or settings
+  that loosen the sandbox; rebuilds the environment from scratch; hides the
+  host home, the toolbox home, `/run/host`, `/run/user` (D-Bus, agents) and
+  `/tmp`; binds the agent dir read-only with only the runtime state writable;
+  mounts `.git` (nested repositories included) read-only; and reports Git
+  metadata changed during the session. `install.sh` detects the PATH tools,
+  the variables `mcp.json`/`models.json` interpolate and the exported
+  `*_API_KEY`/`*_API_TOKEN` ones (passed by
+  name) and the packages' state dirs into `auto.conf`, creates or pins
+  `settings.json` (`--enforce-settings`), and ends by starting Pi in the
+  sandbox; `--dry-run` shows all of it without writing. See `native/README.md`.
+
+- `native/install.sh --system` installs into the toolbox's `/etc/pi-guard`,
+  root-owned: guard, manifest, launcher, AGENTS.md and `system.conf` floors
+  (`--policy`, Git read-only/hardening, `--network-none`) that the user config
+  and `--policy` cannot lower. Only `native/install-system.sh` runs as root
+  (no repo code: file checks, copy, chown, manifest). `pi-guarded` checks the
+  root ownership up to `/` before the manifest, binds the root-owned guard and
+  AGENTS.md into the sandbox, and a user-mode launcher hands over to it.
 
 ### Security
+
+- `site.json` may carry `minPolicy` and `gitHardening` floors: the guard
+  raises `PI_DOCKERIZED_POLICY`/`_GIT_HARDENING` to them, never lowers.
+- Backstops for persistence outside the sandbox (shell start-up files,
+  autostart, `systemd --user` units and `systemctl --user enable`,
+  `systemd-run`, `crontab` but `-l`, `at`/`batch`, `authorized_keys`,
+  `~/.local/bin`), `pkexec`/`su`/`doas`/`run0`, desktop secret stores
+  (`secret-tool`, `pass`, KWallet), the toolbox's own storage
+  (`~/.local/share/containers`, `podman unshare`, `nsenter`) and
+  `~/.config/pi-guard` (the secrets file).
+- The guard reads an optional `site.json` (written only by the native install)
+  for its agent home, the spellings that reach it through symlinks and its
+  scratch dir; the image keeps `/home/coder` and `/tmp/pi`. A malformed file
+  fails the self-test instead of falling back to the image paths.
+- New backstops in every mode: commands that run on the host outside a
+  toolbox (`flatpak-spawn`, `host-spawn`, `distrobox-host-exec`), `/run/host`,
+  the session D-Bus and its tools, a nested `pi --no-extensions`/`--agent-dir`/
+  `--extension` or `PI_CODING_AGENT_DIR=`, and host secrets (`~/.config/gh`,
+  `gcloud`, browser profiles, keyrings, `.password-store`, `.gnupg`,
+  `.keychain`, Claude credentials, shell history).
+- `ext-agent.mjs --base FILE` checks settings against another reference copy.
 
 - `setting.allowed_tools` can scope Composio's multi-execute tool to exact action
   slugs (`tool=...`), so strict sessions can use selected read-only app tools

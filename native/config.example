@@ -1,0 +1,61 @@
+# pi-guarded configuration (~/.config/pi-guard/config) — yours; the installer
+# never rewrites it.
+#
+# INI-style `key=value`, one per line; `#` starts a comment. Keys marked
+# (repeatable) add to a list. A leading `~` means $HOME (the toolbox home, not
+# the host's). The sandbox never sees this directory.
+#
+# Read in three layers: the launcher's defaults, then auto.conf (what
+# native/install.sh detected: PATH tools, variables, package state dirs;
+# rewritten by every install), then this file. Single settings here win;
+# repeatable keys add to the earlier layers.
+
+# Guard policy: strict | balanced | off (the built-in backstops stay on in
+# every mode). Per run: `pi-guarded --policy strict`.
+setting.security_policy=balanced
+
+# strict mode only: tools the policy does not model (MCP, extensions) that are
+# allowed, comma-separated: `name` or `name:scope+scope` (see SECURITY.md).
+setting.allowed_tools=
+
+# Mount the project's .git/.gitmodules (and nested ones) read-only. With false,
+# git add/commit/stash work inside the session; the guard still refuses direct
+# writes to .git, unsafe `git config` keys and, with git_hardening, `clean -f`,
+# `reset --hard` and forced pushes.
+setting.git_readonly=true
+setting.git_hardening=true
+
+# Network: host (shared, Pi needs it for the model API) | none.
+setting.network=host
+
+# Ignore auto.conf entirely (then list PATH, mounts and variables here).
+# setting.autodetect=false
+
+# Secrets for the session: KEY=VALUE lines, passed as environment. Only these,
+# the env.pass names and the terminal/locale variables reach the session.
+# setting.env_file=~/.config/pi-guard/env
+
+# PATH inside the sandbox (replaces the detected one).
+# setting.path=~/.local/bin:/usr/local/bin:/usr/bin:/bin
+
+# More host variables passed through by name (repeatable). Defaults: TERM,
+# COLORTERM, LANG, LC_ALL, LC_CTYPE, TZ, NO_COLOR.
+# env.pass=OPENROUTER_API_KEY
+
+# The home is an empty tmpfs inside the sandbox. Always there: ~/.local/bin,
+# ~/.gitconfig (read-only), ~/.npm and ~/.pi-lens (read-write).
+# Read-only (repeatable):
+# mount.ro=~/.cargo/bin
+# Read-write, kept after the session (repeatable):
+# mount.rw=~/.cache/uv
+
+# Agent-dir entries the session may write besides sessions/, auth.json,
+# mcp-auth.json, mcp.log, audit.log, models-store.json and the detected
+# package dirs (repeatable). settings.json, npm/, extensions/, AGENTS.md,
+# mcp.json, trust.json, models.json and agents/ always stay read-only.
+# agent.rw=my-package-state
+
+# Extra paths hidden behind an empty tmpfs (repeatable). Always hidden: the
+# host home, /run/host, /run/user, /run/dbus, /run/media, /var/mnt and /tmp
+# (the session gets a private /tmp with /tmp/pi as its scratch dir).
+# hide=/var/log

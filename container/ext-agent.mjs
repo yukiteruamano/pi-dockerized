@@ -11,6 +11,8 @@
 //                                  defaults when missing, then enforce
 //   ext-agent.mjs enforce <dir>    reapply the security keys, keep everything else
 //   ext-agent.mjs check <file> [--host]
+//   ext-agent.mjs --base <file> ...  compare with <file> instead of the baked
+//                                  settings.base.json (native installs)
 //                                  exit 1 unless <file> holds the security keys
 //                                  and none of PACKAGE_DENIED_KEYS; --host also
 //                                  rejects keys that are not preferences (see
@@ -194,8 +196,8 @@ export function enforced(settings, base) {
   return out;
 }
 
-function enforce(dir, { create }) {
-  const base = readJson(BASE_PATH);
+function enforce(dir, { create, basePath = BASE_PATH }) {
+  const base = readJson(basePath);
   const file = join(dir, "settings.json");
   mkdirSync(dir, { recursive: true });
   if (!existsSync(file)) {
@@ -210,15 +212,27 @@ function enforce(dir, { create }) {
 }
 
 function main(argv) {
-  const [command, target, flag] = argv;
-  if (!target) throw new Error("usage: ext-agent.mjs seed|enforce <dir> | check <file> [--host]");
+  // `--base FILE` replaces the baked reference copy: native installs
+  // (native/install.sh) keep their own, with no image path in it.
+  const args = [...argv];
+  let basePath = BASE_PATH;
+  const at = args.indexOf("--base");
+  if (at !== -1) {
+    basePath = args[at + 1];
+    if (!basePath) throw new Error("--base needs a file");
+    args.splice(at, 2);
+  }
+  const [command, target, flag] = args;
+  if (!target) {
+    throw new Error("usage: ext-agent.mjs [--base FILE] seed|enforce <dir> | check <file> [--host]");
+  }
   if (command === "seed" || command === "enforce") {
-    const result = enforce(target, { create: command === "seed" });
+    const result = enforce(target, { create: command === "seed", basePath });
     if (result !== "ok") console.log(`settings.json ${result}`);
     return 0;
   }
   if (command === "check") {
-    const found = violations(readJson(target), readJson(BASE_PATH), {
+    const found = violations(readJson(target), readJson(basePath), {
       host: flag === "--host",
     });
     if (found.length === 0) return 0;

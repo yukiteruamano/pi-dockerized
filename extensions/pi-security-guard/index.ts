@@ -63,14 +63,16 @@ import {
   selectRules,
 } from "./policy.mjs";
 import { pathToFileURL } from "node:url";
+import { effectiveGitHardening, effectivePolicy } from "./site.mjs";
 
 const KNOWN_MODES = ["strict", "balanced", "off"];
-const POLICY_MODE = (
-  process.env.PI_DOCKERIZED_POLICY || "balanced"
-).toLowerCase();
+const REQUESTED_MODE = (process.env.PI_DOCKERIZED_POLICY || "balanced").toLowerCase();
+// Raised to the floor of a system install (site.json minPolicy), if any.
+const POLICY_MODE = effectivePolicy(REQUESTED_MODE);
 const ALLOW_FILE = process.env.PI_DOCKERIZED_ALLOW_FILE || "";
-// Only an explicit "0" turns the destructive-git backstop off.
-const GIT_HARDENING = process.env.PI_DOCKERIZED_GIT_HARDENING !== "0";
+// Only an explicit "0" turns the destructive-git backstop off, and never
+// where site.json pins it (gitHardening).
+const GIT_HARDENING = effectiveGitHardening(process.env.PI_DOCKERIZED_GIT_HARDENING);
 const AUDIT_FILE =
   process.env.PI_DOCKERIZED_AUDIT_FILE || "/home/coder/.pi/agent/audit.log";
 const MAX_AUDIT_BYTES = 1024 * 1024;
@@ -81,8 +83,8 @@ const KEEP_AUDIT_BYTES = 256 * 1024;
 const warn = (message: string) =>
   console.error(`[pi-security-guard] WARNING: ${message}`);
 
-if (!KNOWN_MODES.includes(POLICY_MODE)) {
-  warn(`unknown policy "${POLICY_MODE}", using "balanced"`);
+if (!KNOWN_MODES.includes(REQUESTED_MODE)) {
+  warn(`unknown policy "${REQUESTED_MODE}", using "balanced"`);
 }
 
 const loadCompiled = (url: URL) =>

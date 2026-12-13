@@ -187,6 +187,22 @@ baked security extension (`extensions/pi-security-guard/`).
 - **Prompt injection is only partly mitigated.** Rules and hooks reduce impact;
   they do not make the agent trustworthy. Review its actions.
 
+## Native install (`pi-guarded`)
+
+`native/` runs the same guard for a Pi installed in a toolbox or distrobox,
+with bubblewrap in place of the container (see `native/README.md`). The guard
+learns the host's agent home from `site.json`; the launcher fails closed on a
+guard that differs from its install manifest, a failed self-test or loosening
+settings. Differences from the image: the guard files are owned by the user
+(read-only only inside the sandbox, so an unsandboxed `pi` can change them and
+the next launch refuses), and the network namespace is the host's unless
+`setting.network=none`, so abstract Unix sockets and localhost services stay
+reachable. `--system` moves the guard, its manifest, the launcher and the
+`system.conf` floors into the toolbox's `/etc/pi-guard`, root-owned (checked
+up to `/` at every launch): then only the toolbox's `sudo` password, or the
+toolbox's storage rewritten from the host (`~/.local/share/containers`,
+hidden from the sandbox and refused by the guard), can change them.
+
 ## Reporting a vulnerability
 
 Open a private security advisory on the repository, or email the maintainers.

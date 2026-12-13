@@ -220,6 +220,29 @@ check(
   );
 }
 
+// --- --base: the native install's reference keys (no image path in them) -------------
+{
+  const nativeBase = join(here, "..", "native", "settings.base.json");
+  const nb = JSON.parse(readFileSync(nativeBase, "utf8"));
+  check("native base asks before trusting a project", nb.defaultProjectTrust === "ask");
+  check("native base pins no session dir", !("sessionDir" in nb));
+  const dir = fresh("native-base");
+  const file = join(dir, "settings.json");
+  writeFileSync(file, JSON.stringify({ ...nb, packages: ["npm:pi-lens"], theme: "dark" }));
+  check("--base accepts native settings with packages", run(["--base", nativeBase, "check", file]).status === 0);
+  writeFileSync(file, JSON.stringify({ ...nb, shellPath: "/bin/evil" }));
+  check("--base still refuses command keys", run(["--base", nativeBase, "check", file]).status === 1);
+  writeFileSync(file, JSON.stringify({ theme: "dark", shellPath: "/bin/evil" }));
+  run(["--base", nativeBase, "enforce", dir]);
+  const repaired = read(dir);
+  check(
+    "--base enforce writes the native keys",
+    repaired.defaultProjectTrust === "ask" && !("shellPath" in repaired) && !("sessionDir" in repaired),
+    JSON.stringify(repaired),
+  );
+  check("--base without a file is an error", run(["--base"]).status === 1);
+}
+
 rmSync(root, { recursive: true, force: true });
 
 if (failures > 0) {
