@@ -1,14 +1,14 @@
 #!/bin/bash
 set -e # Exit on first error
 
-# native/install-system.sh — the root half of `native/install.sh --system`.
+# install-system.sh — the root half of `install.sh --system`.
 # Copies a stage directory prepared (and self-tested) by the user into
 # /etc/pi-guard, root-owned and read-only for everyone else, and writes the
 # manifest the launcher checks. It runs no code from the stage: no node, no
 # self-test, nothing but file checks, cp, chown, chmod and sha256sum.
 #
-#   sudo native/install-system.sh install <stage-dir>
-#   sudo native/install-system.sh uninstall
+#   sudo install-system.sh install <stage-dir>
+#   sudo install-system.sh uninstall
 #
 # Inside a toolbox, /etc belongs to the toolbox container (writable with its
 # sudo), never to the immutable host.

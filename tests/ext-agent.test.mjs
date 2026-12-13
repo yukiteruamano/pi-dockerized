@@ -1,11 +1,9 @@
-// Test for container/ext-agent.mjs, the guard of the host-managed Pi settings.
+// Test for share/ext-agent.mjs, the guard of the Pi settings.
 //
-// Packages are installed with the official `pi install` against a host
-// directory whose settings.json sessions later mount in place of the baked one.
-// This script is what keeps the sandbox's security keys in that file: seeded
-// from the baked defaults, reapplied after every Pi command, and checked by the
-// entrypoint before every session. Package declarations and every other key
-// must survive untouched.
+// It keeps the sandbox's security keys in ~/.pi/agent/settings.json: seeded
+// from share/settings.base.json by install.sh, reapplied with
+// --enforce-settings, and checked by pi-guarded before every session.
+// Package declarations and every other key must survive untouched.
 //
 // Usage: node tests/ext-agent.test.mjs
 
@@ -21,11 +19,11 @@ import {
   enforced,
   packageProblem,
   violations,
-} from "../container/ext-agent.mjs";
+} from "../share/ext-agent.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const script = join(here, "..", "container", "ext-agent.mjs");
-const baseFile = join(here, "..", "container", "settings.base.json");
+const script = join(here, "..", "share", "ext-agent.mjs");
+const baseFile = join(here, "..", "share", "settings.base.json");
 const base = JSON.parse(readFileSync(baseFile, "utf8"));
 const root = mkdtempSync(join(tmpdir(), "ext-agent-"));
 let failures = 0;
@@ -54,15 +52,20 @@ const fresh = (name) => {
   return dir;
 };
 
-// --- The baked defaults really are the sandbox keys ---------------------------------------
-check("base defines every security key", SECURITY_KEYS.every((key) => key in base));
+// --- The reference settings really are the sandbox keys ------------------------------------
+// (sessionDir stays unpinned: Pi's default under the agent dir is the one
+// pi-guarded binds read-write.)
+check(
+  "base defines every security key but sessionDir",
+  SECURITY_KEYS.every((key) => key === "sessionDir" || key in base) && !("sessionDir" in base),
+);
 check("base asks before trusting a project", base.defaultProjectTrust === "ask");
 check("the baked settings declare no packages (they are host-managed)", !("packages" in base));
 
 // --- Pure helpers ----------------------------------------------------------------------------
 check("the baked settings have no violations", violations(base, base).length === 0);
 check("a loosened trust is a violation", violations({ ...base, defaultProjectTrust: "always" }, base).length === 1);
-check("a missing key is a violation", violations({ ...base, sessionDir: undefined }, base).length === 1);
+check("a missing key is a violation", violations({ ...base, defaultTools: undefined }, base).length === 1);
 check("a changed tool list is a violation", violations({ ...base, defaultTools: ["bash"] }, base).length === 1);
 check("a non-object is a violation", violations([], base).length === 1 && violations(null, base).length === 1);
 check("extra keys are not violations", violations({ ...base, packages: ["npm:x"], theme: "dark" }, base).length === 0);
@@ -161,9 +164,7 @@ check("check fails on a missing file", run(["check", join(dir, "nope.json")]).st
 check("check fails closed without the baked reference", run(["check", baseFile], { PI_DOCKERIZED_BASE_SETTINGS: join(dir, "nope.json") }).status === 1);
 
 // The reference override only works in test mode: a session cannot point it elsewhere.
-const bakedPath = "/usr/local/lib/pi-dockerized/settings.base.json";
-const bakedTarget = existsSync(bakedPath) ? bakedPath : baseFile;
-const live = spawnSync(process.execPath, [script, "check", bakedTarget], {
+const live = spawnSync(process.execPath, [script, "check", baseFile], {
   encoding: "utf8",
   env: {
     ...process.env,
@@ -171,14 +172,7 @@ const live = spawnSync(process.execPath, [script, "check", bakedTarget], {
     PI_DOCKERIZED_BASE_SETTINGS: join(root, "override.json"),
   },
 });
-const overrideIgnored = existsSync(bakedPath)
-  ? live.status === 0
-  : live.status === 1 && live.stderr.includes(bakedPath);
-check(
-  "the baked reference path is not overridable outside test mode",
-  overrideIgnored,
-  live.stderr,
-);
+check("the reference path is not overridable outside test mode", live.status === 0, live.stderr);
 
 // --- host settings (check --host): preferences only -------------------------------------------------
 check("the baked settings are a valid host file", run(["check", baseFile, "--host"]).status === 0);
@@ -203,26 +197,18 @@ check("unknown command fails", run(["frobnicate", dir]).status === 1);
 check("missing target fails", run(["seed"]).status === 1);
 check("no leftover files in the seeded directory", !existsSync(join(root, "seed", "settings.json.lock")));
 
-// --- examples stay valid ----------------------------------------------------------------------------
-// (kills the drift between examples/ and the enforced shapes)
-const exDir = join(here, "..", "examples");
-check(
-  "settings example passes check --host",
-  run(["check", join(exDir, "settings.json.example"), "--host"]).status === 0,
-);
+// --- the allow.json example stays a valid rule array ---------------------------------------
 {
-  const mcp = JSON.parse(readFileSync(join(exDir, "mcp.json.example"), "utf8"));
-  check("mcp example has an mcpServers object", mcp && typeof mcp.mcpServers === "object");
-  const allow = JSON.parse(readFileSync(join(exDir, "allow.json.example"), "utf8"));
+  const allow = JSON.parse(readFileSync(join(here, "..", "share", "allow.json.example"), "utf8"));
   check(
     "allow example is a rule array",
     Array.isArray(allow) && allow.every((r) => typeof r.id === "string" && typeof r.pattern === "string"),
   );
 }
 
-// --- --base: the native install's reference keys (no image path in them) -------------
+// --- --base: an explicit reference file ------------------------------------------------
 {
-  const nativeBase = join(here, "..", "native", "settings.base.json");
+  const nativeBase = join(here, "..", "share", "settings.base.json");
   const nb = JSON.parse(readFileSync(nativeBase, "utf8"));
   check("native base asks before trusting a project", nb.defaultProjectTrust === "ask");
   check("native base pins no session dir", !("sessionDir" in nb));

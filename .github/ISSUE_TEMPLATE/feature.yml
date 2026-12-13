@@ -1,5 +1,5 @@
 name: Feature request
-description: Propose a wrapper, guard or docs change
+description: Propose an installer, launcher, guard or docs change
 labels: [enhancement]
 body:
   - type: textarea

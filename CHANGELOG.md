@@ -1,15 +1,27 @@
 # Changelog
 
-Notable changes per release. The wrapper version is `WRAPPER_VERSION` in
-`bin/pi-dockerized`; the guard version is `GUARD_VERSION` in
-`extensions/pi-security-guard/policy.mjs` (shown by `pi-dockerized version`).
-Maintainers tag releases (`vX.Y.Z`); tags trigger the image workflow.
+Notable changes per release. The guard version is `GUARD_VERSION` in
+`extensions/pi-security-guard/policy.mjs` (`selftest.mjs --version`).
+Releases up to 0.18.1 were `pi-dockerized`, a Docker wrapper around the same
+guard; their entries are kept below for history.
 
 ## Unreleased — guard 12
 
+### Native only
+
+- The project is now `pi-guarded`: the guard plus a native installer and
+  launcher for a Pi in a toolbox/distrobox. The Docker harness is gone
+  (`bin/pi-dockerized`, `lib/`, `Dockerfile`, `entrypoint.sh`, `container/`,
+  completions, docs, examples, the image/e2e workflows and the release
+  signers). Layout: `install.sh`, `install-system.sh`, `bin/pi-guarded`,
+  `share/` (`AGENTS.md`, `settings.base.json`, `ext-agent.mjs`,
+  `config.example`, `allow.json.example`), the guard, `policies/`, tests.
+- `share/AGENTS.md` is one file (the sandbox rules plus the quality bar), and
+  `ext-agent.mjs` reads the `settings.base.json` next to it by default.
+
 ### Native install (no Docker)
 
-- `native/install.sh` and `pi-guarded` run a native Pi (e.g. in a toolbox on
+- `install.sh` and `pi-guarded` run a native Pi (e.g. in a toolbox on
   Fedora Kinoite/Silverblue) with the guard and a bubblewrap sandbox instead of
   the image: everything installs under `$HOME`. The launcher fails closed on a
   guard that differs from its install manifest, a failed self-test or settings
@@ -22,12 +34,12 @@ Maintainers tag releases (`vX.Y.Z`); tags trigger the image workflow.
   `*_API_KEY`/`*_API_TOKEN` ones (passed by
   name) and the packages' state dirs into `auto.conf`, creates or pins
   `settings.json` (`--enforce-settings`), and ends by starting Pi in the
-  sandbox; `--dry-run` shows all of it without writing. See `native/README.md`.
+  sandbox; `--dry-run` shows all of it without writing. See `README.md`.
 
-- `native/install.sh --system` installs into the toolbox's `/etc/pi-guard`,
+- `install.sh --system` installs into the toolbox's `/etc/pi-guard`,
   root-owned: guard, manifest, launcher, AGENTS.md and `system.conf` floors
   (`--policy`, Git read-only/hardening, `--network-none`) that the user config
-  and `--policy` cannot lower. Only `native/install-system.sh` runs as root
+  and `--policy` cannot lower. Only `install-system.sh` runs as root
   (no repo code: file checks, copy, chown, manifest). `pi-guarded` checks the
   root ownership up to `/` before the manifest, binds the root-owned guard and
   AGENTS.md into the sandbox, and a user-mode launcher hands over to it.

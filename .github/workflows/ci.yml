@@ -18,8 +18,7 @@ jobs:
 
       - name: Syntax check
         run: |
-          bash -n bin/pi-dockerized install.sh entrypoint.sh native/install.sh native/install-system.sh native/pi-guarded
-          for f in lib/*.sh lib/*/*.sh completions/*.sh scripts/*.sh container/*.sh tests/*.sh; do
+          for f in install.sh install-system.sh bin/pi-guarded scripts/*.sh tests/*.sh; do
             bash -n "$f"
           done
 
@@ -27,48 +26,15 @@ jobs:
         uses: ludeeus/action-shellcheck@00cae500b08a931fb5698e11e79bfbd38e612a38 # 2.0.0
         with:
           scandir: .
+          additional_files: bin/pi-guarded
         env:
           SHELLCHECK_OPTS: -x -S warning
-
-      # Advisory until the tree is normalized with `shfmt -w -i 4 -ci .`:
-      # then drop `continue-on-error` to enforce it.
-      - name: shfmt (advisory)
-        continue-on-error: true
-        run: |
-          go install mvdan.cc/sh/v3/cmd/shfmt@v3.10.0
-          "$(go env GOPATH)/bin/shfmt" -d -i 4 -ci bin/ lib/ install.sh entrypoint.sh scripts/ container/ completions/ tests/
 
       - name: actionlint (advisory)
         continue-on-error: true
         run: |
           go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.7
           "$(go env GOPATH)/bin/actionlint" .github/workflows/
-
-      - name: Wrapper args test
-        run: bash tests/wrapper-args.test.sh
-
-      - name: Wrapper commands test
-        run: bash tests/wrapper-commands.test.sh
-
-      - name: Config sync round-trip (ephemeral HOME, no Docker)
-        run: |
-          export HOME="$RUNNER_TEMP/fakehome"
-          export PATH="$PWD/bin:$PATH"
-          mkdir -p "$HOME"
-          bash bin/pi-dockerized config sync
-          bash bin/pi-dockerized config sync --check
-
-  dockerfile:
-    name: Dockerfile
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Hadolint
-        uses: hadolint/hadolint-action@06be81baf89a55ffd0e24b8f04a4185738dd3387 # v3.5.0
-        with:
-          dockerfile: Dockerfile
-          config: .hadolint.yaml
 
   policy:
     name: Security guard
@@ -85,7 +51,7 @@ jobs:
 
       - name: Guard syntax
         run: |
-          for f in extensions/pi-security-guard/*.mjs container/*.mjs; do node --check "$f"; done
+          for f in extensions/pi-security-guard/*.mjs share/*.mjs; do node --check "$f"; done
 
       - name: Policy regression tests
         run: node tests/security-guard.test.mjs
@@ -93,14 +59,14 @@ jobs:
       - name: Extension wiring and self-test
         run: node tests/guard-extension.test.mjs
 
-      - name: Pi Packages settings guard
+      - name: Pi settings guard
         run: node tests/ext-agent.test.mjs
 
       # Skips itself where bubblewrap cannot create user namespaces.
-      - name: Native install (pi-guarded)
+      - name: Install and sandbox (pi-guarded)
         run: |
           sudo apt-get install -y --no-install-recommends bubblewrap >/dev/null || true
-          bash tests/native-guarded.test.sh
+          bash tests/pi-guarded.test.sh
 
   guard-version:
     name: Guard version bump
@@ -114,7 +80,7 @@ jobs:
           fetch-depth: 0
 
       # Changing the guard or the pattern sets changes behavior, which must be
-      # visible in `pi-dockerized version`: GUARD_VERSION has to go up with it.
+      # visible in the guard version: GUARD_VERSION has to go up with it.
       - name: GUARD_VERSION increased with the guard
         env:
           EVENT: ${{ github.event_name }}

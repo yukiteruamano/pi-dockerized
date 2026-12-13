@@ -821,8 +821,8 @@ for (const [input, secret] of [
 }
 check("redact truncates", redact("x".repeat(500)).length <= 201);
 
-// The baked global AGENTS.md must stay consistent with the guard it describes.
-const agentsMd = readFileSync(join(repo, "container", "AGENTS.md"), "utf8");
+// The installed global AGENTS.md must stay consistent with the guard it describes.
+const agentsMd = readFileSync(join(repo, "share", "AGENTS.md"), "utf8");
 for (const heading of [
   "## Commands",
   "## Files and secrets",
@@ -839,12 +839,6 @@ check(
 check(
   "AGENTS.md has no stale 'fixed at image build time' claim",
   !agentsMd.includes("fixed at image build time"),
-);
-check(
-  "Dockerfile bakes container/AGENTS.md",
-  /COPY (?:--chown=\S+ )?container\/AGENTS\.md \/home\/coder\/\.pi\/agent\/AGENTS\.md/.test(
-    readFileSync(join(repo, "Dockerfile"), "utf8"),
-  ),
 );
 
 // Write targets reached through symlinks, dangling ones included: realpath

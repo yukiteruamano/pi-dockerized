@@ -6,7 +6,7 @@
 # the host's). The sandbox never sees this directory.
 #
 # Read in three layers: the launcher's defaults, then auto.conf (what
-# native/install.sh detected: PATH tools, variables, package state dirs;
+# install.sh detected: PATH tools, variables, package state dirs;
 # rewritten by every install), then this file. Single settings here win;
 # repeatable keys add to the earlier layers.
 

@@ -2,7 +2,7 @@
 //
 // security-guard.test.mjs covers the pure policy; this one runs the real
 // extension entry point with a mocked Pi API, in a copy of the extension laid
-// out like the image (policies/ next to index.ts), and asserts: blocked calls
+// out like an install (policies/ next to index.ts), and asserts: blocked calls
 // return only {block, reason}, the audit log is written and redacted, strict
 // mode refuses unknown tools, the host allow file works but never overrides the
 // backstops, a policy error fails closed, a missing pattern file warns, and
@@ -38,7 +38,7 @@ const check = (name, ok, detail = "") => {
   }
 };
 
-// Lay the extension out like the image: sources plus policies/.
+// Lay the extension out like an install: sources plus policies/.
 function installExtension(name, { withPolicies = true } = {}) {
   const dir = join(root, name);
   cpSync(join(repo, "extensions/pi-security-guard"), dir, { recursive: true });
@@ -261,7 +261,7 @@ const dir = installExtension("ext");
   check("vendored rule blocks nmap", without.results?.[0]?.block === true);
   check("host allow file permits it", withFile.results?.[0] === null);
 
-  // The wrapper sets the variable only when it mounts the host file: without
+  // The launcher sets the variable only when it binds the host file: without
   // it there is no allow file at all, so one a session writes into the
   // (group-writable) agent dir is never picked up after /reload.
   const empty = runEvents(dir, [bash("nmap 10.0.0.1")], { PI_DOCKERIZED_ALLOW_FILE: "" });

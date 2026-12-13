@@ -1,13 +1,13 @@
 name: Bug report
-description: Something broken in the wrapper, image or guard
+description: Something broken in the installer, the launcher or the guard
 labels: [bug]
 body:
   - type: input
     id: version
     attributes:
       label: Version
-      description: Output of `pi-dockerized version`
-      placeholder: "0.16.0, guard 4, pi ..."
+      description: Guard version (`node ~/.pi/agent/extensions/pi-security-guard/selftest.mjs --version`) and `pi --version`
+      placeholder: "guard 12, pi 1.10.0"
     validations:
       required: true
   - type: textarea
@@ -27,4 +27,4 @@ body:
     attributes:
       label: Checks
       options:
-        - label: I ran `pi-dockerized doctor` and include the relevant lines below
+        - label: I ran `pi-guarded --check` and include the relevant lines below

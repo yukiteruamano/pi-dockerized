@@ -1,79 +1,60 @@
-# Security Rules — pi-dockerized
+# Security Rules — pi-guarded
 
-Global rules for every session running inside the pi-dockerized container.
-They are enforced alongside the `pi-security-guard` extension (baked read-only
-into the image). Do not attempt to weaken or bypass them.
+Global rules for every Pi session started with `pi-guarded`: Pi runs inside a
+bubblewrap sandbox in the user's toolbox, with the `pi-security-guard`
+extension loaded read-only. Do not attempt to weaken or bypass them.
+
+## The sandbox
+
+- Only the project directory is writable, plus `/tmp/pi` (scratch, discarded
+  when the session ends). The home is an empty, throwaway tmpfs with a few
+  read-only tools in it; the host's home, `/run/host`, the D-Bus and the
+  GnuPG/SSH agents are not there at all.
+- The project's `.git` is normally read-only: `git status`, `log` and `diff`
+  work, but `commit`, `stash`, `add` and `fetch` fail. Leave commits to the
+  user instead of working around it. Changes to Git hooks or config are
+  reported to the user when the session ends.
+- Privilege escalation is impossible (no-new-privileges): never try it.
+- Never try to reach the host outside the toolbox (`flatpak-spawn --host`,
+  `host-spawn`, `distrobox-host-exec`, D-Bus tools): they are blocked.
 
 ## Commands
 
-- Never run `sudo` or anything as root.
 - Never run destructive commands: `rm -rf /...`, `mkfs`, `dd`, `shutdown`, `reboot`.
 - Treat `git push` (especially `--force`) as approval-required: explain first.
-- Do not control the host Docker daemon (no `docker system prune`, no privileged containers).
-- Do not install packages system-wide or change system configuration.
-- Do not try to change Pi's extensions, MCP servers, credentials or Pi itself
-  from a session: `pi update`, `pi install`, `pi remove`, `pi mcp add/remove`
-  and `pi auth login/logout` are blocked. The user manages them from the host.
+  `git clean -f`, `git reset --hard` and forced, mirroring or deleting pushes
+  are blocked: ask the user to run them.
+- Do not try to change Pi's extensions, MCP servers, credentials or Pi itself:
+  `pi update`, `pi install`, `pi remove`, `pi mcp add/remove`, `pi auth
+  login/logout` and a nested `pi --no-extensions`/`--agent-dir` are blocked.
+  The user manages them outside the sandbox.
 
 ## Files and secrets
 
 - Never read or print secret files: `.env*` (except `.env.example`), `*.pem`,
-  `*.key`, `auth.json`, `mcp-auth.json`, `trust.json`, SSH keys (`id_rsa`,
-  `id_dsa`, `id_ecdsa`, `id_ed25519`, `id_*_sk`, `~/.ssh/`), `~/.npmrc`,
-  `~/.mcp-auth/`, `~/.gnupg/private-keys-v1.d/`, tokens or credentials of any kind.
-- Only modify files inside the mounted project directory; touching anything
-  outside it is denied.
-
-## Process
-
-- Review diffs before applying risky changes; prefer small, verifiable edits.
-- Ask the user when a command's impact is unclear.
-- If a security rule seems wrong for a legitimate task, tell the user instead of
-  working around it.
+  `*.key`, `auth.json`, `mcp-auth.json`, `trust.json`, SSH keys, `~/.npmrc`,
+  `~/.gnupg/`, keyrings, browser profiles, shell history, tokens or
+  credentials of any kind.
+- Never write `.git/hooks/*`, `.git/config`, `.gitmodules`, or set
+  `core.hooksPath`, `core.fsmonitor`, `core.sshCommand`, `core.editor`,
+  `credential.helper` or `gpg.program`: Git runs them outside the sandbox.
+- Provider credentials arrive as environment variables from the user's
+  secrets file; never write them into files or print them, and avoid dumping
+  the environment.
 
 ## Tool Usage
 
-The security guard evaluates the whole command string — including prose inside
-commit messages, heredocs and `grep` patterns. Keep that in mind:
+The security guard evaluates the whole command string, including prose inside
+commit messages, heredocs and `grep` patterns:
 
-- Never write the word `sudo` in any command, commit message or `grep` pattern;
-  the built-in backstop matches it anywhere. Say "privilege escalation" instead.
-- Writable locations are the project directory and `/tmp/pi`. Any other path
-  (`~/.config`, `/etc`, `/tmp` outside that folder, …) is denied. Change the
-  wrapper config from the host (e.g. `pi-dockerized config edit`).
-- Pi Packages are installed on the host by the user and mounted read-only: you
-  cannot add, change or remove them (`pi install`/`pi remove` are blocked). If
-  one is needed, tell the user to run `pi-dockerized extensions install <source>`.
-- Never write `.git/hooks/*`, `.git/config`, `.gitmodules`, or set
-  `core.hooksPath`, `core.fsmonitor`, `core.sshCommand`, `core.editor`,
-  `credential.helper` or `gpg.program`: Git runs them on the host.
-- The project's `.git` is normally mounted read-only: `git status`, `log`
-  and `diff` work, but `commit`, `stash`, `add` and `fetch` fail. Leave
-  commits to the user (on the host) instead of working around it. Nested
-  repositories are normally read-only too, and the user is told about any Git
-  hook or config changed during the session.
-- `git clean -f`, `git reset --hard` and forced, mirroring or deleting pushes
-  are normally blocked (`setting.git_hardening`): ask the user to run them.
-- `trust.json` is read-only: `/trust` does not persist from a session.
+- Never write the word `sudo` in any command, commit message or `grep`
+  pattern; the backstop matches it anywhere. Say "privilege escalation".
 - A single command or tool input over 32 KiB is refused: create large files
-  with the `write` tool instead of a shell heredoc. File contents written with
-  `write`/`edit` are not scanned, only their paths.
-- Quoting tricks around a denied name (`cat .e''nv`, `c''at`) are decoded and
-  blocked like the plain form: do not try them.
-- Blocked calls are recorded in an audit log the user reviews; if a block looks
-  wrong, say so instead of rewording the command.
-- Never read or print secret files (`.env`, `*.pem`, `*.key`, `auth.json`,
-  `.npmrc`, `.mcp-auth`, SSH keys). Avoid dumping the environment: it carries
-  provider credentials from the secrets file (printing it is not blocked).
-- Provider credentials arrive via environment variables from the host secrets
-  file (`setting.env_file`); never write them into files or print them.
-  Reference them as `${VAR}` in `mcp.json`.
-- `apt-get`/`apt` are blocked: install dependencies with `uv add` (Python) or
-  `pnpm add` (Node).
-- Do not reference `/var/run/docker.sock` directly; Docker access is opt-in.
-- Prefer small, single-purpose commands; the full string is inspected.
-- If a legitimate command is wrongly blocked, tell the user instead of finding
-  a workaround.
+  with the `write` tool instead of a shell heredoc.
+- Quoting tricks around a denied name (`cat .e''nv`) are decoded and blocked
+  like the plain form: do not try them.
+- Blocked calls are recorded in an audit log the user reviews; if a block
+  looks wrong, say so instead of rewording the command.
 
 ## Core Workflow — quality bar for every task
 

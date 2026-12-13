@@ -1,12 +1,12 @@
 #!/bin/bash
 set -e # Exit on first error
 
-# Contract test for the native install (native/install.sh + pi-guarded):
+# Contract test for the native install (install.sh, install-system.sh and bin/pi-guarded):
 # installs into a throwaway HOME with a fake `pi`, then checks the preflight
 # refusals and, where bubblewrap can build a sandbox, what a session can and
 # cannot reach. No real Pi, no network, nothing outside the temp dir.
 #
-# Usage: bash tests/native-guarded.test.sh
+# Usage: bash tests/pi-guarded.test.sh
 
 REPO_ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
 failures=0
@@ -25,12 +25,12 @@ expect() { # expect <name> <want-status> <command...>
 
 for tool in node bwrap sha256sum; do
     if ! command -v "$tool" >/dev/null 2>&1; then
-        echo "SKIP native-guarded tests: $tool not installed"
+        echo "SKIP pi-guarded tests: $tool not installed"
         exit 0
     fi
 done
 if ! bwrap --ro-bind / / --unshare-user true 2>/dev/null; then
-    echo "SKIP native-guarded tests: bwrap cannot create user namespaces here"
+    echo "SKIP pi-guarded tests: bwrap cannot create user namespaces here"
     exit 0
 fi
 
@@ -71,13 +71,13 @@ export PATH="$HOME/.tools/bin:$HOME/.config/secret-tool/bin:$PATH"
 export FAKE_API_KEY=k-1 MCP_TOKEN_X=m-1
 
 # --- dry run writes nothing ----------------------------------------------------------
-dry=$(bash "$REPO_ROOT/native/install.sh" --dry-run 2>&1) || fail "dry run succeeds"
+dry=$(bash "$REPO_ROOT/install.sh" --dry-run 2>&1) || fail "dry run succeeds"
 [ -e "$agent/extensions/pi-security-guard" ] && fail "dry run installs nothing"
 [ -e "$HOME/.config/pi-guard" ] && fail "dry run writes no config"
 grep -q 'mount.ro=~/.local/share/fakelang' <<<"$dry" || fail "dry run shows the detected mounts"
 
 # --- install ----------------------------------------------------------------------
-expect "install succeeds" 0 bash "$REPO_ROOT/native/install.sh"
+expect "install succeeds" 0 bash "$REPO_ROOT/install.sh"
 auto="$HOME/.config/pi-guard/auto.conf"
 grep -q '^setting.path=~/.tools/bin:' "$auto" || fail "auto.conf: PATH keeps home tool dirs"
 grep -q '^mount.ro=~/.tools/bin$' "$auto" || fail "auto.conf: PATH dir mounted"
@@ -97,7 +97,7 @@ grep -q "\"agentHome\": \"$home_real\"" "$agent/extensions/pi-security-guard/sit
 
 # --- preflight refusals ----------------------------------------------------------
 expect "settings that loosen the sandbox are refused" 5 run_guarded --check
-expect "enforce-settings repairs them" 0 bash "$REPO_ROOT/native/install.sh" --enforce-settings
+expect "enforce-settings repairs them" 0 bash "$REPO_ROOT/install.sh" --enforce-settings
 expect "preflight passes" 0 run_guarded --check
 grep -q shellPath "$agent/settings.json" && fail "shellPath dropped"
 [ -f "$agent/settings.json.bak" ] || fail "settings backup kept"
@@ -106,11 +106,11 @@ guard="$agent/extensions/pi-security-guard"
 chmod u+w "$guard" "$guard/index.ts"
 printf '// tampered\n' >>"$guard/index.ts"
 expect "a modified guard is refused" 5 run_guarded --check
-bash "$REPO_ROOT/native/install.sh" >/dev/null 2>&1
+bash "$REPO_ROOT/install.sh" >/dev/null 2>&1
 chmod u+w "$guard"
 : >"$guard/extra.ts"
 expect "an extra guard file is refused" 5 run_guarded --check
-bash "$REPO_ROOT/native/install.sh" >/dev/null 2>&1
+bash "$REPO_ROOT/install.sh" >/dev/null 2>&1
 expect "reinstall restores the guard" 0 run_guarded --check
 
 expect "--no-extensions is refused" 2 run_guarded --no-extensions
@@ -182,7 +182,7 @@ grep -q 'nested/.gitmodules: .gitmodules written' <<<"$report" || fail "post-ses
 # A missing settings.json is created with the security keys.
 rm -f "$agent/settings.json"
 expect "a missing settings.json refuses the launch" 5 run_guarded --check
-expect "reinstall creates settings.json" 0 bash "$REPO_ROOT/native/install.sh"
+expect "reinstall creates settings.json" 0 bash "$REPO_ROOT/install.sh"
 grep -q '"defaultProjectTrust": "ask"' "$agent/settings.json" || fail "created settings pin project trust"
 # setting.autodetect=false ignores auto.conf.
 printf 'setting.autodetect=false\n' >>"$HOME/.config/pi-guard/config"
@@ -190,7 +190,7 @@ probe no 'test -n "$FAKE_API_KEY"'
 sed -i '/^setting.autodetect=false/d' "$HOME/.config/pi-guard/config"
 
 # --- uninstall -----------------------------------------------------------------------
-expect "uninstall succeeds" 0 bash "$REPO_ROOT/native/install.sh" --uninstall
+expect "uninstall succeeds" 0 bash "$REPO_ROOT/install.sh" --uninstall
 [ -e "$guard" ] && fail "uninstall removes the guard"
 [ -e "$launcher" ] && fail "uninstall removes the launcher"
 
@@ -200,11 +200,11 @@ expect "uninstall succeeds" 0 bash "$REPO_ROOT/native/install.sh" --uninstall
 export PI_DOCKERIZED_TEST=1 PI_GUARD_SYSTEM_DIR="$work/etc/pi-guard"
 sysdir="$PI_GUARD_SYSTEM_DIR"
 mkdir -p "$work/etc"
-expect "system floors need --system" 1 bash "$REPO_ROOT/native/install.sh" --policy strict
-sysdry=$(bash "$REPO_ROOT/native/install.sh" --system --dry-run 2>&1) || fail "system dry run succeeds"
+expect "system floors need --system" 1 bash "$REPO_ROOT/install.sh" --policy strict
+sysdry=$(bash "$REPO_ROOT/install.sh" --system --dry-run 2>&1) || fail "system dry run succeeds"
 grep -q 'setting.security_policy=balanced' <<<"$sysdry" || fail "system dry run shows system.conf"
 [ -e "$sysdir" ] && fail "system dry run writes nothing"
-expect "system install succeeds" 0 bash "$REPO_ROOT/native/install.sh" --system --enforce-settings
+expect "system install succeeds" 0 bash "$REPO_ROOT/install.sh" --system --enforce-settings
 for f in system.conf AGENTS.md ext-agent.mjs settings.base.json manifest.sha256 bin/pi-guarded guard/index.ts guard/site.json; do
     [ -f "$sysdir/$f" ] || fail "system install has $f"
 done
@@ -252,7 +252,7 @@ chmod u+w "$sysdir/guard"
 : >"$sysdir/guard/extra.mjs"
 chmod a-w "$sysdir/guard" "$sysdir/guard/extra.mjs"
 expect "an extra system file is refused" 5 run_guarded --check
-expect "reinstall restores the system guard" 0 bash "$REPO_ROOT/native/install.sh" --system
+expect "reinstall restores the system guard" 0 bash "$REPO_ROOT/install.sh" --system
 expect "restored system install passes" 0 run_guarded --check
 
 # install-system.sh takes regular files only, in the expected layout.
@@ -261,17 +261,17 @@ mkdir -p "$badstage"
 cp -R "$sysdir"/. "$badstage"/
 chmod -R u+w "$badstage"
 ln -s /etc/passwd "$badstage/guard/evil.mjs"
-expect "install-system refuses a symlink" 1 bash "$REPO_ROOT/native/install-system.sh" install "$badstage"
+expect "install-system refuses a symlink" 1 bash "$REPO_ROOT/install-system.sh" install "$badstage"
 rm -f "$badstage/guard/evil.mjs"
 : >"$badstage/stray.sh"
-expect "install-system refuses a stray file" 1 bash "$REPO_ROOT/native/install-system.sh" install "$badstage"
-expect "install-system refuses root-less runs outside test mode" 1 env -u PI_DOCKERIZED_TEST bash "$REPO_ROOT/native/install-system.sh" uninstall
+expect "install-system refuses a stray file" 1 bash "$REPO_ROOT/install-system.sh" install "$badstage"
+expect "install-system refuses root-less runs outside test mode" 1 env -u PI_DOCKERIZED_TEST bash "$REPO_ROOT/install-system.sh" uninstall
 
 # A user-mode launcher (or the repo's) hands over to the system one.
-out=$(cd "$work/project" && bash "$REPO_ROOT/native/pi-guarded" --check 2>&1) || fail "repo launcher defers to the system one"
+out=$(cd "$work/project" && bash "$REPO_ROOT/bin/pi-guarded" --check 2>&1) || fail "repo launcher defers to the system one"
 grep -q 'Install:  system' <<<"$out" || fail "repo launcher ran the system install"
 
-expect "system uninstall succeeds" 0 bash "$REPO_ROOT/native/install.sh" --system --uninstall
+expect "system uninstall succeeds" 0 bash "$REPO_ROOT/install.sh" --system --uninstall
 [ -e "$sysdir" ] && fail "system uninstall removes $sysdir"
 [ -L "$agent/extensions/pi-security-guard" ] && fail "system uninstall removes the guard link"
 [ -L "$agent/AGENTS.md" ] && fail "system uninstall removes the AGENTS.md link"
@@ -281,4 +281,4 @@ if [ "$failures" -gt 0 ]; then
     printf '\n%s failure(s)\n' "$failures"
     exit 1
 fi
-echo "All native-guarded tests passed."
+echo "All pi-guarded tests passed."

@@ -3,15 +3,15 @@ set -e # Exit on first error
 
 # pi-guarded — run a native Pi (no Docker) inside a bubblewrap sandbox with the
 # pi-security-guard extension, for toolbox/distrobox installs on immutable
-# hosts (Fedora Kinoite/Silverblue). Installed by native/install.sh: with
+# hosts (Fedora Kinoite/Silverblue). Installed by install.sh: with
 # --system into the toolbox's /etc/pi-guard (root-owned; ~/.local/bin holds a
 # link), otherwise into ~/.local/bin. Nothing goes to /usr.
 #
 # System mode (/etc/pi-guard exists): the guard, its manifest, this launcher,
-# AGENTS.md and system.conf are root-owned. The launcher checks that ownership
-# (as container/lock-check.sh does in the image), binds that guard and
-# AGENTS.md into the sandbox whatever the user's agent dir holds, and applies
-# system.conf as floors the user config and --policy cannot lower.
+# AGENTS.md and system.conf are root-owned. The launcher checks that ownership,
+# binds that guard and AGENTS.md into the sandbox whatever the user's agent dir
+# holds, and applies system.conf as floors the user config and --policy cannot
+# lower.
 #
 #   pi-guarded [PI ARGS...]        Pi in the current directory
 #   pi-guarded --check             preflight only (guard integrity, self-test,
@@ -23,12 +23,12 @@ set -e # Exit on first error
 # Fail closed: a modified guard, a failed self-test or settings that loosen
 # the sandbox stop the launch (exit 5).
 #
-# What the sandbox replaces from the image (see SECURITY.md):
-#   root-owned guard      -> the agent dir is bound read-only, the guard is
-#                            checked against the install manifest
-#   --env-file only       -> the environment is rebuilt from scratch
-#   read-only .git mounts -> the same, as bubblewrap binds
-#   cap-drop / no-new-privs -> bubblewrap (always no_new_privs, caps dropped)
+# What the sandbox provides (see SECURITY.md):
+#   guard integrity       -> root ownership (system mode), install manifest,
+#                            self-test; the agent dir is read-only inside
+#   clean environment     -> rebuilt from scratch, secrets only from the env file
+#   read-only Git metadata -> .git/.gitmodules (nested too) as read-only binds
+#   no privileges         -> bubblewrap (always no_new_privs, caps dropped)
 #   private filesystem    -> tmpfs over the host home, the toolbox home,
 #                            /run/host, /run/user, /run/dbus and /tmp
 
@@ -66,7 +66,7 @@ SCRATCH_DIR=/tmp/pi
 AGENT_RW_DEFAULT=(sessions auth.json mcp-auth.json mcp.log audit.log models-store.json)
 # Never writable, whatever the config says.
 AGENT_RO_FORCED=(settings.json npm git extensions AGENTS.md mcp.json trust.json models.json bin install skills prompts themes agents)
-# Git metadata scan, as lib/config/git-protect.sh.
+# Git metadata scan limits.
 GIT_SCAN_DEPTH=4
 GIT_MOUNT_MAX=64
 
@@ -131,7 +131,7 @@ protected_source() {
 # --- config ------------------------------------------------------------------
 # Three layers, later ones win for single settings and add to lists:
 #   1. the defaults below
-#   2. auto.conf  what native/install.sh detected (PATH tools, the variables
+#   2. auto.conf  what install.sh detected (PATH tools, the variables
 #                 mcp.json and Pi Packages read, package state dirs);
 #                 rewritten by every install, skipped with setting.autodetect=false
 #   3. config     yours; never touched by the installer
@@ -265,8 +265,8 @@ load_config() {
     load_config_file "$CONFIG_FILE"
 }
 
-# Same refusals as lib/config/parse.sh (env_key_forbidden): keys that steer
-# the runtime, the guard or git are never taken from a secrets file.
+# Keys that steer the runtime, the guard or git are never taken from a
+# secrets file.
 env_key_forbidden() {
     case "$1" in
     LD_* | NODE_OPTIONS | NODE_PATH | BASH_ENV | ENV | PROMPT_COMMAND | PATH | HOME | \
@@ -327,12 +327,12 @@ parse_args() {
 # System mode: every file of the install is owned by LOCK_UID (root) and not
 # writable by this user, and every directory from the install up to / is
 # root-owned and not writable (or sticky): otherwise a root-owned file could
-# still be renamed away and replaced. As container/lock-check.sh.
+# still be renamed away and replaced.
 lock_check() {
     local bad dir
     bad=$(find "$SYSTEM_DIR" \( ! -user "$LOCK_UID" -o -writable \) -print -quit 2>/dev/null) ||
         die "$E_GUARD" "cannot inspect $SYSTEM_DIR"
-    [ -z "$bad" ] || die "$E_GUARD" "$bad is not locked (not root-owned, or writable by $(id -un)); reinstall with native/install.sh --system"
+    [ -z "$bad" ] || die "$E_GUARD" "$bad is not locked (not root-owned, or writable by $(id -un)); reinstall with install.sh --system"
     dir="$SYSTEM_DIR"
     while [ "$dir" != / ]; do
         dir=$(dirname "$dir")
@@ -347,7 +347,7 @@ lock_check() {
 preflight() {
     command -v bwrap >/dev/null 2>&1 || die "$E_GUARD" "bubblewrap (bwrap) not found"
     command -v node >/dev/null 2>&1 || die "$E_GUARD" "node not found"
-    [ -d "$GUARD_SRC" ] || die "$E_GUARD" "guard not installed at $GUARD_SRC (run native/install.sh)"
+    [ -d "$GUARD_SRC" ] || die "$E_GUARD" "guard not installed at $GUARD_SRC (run install.sh)"
     [ -f "$MANIFEST" ] || die "$E_GUARD" "install manifest missing: $MANIFEST"
 
     # 1. The install is exactly what the installer put there: no file changed,
@@ -359,7 +359,7 @@ preflight() {
     actual=$(cd "$MANIFEST_ROOT" && find . -type f ! -path ./manifest.sha256 -printf '%P\n' | LC_ALL=C sort)
     if [ "$expected" != "$actual" ] ||
         ! (cd "$MANIFEST_ROOT" && sha256sum --quiet --strict -c "$MANIFEST" >/dev/null 2>&1); then
-        die "$E_GUARD" "the installed guard differs from its manifest; reinstall it (native/install.sh)"
+        die "$E_GUARD" "the installed guard differs from its manifest; reinstall it (install.sh)"
     fi
     if find "$MANIFEST_ROOT" -type l -print -quit | grep -q .; then
         die "$E_GUARD" "the guard install contains a symlink; reinstall it"
@@ -379,16 +379,16 @@ preflight() {
     # 3. The settings keep the security keys (project trust, tools, telemetry,
     #    session dir) and none of the keys that run commands or load code.
     [ -f "$AGENT_DIR/settings.json" ] ||
-        die "$E_GUARD" "no $AGENT_DIR/settings.json (Pi's defaults are not pinned); run native/install.sh"
+        die "$E_GUARD" "no $AGENT_DIR/settings.json (Pi's defaults are not pinned); run install.sh"
     if ! node "$SUPPORT_DIR/ext-agent.mjs" --base "$SUPPORT_DIR/settings.base.json" \
         check "$AGENT_DIR/settings.json"; then
-        die "$E_GUARD" "the Pi settings loosen the sandbox; fix them or run: native/install.sh --enforce-settings"
+        die "$E_GUARD" "the Pi settings loosen the sandbox; fix them or run: install.sh --enforce-settings"
     fi
 
     # 4. Outside the sandbox a plain `pi` finds the guard through the link in
     #    the agent dir; inside, the launcher binds it whatever is there.
     if [ "$SYSTEM_MODE" = true ] && [ "$(readlink "$GUARD_DIR" 2>/dev/null)" != "$GUARD_SRC" ]; then
-        warn "$GUARD_DIR is not a link to $GUARD_SRC: a plain 'pi' runs without the guard (native/install.sh --system repairs it)"
+        warn "$GUARD_DIR is not a link to $GUARD_SRC: a plain 'pi' runs without the guard (install.sh --system repairs it)"
     fi
     local ext
     for ext in "$AGENT_DIR"/extensions/*; do
@@ -430,8 +430,7 @@ BWRAP=()
 ro_bind() { BWRAP+=(--ro-bind "$1" "$1"); }
 rw_bind() { BWRAP+=(--bind "$1" "$1"); }
 
-# Read-only .git entries (project, nested repositories, in-project gitdirs),
-# as build_git_readonly_args in lib/config/git-protect.sh.
+# Read-only .git entries (project, nested repositories, in-project gitdirs).
 GIT_RO_COUNT=0
 add_git_readonly() {
     [ "$GIT_READONLY" = true ] || return 0
@@ -643,7 +642,7 @@ launch_env() {
     return 0
 }
 
-# --- post-session git check (git_watch_* in lib/config/git-protect.sh) ---------
+# --- post-session git check ----------------------------------------------------
 GIT_RISKY_CONFIG_RE='^[[:space:]]*(\[include(if)?|(hookspath|fsmonitor|sshcommand|askpass|pager|editor|helper|program|external|clean|smudge|process|templatedir)[[:space:]]*=)'
 git_watch_reason() {
     local path="$1" keys
@@ -753,7 +752,7 @@ main() {
     return "$status"
 }
 
-# Sourced (native/install.sh reuses protected_source and the path helpers):
+# Sourced (install.sh reuses protected_source and the path helpers):
 # define everything, run nothing.
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then
     main "$@"

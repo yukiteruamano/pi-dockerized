@@ -1,9 +1,6 @@
 # Git
 .env
 
-# Docker
-.docker/
-
 # OS
 .DS_Store
 Thumbs.db

@@ -1,36 +1,33 @@
 #!/usr/bin/env node
-// Keeps the security keys of the host-managed Pi settings intact.
+// Keeps the security keys of the Pi settings (~/.pi/agent/settings.json)
+// intact. Pi Packages, `pi config` and the user all write that file; this
+// script reapplies the keys that are part of the sandbox and refuses keys
+// that run commands or load code, leaving everything else alone.
 //
-// Extensions are Pi Packages installed with the official `pi install`, run in a
-// throwaway container whose agent directory is a host directory (ext-agent/).
-// `pi install` writes that directory's settings.json, and sessions later mount
-// it read-only in place of the baked one. So the baked security defaults can no
-// longer be guaranteed by the image alone; this script guarantees them instead:
-//
-//   ext-agent.mjs seed <dir>       create <dir>/settings.json from the baked
-//                                  defaults when missing, then enforce
+//   ext-agent.mjs seed <dir>       create <dir>/settings.json from the reference
+//                                  settings when missing, then enforce
 //   ext-agent.mjs enforce <dir>    reapply the security keys, keep everything else
 //   ext-agent.mjs check <file> [--host]
-//   ext-agent.mjs --base <file> ...  compare with <file> instead of the baked
-//                                  settings.base.json (native installs)
 //                                  exit 1 unless <file> holds the security keys
 //                                  and none of PACKAGE_DENIED_KEYS; --host also
 //                                  rejects keys that are not preferences (see
 //                                  PREFERENCE_KEYS)
+//   ext-agent.mjs --base <file> ...  compare with <file> instead of the
+//                                  settings.base.json next to this script
 //
-// `seed`/`enforce` run in the installer container after every `pi install`;
-// `check` runs in entrypoint.sh before every session and fails closed.
+// install.sh runs `seed`/`enforce`; pi-guarded runs `check` before every
+// session and fails closed.
 
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 
-// The baked reference copy (settings.base.json is also shadowed by the host
-// file inside sessions, so the image keeps one that is never mounted over).
-// Overridable only in tests.
+// The reference settings installed next to this script (share/, the data
+// dir or /etc/pi-guard). Overridable only in tests.
 const BASE_PATH =
   process.env.PI_DOCKERIZED_TEST === "1" && process.env.PI_DOCKERIZED_BASE_SETTINGS
     ? process.env.PI_DOCKERIZED_BASE_SETTINGS
-    : "/usr/local/lib/pi-dockerized/settings.base.json";
+    : join(dirname(fileURLToPath(import.meta.url)), "settings.base.json");
 
 // Settings whose value is part of the sandbox: project trust, where sessions
 // live, telemetry and the default tool set. Everything else (packages, theme,
@@ -112,7 +109,7 @@ export const PACKAGE_DENIED_KEYS = [
 ];
 
 // Package sources the packages file may declare: registry and remote git only
-// (what `pi-dockerized extensions install` accepts). A local path would load
+// (what `pi install` takes from a registry or a remote). A local path would load
 // code from wherever it points, possibly a directory the session can write.
 const PACKAGE_SOURCE_RE = /^(npm:[^\s]+|git:[^\s]+|https:\/\/[^\s]+)$/;
 
@@ -212,8 +209,7 @@ function enforce(dir, { create, basePath = BASE_PATH }) {
 }
 
 function main(argv) {
-  // `--base FILE` replaces the baked reference copy: native installs
-  // (native/install.sh) keep their own, with no image path in it.
+  // `--base FILE` replaces the reference copy next to this script.
   const args = [...argv];
   let basePath = BASE_PATH;
   const at = args.indexOf("--base");
