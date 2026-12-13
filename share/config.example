@@ -28,6 +28,15 @@ setting.git_hardening=true
 # Network: host (shared, Pi needs it for the model API) | none.
 setting.network=host
 
+# Agents (off by default). Forward the socket only, never a key file:
+# gpg_agent: the GnuPG agent's restricted extra socket plus the public part
+#   of user.signingkey, so commits and tags are OpenPGP-signed.
+# ssh_agent: the agent SSH_AUTH_SOCK names plus ~/.ssh/known_hosts
+#   (read-only), for pushes over SSH and gpg.format=ssh signing.
+# The session can then sign and authenticate with your loaded keys.
+setting.gpg_agent=false
+setting.ssh_agent=false
+
 # Ignore auto.conf entirely (then list PATH, mounts and variables here).
 # setting.autodetect=false
 

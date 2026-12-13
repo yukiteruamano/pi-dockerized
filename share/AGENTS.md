@@ -24,6 +24,8 @@ extension loaded read-only. Do not attempt to weaken or bypass them.
 - Treat `git push` (especially `--force`) as approval-required: explain first.
   `git clean -f`, `git reset --hard` and forced, mirroring or deleting pushes
   are blocked: ask the user to run them.
+- Commits are signed when the user forwards an agent. If signing fails, report
+  it; never retry with `--no-gpg-sign` or `-c commit.gpgsign=false`.
 - Do not try to change Pi's extensions, MCP servers, credentials or Pi itself:
   `pi update`, `pi install`, `pi remove`, `pi mcp add/remove`, `pi auth
   login/logout` and a nested `pi --no-extensions`/`--agent-dir` are blocked.

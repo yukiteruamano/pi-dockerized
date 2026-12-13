@@ -99,6 +99,40 @@ your global one, with `user.name`, `user.email` and a few harmless keys
 `merge.conflictStyle`), never credential helpers, url rewrites or includes.
 `GIT_AUTHOR_*`/`GIT_COMMITTER_*` in `~/.config/pi-guard/env` override it.
 
+### SSH and GnuPG agents (signed commits, pushes over SSH)
+
+Off by default: the session sees no agent, and with `commit.gpgsign` set its
+commits are unsigned (the launch says so). To sign and push from the session,
+in `~/.config/pi-guard/config`:
+
+```ini
+setting.gpg_agent=true   # OpenPGP signing (gpg.format=openpgp)
+setting.ssh_agent=true   # SSH: pushes over SSH, and gpg.format=ssh signing
+```
+
+Only sockets are forwarded, never key files:
+
+- **GnuPG:** the agent's restricted *extra* socket (`gpgconf --list-dirs
+  agent-extra-socket`, the one meant for forwarding: sign and decrypt, never
+  export a secret key) becomes the session's agent. The session's
+  `~/.gnupg` is a private tmpfs holding only the public part of
+  `user.signingkey` (or of `user.email`'s key), exported by the launcher. The
+  passphrase prompt is the agent's pinentry, outside the sandbox.
+- **SSH:** the socket `SSH_AUTH_SOCK` names (keychain, the systemd
+  `ssh-agent.socket`, gpg-agent's) is bound to
+  `/run/user/<uid>/ssh-agent.socket`, plus `~/.ssh/known_hosts` read-only.
+  `~/.ssh/config` is not: a `Host` alias in a remote URL does not resolve.
+- The synthesized `~/.gitconfig` then carries `gpg.format`,
+  `user.signingkey` (an SSH key path becomes `key::<public key>`) and
+  `commit.gpgsign`/`tag.gpgsign`; never `gpg.program` or `gpg.ssh.program`.
+- Each socket must be yours and answer as that agent (`ssh-add -l`,
+  `GETINFO version`); otherwise the launch warns and goes on without it, so
+  a variable pointing at another socket (the session bus) gets nothing.
+
+A forwarded agent signs and authenticates for the session: while your keys
+are loaded (and the passphrase cached), the model can sign anything and push
+or connect anywhere those keys reach. It cannot read or copy the keys.
+
 Without `--system` everything is user-owned (below): fine where there is no
 `sudo`, but a process of yours outside the sandbox could rewrite the guard and
 its manifest together.
@@ -216,7 +250,7 @@ a local path in `packages` stops the launch. Blocked calls are in `~/.pi/agent/a
   services on localhost and abstract Unix sockets (Xwayland's
   `@/tmp/.X11-unix/X0`, systemd/D-Bus internals listed in `/proc/net/unix`)
   stay reachable. Path-based sockets in `/run` (the session and system
-  buses, the Wayland, GnuPG and SSH agents, journald) are hidden. `setting.network=none` closes
+  buses, the Wayland, GnuPG and SSH agents unless forwarded, journald) are hidden. `setting.network=none` closes
   this, without model access; a separate network namespace (`pasta`, from
   the `passt` package, not installed in this toolbox) would close it with
   access.
@@ -225,6 +259,15 @@ a local path in `packages` stops the launch. Blocked calls are in `~/.pi/agent/a
   and the post-session check reports it.
 - **TIOCSTI.** `--new-session` is added only where the kernel still allows
   terminal injection (`dev.tty.legacy_tiocsti=1`); Fedora's default is 0.
+  With it, Pi has no controlling terminal: it gets no `SIGWINCH` (no redraw
+  on resize) and curses pinentry cannot open `/dev/tty`.
+- **Desktop.** No Wayland/X11 socket and no D-Bus: Pi copies through OSC 52
+  (the terminal's clipboard), image paste from the clipboard (`wl-paste`)
+  and opening a browser do not work. Pasting text into the terminal does.
+- **Themes and settings.** `settings.json` is read-only in the session: a
+  theme picked there (`/settings`) lasts until Pi exits; set it with a plain
+  `pi` or in the file. Light/dark detection works (the terminal's answer,
+  then `COLORFGBG`), and `~/.pi/agent/themes` and packages' themes load.
 
 ## Development
 

@@ -126,7 +126,8 @@ INI-style `key=value`, read in layers: launcher defaults → `auto.conf`
 in `config`) → `~/.config/pi-guard/config` (the user's, never rewritten) →
 `/opt/pi-guard/system.conf` floors (system mode). Keys: `setting.security_policy`,
 `setting.allowed_tools`, `setting.git_readonly`, `setting.git_hardening`,
-`setting.network` (`host|none`), `setting.env_file`, `setting.path`,
+`setting.network` (`host|none`), `setting.ssh_agent`, `setting.gpg_agent`
+(opt-in agent sockets), `setting.env_file`, `setting.path`,
 `setting.autodetect`, and the repeatable `env.pass`, `mount.ro`, `mount.rw`,
 `agent.rw`, `hide`. `system.conf` accepts only `security_policy`,
 `git_readonly`, `git_hardening` and `network`. Secrets only via

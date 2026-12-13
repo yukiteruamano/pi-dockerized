@@ -36,6 +36,11 @@ fi
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/pi-guarded-test.XXXXXX")
 cleanup() {
+    if [ -n "${test_ssh_pid:-}" ]; then kill "$test_ssh_pid" 2>/dev/null || true; fi
+    if [ -n "${test_gnupg:-}" ]; then
+        GNUPGHOME="$test_gnupg" gpgconf --kill gpg-agent 2>/dev/null || true
+        GNUPGHOME="$test_gnupg" gpgconf --remove-socketdir 2>/dev/null || true
+    fi
     chmod -R u+w "$work" 2>/dev/null || true
     rm -rf "$work"
 }
@@ -236,6 +241,71 @@ sed -i '/^agent.tmp=extensions/d' "$HOME/.config/pi-guard/config"
 probe no 'test -e "$HOME/.config/secret-tool"'
 probe no 'touch /usr/x'
 probe yes 'grep -q "^NoNewPrivs:[[:space:]]*1" /proc/self/status'
+
+# --- SSH and GnuPG agents (opt-in) ---------------------------------------------------
+# Throwaway agents and keys in $work; the user's own agents are never used.
+cfg="$HOME/.config/pi-guard/config"
+gitcfg="$HOME/.ssh/gitconfig" # what ~/.gitconfig links to (above)
+cp "$gitcfg" "$work/gitconfig.saved"
+probe no 'test -n "$SSH_AUTH_SOCK"'
+if command -v ssh-agent >/dev/null 2>&1 && command -v ssh-add >/dev/null 2>&1 &&
+    command -v ssh-keygen >/dev/null 2>&1; then
+    test_ssh_pid=$(ssh-agent -a "$work/ssh-agent.sock" -s | sed -n 's/^SSH_AGENT_PID=\([0-9]*\);.*/\1/p')
+    ssh-keygen -q -t ed25519 -N '' -C pi-guarded-test -f "$work/sshkey"
+    SSH_AUTH_SOCK="$work/ssh-agent.sock" ssh-add -q "$work/sshkey" 2>/dev/null
+    printf 'example.invalid ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOnly4TestXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX\n' >"$HOME/.ssh/known_hosts"
+    export SSH_AUTH_SOCK="$work/ssh-agent.sock"
+    probe no 'test -n "$SSH_AUTH_SOCK"' # off by default
+    printf 'setting.ssh_agent=true\nsetting.git_readonly=false\n' >>"$cfg"
+    probe yes 'ssh-add -l | grep -q pi-guarded-test'
+    probe yes 'test -r "$HOME/.ssh/known_hosts"'
+    probe no 'test -e "$HOME/.ssh/gitconfig"' # only known_hosts from ~/.ssh
+    # SSH commit signing: a key path becomes key::<public key>.
+    printf '[gpg]\n\tformat = ssh\n[user]\n\tsigningkey = %s\n[commit]\n\tgpgsign = true\n' "$work/sshkey" >>"$gitcfg"
+    probe yes 'git config --global --get user.signingkey | grep -q "^key::ssh-ed25519 "'
+    probe yes 'git commit -q --allow-empty -m ssh-signed && git cat-file commit HEAD | grep -q "BEGIN SSH SIGNATURE"'
+    # Something that is not an SSH agent is not forwarded.
+    export SSH_AUTH_SOCK="$work/not-an-agent.sock"
+    node -e 'require("net").createServer(s=>s.end()).listen(process.argv[1])' "$SSH_AUTH_SOCK" &
+    fake_pid=$!
+    for _ in 1 2 3 4 5 6 7 8 9 10; do [ -S "$SSH_AUTH_SOCK" ] && break; sleep 0.2; done
+    out=$(run_guarded --check 2>&1) || fail "a bad SSH_AUTH_SOCK does not stop the launch ($out)"
+    grep -q 'is not an SSH agent socket' <<<"$out" || fail "a non-agent SSH_AUTH_SOCK is refused ($out)"
+    probe no 'test -n "$SSH_AUTH_SOCK"'
+    kill "$fake_pid" 2>/dev/null || true
+    unset SSH_AUTH_SOCK
+    sed -i '/^setting.ssh_agent=/d;/^setting.git_readonly=false/d' "$cfg"
+    cp "$work/gitconfig.saved" "$gitcfg"
+else
+    echo "SKIP SSH agent tests: OpenSSH client tools not installed"
+fi
+if command -v gpg >/dev/null 2>&1 && command -v gpg-agent >/dev/null 2>&1 &&
+    command -v gpgconf >/dev/null 2>&1 && command -v gpg-connect-agent >/dev/null 2>&1; then
+    test_gnupg="$work/gnupg"
+    mkdir -m 700 "$test_gnupg"
+    export GNUPGHOME="$test_gnupg"
+    gpg --batch -q --passphrase '' --quick-gen-key 'PI Guarded Test <t@example.invalid>' ed25519 sign never 2>/dev/null
+    fpr=$(gpg --with-colons --list-keys 2>/dev/null | awk -F: '/^fpr/ {print $10; exit}')
+    printf '[user]\n\tsigningkey = %s\n[commit]\n\tgpgsign = true\n' "$fpr" >>"$gitcfg"
+    printf 'setting.git_readonly=false\n' >>"$cfg"
+    out=$(run_guarded --check 2>&1) || fail "signing without an agent still starts ($out)"
+    grep -q 'commits made in this session are unsigned: setting.gpg_agent=true' <<<"$out" ||
+        fail "unsigned commits are announced ($out)"
+    probe no 'git config --global --get commit.gpgsign'
+    printf 'setting.gpg_agent=true\n' >>"$cfg"
+    out=$(run_guarded --check 2>&1) || fail "gpg_agent=true starts ($out)"
+    grep -q 'gpg=on signing=openpgp' <<<"$out" || fail "the GnuPG agent is forwarded ($out)"
+    probe yes 'git commit -q --allow-empty -m gpg-signed && git cat-file commit HEAD | grep -q "BEGIN PGP SIGNATURE"'
+    probe yes 'gpg --batch --list-keys | grep -q "PI Guarded Test"'
+    probe no 'test -e "$HOME/.gnupg/private-keys-v1.d"'
+    # The restricted socket refuses secret-key export (no passphrase here).
+    probe no 'gpg --batch --pinentry-mode loopback --passphrase "" --export-secret-keys | grep -q .'
+    sed -i '/^setting.gpg_agent=/d;/^setting.git_readonly=false/d' "$cfg"
+    cp "$work/gitconfig.saved" "$gitcfg"
+    unset GNUPGHOME
+else
+    echo "SKIP GnuPG agent tests: GnuPG not installed"
+fi
 
 # A .gitmodules created where none existed cannot be bound beforehand: the
 # guard refuses it, and the post-session check reports it.

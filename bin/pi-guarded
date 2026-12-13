@@ -179,6 +179,8 @@ ALLOWED_TOOLS=""
 GIT_READONLY=true
 GIT_HARDENING=true
 NETWORK=host
+SSH_AGENT=false
+GPG_AGENT=false
 ENV_FILE="$CONFIG_DIR/env"
 # shellcheck disable=SC2088 # expanded by expand_tilde
 SANDBOX_PATH="~/.local/bin:/usr/local/bin:/usr/bin:/bin"
@@ -232,6 +234,8 @@ load_config_file() {
         setting.git_readonly) GIT_READONLY=$(bool_setting "$where" "$key" "$value") ;;
         setting.git_hardening) GIT_HARDENING=$(bool_setting "$where" "$key" "$value") ;;
         setting.autodetect) bool_setting "$where" "$key" "$value" >/dev/null ;;
+        setting.ssh_agent) SSH_AGENT=$(bool_setting "$where" "$key" "$value") ;;
+        setting.gpg_agent) GPG_AGENT=$(bool_setting "$where" "$key" "$value") ;;
         setting.network)
             case "$value" in host | none) NETWORK="$value" ;;
             *) die "$E_CONFIG" "$where: network must be host or none" ;;
@@ -493,6 +497,88 @@ resolve_project() {
     return 0
 }
 
+# --- SSH and GnuPG agents (opt-in) -----------------------------------------------
+# setting.ssh_agent / setting.gpg_agent forward the agent's socket, never a
+# key: the session can authenticate and sign (what a forwarded agent allows)
+# but cannot read or export a private key. Each socket must be this user's
+# and answer as that agent, so a variable pointing at another socket (the
+# session D-Bus, a project .envrc) gets nothing through.
+SSH_SOCK_SRC=""
+KNOWN_HOSTS_SRC=""
+GPG_SOCK_SRC=""
+GPG_TTY_VALUE=""
+# Paths inside the sandbox: where ssh and gpg look by default.
+RUN_USER="/run/user/$(id -u)"
+SSH_SOCK_DEST="$RUN_USER/ssh-agent.socket"
+GPG_SOCK_DEST="$RUN_USER/gnupg/S.gpg-agent"
+AGENT_TIMEOUT=3
+
+user_socket() { [ -S "$1" ] && [ "$(stat -c %u -- "$1")" = "$(id -u)" ]; }
+
+setup_ssh_agent() {
+    [ "$SSH_AGENT" = true ] || return 0
+    local src out="" rc=0
+    if [ -z "${SSH_AUTH_SOCK:-}" ] || ! command -v ssh-add >/dev/null 2>&1; then
+        warn "ssh_agent=true, but SSH_AUTH_SOCK is not set (or ssh-add is missing): no SSH agent in the session"
+        return 0
+    fi
+    src=$(canonical "$SSH_AUTH_SOCK")
+    # An agent answered: `ssh-add -l` lists keys (0) or says it has none (1;
+    # a failed exchange is 1 too, but without that message).
+    user_socket "$src" && { out=$(SSH_AUTH_SOCK="$src" timeout "$AGENT_TIMEOUT" ssh-add -l 2>/dev/null) || rc=$?; }
+    if ! user_socket "$src" || { [ "$rc" != 0 ] && { [ "$rc" != 1 ] || [[ "$out" != *"has no identities"* ]]; }; }; then
+        warn "ssh_agent=true, but $SSH_AUTH_SOCK is not an SSH agent socket of yours: no SSH agent in the session"
+        return 0
+    fi
+    SSH_SOCK_SRC="$src"
+    # Host keys (public) so ssh can verify the servers it reaches; read-only.
+    # ~/.ssh/config is not: it names key files and may run commands.
+    src=$(canonical "$HOME_REAL/.ssh/known_hosts")
+    [ -f "$src" ] && KNOWN_HOSTS_SRC="$src"
+    return 0
+}
+
+# GnuPG: the agent's restricted "extra" socket (the one meant for forwarding:
+# signing and decryption, no secret-key export, no passphrase presets), bound
+# where the session's gpg looks for its agent. The session's ~/.gnupg is a
+# private tmpfs that holds only the signing key's public part (synth_gitconfig).
+setup_gpg_agent() {
+    [ "$GPG_AGENT" = true ] || return 0
+    local src
+    if ! command -v gpgconf >/dev/null 2>&1 || ! command -v gpg-connect-agent >/dev/null 2>&1; then
+        warn "gpg_agent=true, but GnuPG (gpgconf, gpg-connect-agent) is not installed: no GnuPG agent in the session"
+        return 0
+    fi
+    gpgconf --launch gpg-agent >/dev/null 2>&1 || true
+    src=$(gpgconf --list-dirs agent-extra-socket 2>/dev/null) || src=""
+    [ -n "$src" ] && src=$(canonical "$src")
+    if [ "${src##*/}" != S.gpg-agent.extra ] || ! user_socket "$src" ||
+        ! timeout "$AGENT_TIMEOUT" gpg-connect-agent --no-autostart -S "$src" 'GETINFO version' /bye 2>/dev/null |
+        grep -q '^OK'; then
+        warn "gpg_agent=true, but the GnuPG agent's extra socket is not available (${src:-none}): no GnuPG agent in the session"
+        warn "  it needs the default extra-socket in gpg-agent.conf (not 'extra-socket /dev/null')"
+        return 0
+    fi
+    GPG_SOCK_SRC="$src"
+    GPG_TTY_VALUE="${GPG_TTY:-}"
+    [ -n "$GPG_TTY_VALUE" ] || GPG_TTY_VALUE=$(tty 2>/dev/null) || GPG_TTY_VALUE=""
+    return 0
+}
+
+add_agent_binds() {
+    if [ -n "$SSH_SOCK_SRC" ]; then
+        BWRAP+=(--ro-bind "$SSH_SOCK_SRC" "$SSH_SOCK_DEST")
+        [ -n "$KNOWN_HOSTS_SRC" ] && BWRAP+=(--ro-bind "$KNOWN_HOSTS_SRC" "$HOME_REAL/.ssh/known_hosts")
+    fi
+    if [ -n "$GPG_SOCK_SRC" ]; then
+        BWRAP+=(--perms 0700 --dir "$RUN_USER/gnupg" --ro-bind "$GPG_SOCK_SRC" "$GPG_SOCK_DEST")
+        BWRAP+=(--perms 0700 --dir "$HOME_REAL/.gnupg")
+        # The signing key's public part (fd 8, opened by main).
+        [ -n "$GPG_PUBKEY_B64" ] && BWRAP+=(--ro-bind-data 8 "$HOME_REAL/.gnupg/pubring.gpg")
+    fi
+    return 0
+}
+
 # --- bwrap arguments -----------------------------------------------------------
 BWRAP=()
 
@@ -587,7 +673,9 @@ build_bwrap_args() {
         p=$(canonical "$(expand_tilde "$p")")
         [ -d "$p" ] && [ "$p" != / ] && BWRAP+=(--tmpfs "$p")
     done
-    BWRAP+=(--dir "$SCRATCH_DIR" --perms 0700 --dir "/run/user/$(id -u)")
+    # /run/user/<uid> is 0700 as systemd makes it: GnuPG refuses a socket dir
+    # under a looser one.
+    BWRAP+=(--dir "$SCRATCH_DIR" --perms 0700 --dir "$RUN_USER")
     local link target
     for link in /etc/*; do
         [ -L "$link" ] || continue
@@ -597,6 +685,7 @@ build_bwrap_args() {
     for p in "${RUN_KEEP[@]}"; do
         [ -f "$p" ] && ro_bind "$p"
     done
+    add_agent_binds
 
     # The agent dir: an empty tmpfs, then every existing entry bound on top,
     # read-only except the runtime state. Pi creates entries next to its
@@ -712,21 +801,95 @@ build_bwrap_args() {
 GIT_SAFE_KEYS=(user.name user.email init.defaultBranch core.autocrlf core.eol
     pull.rebase pull.ff push.default push.autoSetupRemote merge.conflictStyle)
 GITCONFIG_DATA=""
+GITCONFIG_SECTION=""
+# Usage: gitconfig_add <section.name> <value>
+gitconfig_add() {
+    local sec="${1%%.*}" value
+    value=$(strip_ctl "$2")
+    value="${value//\\/\\\\}"
+    value="${value//\"/\\\"}"
+    [ "$sec" = "$GITCONFIG_SECTION" ] || GITCONFIG_DATA+="[$sec]"$'\n'
+    GITCONFIG_SECTION="$sec"
+    GITCONFIG_DATA+=$'\t'"${1#*.} = \"$value\""$'\n'
+}
 synth_gitconfig() {
     command -v git >/dev/null 2>&1 || return 0
-    local key value section="" sec name out=""
+    local key value
     for key in "${GIT_SAFE_KEYS[@]}"; do
         value=$(git config --global --get "$key" 2>/dev/null) || continue
-        value=$(strip_ctl "$value")
-        value="${value//\\/\\\\}"
-        value="${value//\"/\\\"}"
-        sec="${key%%.*}"
-        name="${key#*.}"
-        [ "$sec" = "$section" ] || out+="[$sec]"$'\n'
-        section="$sec"
-        out+=$'\t'"$name = \"$value\""$'\n'
+        gitconfig_add "$key" "$value"
     done
-    GITCONFIG_DATA="$out"
+    git_signing
+}
+
+# Commit and tag signing, when the agent it needs is forwarded: the switches,
+# gpg.format and user.signingkey, never gpg.program/gpg.*.program (those run
+# a program). An SSH signing key named by path becomes `key::<public key>`,
+# since ~/.ssh is not in the session.
+SIGNING="off"
+GPG_PUBKEY_B64=""
+git_signing() {
+    local format key wanted=false sw value spec pub
+    format=$(git config --global --get gpg.format 2>/dev/null) || format=openpgp
+    key=$(git config --global --get user.signingkey 2>/dev/null) || key=""
+    for sw in commit.gpgsign tag.gpgsign; do
+        [ "$(git config --global --type=bool --get "$sw" 2>/dev/null)" = true ] && wanted=true
+    done
+    [ "$wanted" = true ] || [ "$SSH_AGENT" = true ] || [ "$GPG_AGENT" = true ] || return 0
+    case "$format" in
+    openpgp)
+        if [ -z "$GPG_SOCK_SRC" ]; then
+            signing_unavailable "$wanted" "setting.gpg_agent=true forwards the GnuPG agent"
+            return 0
+        fi
+        spec="${key:-$(git config --global --get user.email 2>/dev/null)}"
+        [ -n "$spec" ] && GPG_PUBKEY_B64=$(gpg --batch --no-tty --export -- "$spec" 2>/dev/null | base64 -w0)
+        if [ -z "$GPG_PUBKEY_B64" ]; then
+            signing_unavailable "$wanted" "no public key for '${spec:-user.signingkey}' in your GnuPG keyring"
+            return 0
+        fi
+        ;;
+    ssh)
+        if [ -z "$SSH_SOCK_SRC" ]; then
+            signing_unavailable "$wanted" "setting.ssh_agent=true forwards the SSH agent"
+            return 0
+        fi
+        if [ -n "$key" ] && [[ "$key" != key::* ]]; then
+            # A path (the public key, or the private key next to its .pub):
+            # only the .pub is read, and only its first line.
+            pub=$(expand_tilde "$key")
+            [[ "$pub" == *.pub ]] || pub="$pub.pub"
+            key=""
+            if [ -f "$pub" ] && IFS= read -r value <"$pub" &&
+                [[ "$value" =~ ^(ssh-|ecdsa-|sk-)[A-Za-z0-9@.-]+\ [A-Za-z0-9+/=]+ ]]; then
+                key="key::$value"
+            fi
+        fi
+        if [ -z "$key" ]; then
+            signing_unavailable "$wanted" "user.signingkey names no readable SSH public key"
+            return 0
+        fi
+        ;;
+    *)
+        signing_unavailable "$wanted" "gpg.format=$format is not supported in the sandbox"
+        return 0
+        ;;
+    esac
+    gitconfig_add gpg.format "$format"
+    [ -n "$key" ] && gitconfig_add user.signingkey "$key"
+    for sw in commit.gpgsign tag.gpgsign; do
+        value=$(git config --global --type=bool --get "$sw" 2>/dev/null) && gitconfig_add "$sw" "$value"
+    done
+    SIGNING="$format"
+}
+# Usage: signing_unavailable <wanted> <reason>
+signing_unavailable() {
+    SIGNING="off"
+    GPG_PUBKEY_B64=""
+    # Commits are only possible with a writable .git: say so only then.
+    [ "$1" = true ] && [ "$GIT_READONLY" = false ] &&
+        warn "commit/tag signing is on in your git config, but commits made in this session are unsigned: $2"
+    return 0
 }
 
 # --- environment -----------------------------------------------------------------
@@ -779,7 +942,9 @@ launch_env() {
     done
 
     export HOME="$HOME_REAL" USER="$CURRENT_USER" LOGNAME="$CURRENT_USER" SHELL=/bin/bash
-    export PATH="$path_out" TMPDIR=/tmp XDG_RUNTIME_DIR="/run/user/$CURRENT_UID"
+    export PATH="$path_out" TMPDIR=/tmp XDG_RUNTIME_DIR="$RUN_USER"
+    [ -n "$SSH_SOCK_SRC" ] && export SSH_AUTH_SOCK="$SSH_SOCK_DEST"
+    [ -n "$GPG_SOCK_SRC" ] && [ -n "$GPG_TTY_VALUE" ] && export GPG_TTY="$GPG_TTY_VALUE"
     # Pi's version check stays on (a read of pi.dev): the session says when a
     # new Pi is out; updating it is done outside, with a plain `pi update`.
     export PI_CODING_AGENT_DIR="$AGENT_REAL" PI_TELEMETRY=0 JITI_FS_CACHE=false
@@ -837,6 +1002,7 @@ summary() {
     info "Guard:    $(node_clean "$GUARD_SRC/selftest.mjs" --version) policy=$SECURITY_POLICY${ALLOWED_TOOLS:+ allowed_tools=$ALLOWED_TOOLS}"
     info "Sandbox:  bwrap network=$net home=tmpfs host-home=hidden scratch=$SCRATCH_DIR"
     info "Git:      $git"
+    info "Agents:   ssh=$([ -n "$SSH_SOCK_SRC" ] && echo on || echo off) gpg=$([ -n "$GPG_SOCK_SRC" ] && echo on || echo off) signing=$SIGNING"
     info "Config:   autodetect=$AUTODETECT env-pass=${#ENV_PASS[@]} ro-mounts=${#MOUNT_RO[@]} rw-mounts=${#MOUNT_RW[@]} agent-rw=${#AGENT_RW[@]} agent-tmp=${#AGENT_TMP[@]}"
 }
 
@@ -859,11 +1025,12 @@ main() {
     fi
     apply_system_floors
     CURRENT_USER=$(id -un)
-    CURRENT_UID=$(id -u)
 
     preflight
     seed_state
     resolve_project
+    setup_ssh_agent
+    setup_gpg_agent
     synth_gitconfig
     build_bwrap_args
     summary
@@ -897,6 +1064,7 @@ main() {
     (
         # The synthesized .gitconfig travels through a pipe, never a file.
         exec 9< <(printf '%s' "$GITCONFIG_DATA")
+        if [ -n "$GPG_PUBKEY_B64" ]; then exec 8< <(base64 -d <<<"$GPG_PUBKEY_B64"); fi
         launch_env
         exec bwrap "${BWRAP[@]}" -- "${cmd[@]}"
     ) || status=$?

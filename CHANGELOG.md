@@ -7,6 +7,21 @@ guard; their entries are kept below for history.
 
 ## Unreleased — guard 13
 
+### SSH and GnuPG agents in the sandbox (opt-in)
+
+- `setting.gpg_agent=true` forwards the GnuPG agent's restricted extra socket
+  (signing, no secret-key export) as the session's agent, with a tmpfs
+  `~/.gnupg` holding only the signing key's public part (exported by the
+  launcher, through a pipe). `setting.ssh_agent=true` forwards the socket
+  `SSH_AUTH_SOCK` names and `~/.ssh/known_hosts` (read-only). A socket that is
+  not the user's or does not answer as that agent is not forwarded.
+- The synthesized `~/.gitconfig` carries `gpg.format`, `user.signingkey` (an
+  SSH key path becomes `key::<public key>`) and `commit.gpgsign`/`tag.gpgsign`
+  when the matching agent is forwarded; with signing on but no agent and a
+  writable `.git`, the launch says commits will be unsigned. The summary
+  shows `Agents: ssh= gpg= signing=`.
+- `share/AGENTS.md`: a failed signature is reported, never bypassed.
+
 ### Native only
 
 - The project is now `pi-guarded`: the guard plus a native installer and
