@@ -15,7 +15,10 @@
 //              path, while `name:tool=SLUG+tool=SLUG` restricts Composio's
 //              multi-execute batch to exact action slugs.
 // In every mode, tools this policy does not model also get the shell
-// backstops over each of their values (they may well run commands).
+// backstops over the values that may run (EXEC_KEYS, or a tool whose name
+// says it executes: EXEC_TOOL_RE) and the target rules over the rest; prose
+// under data keys (`content`, `title`, `text`, ...; DATA_KEYS in policy.mjs)
+// is data like the write tool's `content`.
 //   balanced — cloud-tenant-specific rules, upstream `admin_bypass` rules and
 //              patterns that fire on ordinary local development are dropped,
 //              while the genuinely dangerous ones stay. (recommended)

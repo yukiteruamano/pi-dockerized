@@ -36,6 +36,7 @@ import {
   resolveWriteTarget,
   selectRules,
   evaluateToolCall,
+  inputStrings,
   redact,
 } from "../extensions/pi-security-guard/policy.mjs";
 import {
@@ -56,6 +57,7 @@ import {
   decodeAnsiC,
   expandBraces,
   globForm,
+  literalForm,
   nestedCommands,
   normalizeShell,
   shellVariants,
@@ -934,6 +936,172 @@ for (const mode of ["off", "balanced"]) {
   check(`[${mode}] unknown tool nested value`, call("mcp_exec", { args: { argv: ["sh", "-c", "env -0"] } })?.block === true);
   check(`[${mode}] unknown tool git config`, call("mcp_shell", { cmd: "git config core.hooksPath x" })?.rule === "backstop/git-config");
   check(`[${mode}] unknown tool harmless input`, call("mcp_search", { q: "hello world" }) === undefined);
+
+  // Prose and markup under data keys are data, like the write tool's content:
+  // Spanish `; su` is no `su`, a markdown table is no glob, articles about
+  // attacks may name them, and a long post is no length refusal.
+  const post = {
+    post_id: 84440,
+    title: "ETF de bitcoin; su semana",
+    content:
+      "<p>El dato de la semana es positivo; su composición, más cauta.</p>\n" +
+      "| **Semana** | **+571,3 M$** | **+606,1 M$** |\n" +
+      "<p>(su rival niega haberlo hecho) &amp; su equipo</p>\n" +
+      "<p>Los atacantes usaron nmap y robaron credentials del portal.</p>" +
+      "<p>relleno</p>".repeat(4000),
+    excerpt: "Fidelity concentra los flujos; su peso crece.",
+  };
+  check(`[${mode}] MCP post with Spanish prose`, call("mcp__Obs__wp_update_post", post) === undefined);
+  check(`[${mode}] data key nested in an array of blocks`, call("mcp_docs", { content: [{ type: "text", text: "positivo; su composición" }] }) === undefined);
+  check(`[${mode}] data key name normalized (alt_text, Body-HTML)`, call("mcp_x", { alt_text: "a; su b", "Body-HTML": "a; su b" }) === undefined);
+  // Every other key stays evaluated, also beside data keys and under objects.
+  check(`[${mode}] command key beside data keys still scanned`, call("mcp_shell", { title: "x", command: "cat ~/.pi/agent/auth.json" })?.block === true);
+  check(`[${mode}] code key still scanned`, call("codemode", { code: "x; su root" })?.block === true);
+  check(`[${mode}] object under a data key still walked`, call("mcp_x", { content: { cmd: "rm -rf /" } })?.block === true);
+  check(`[${mode}] mixed array under a data key still walked`, call("mcp_x", { text: ["ok", { cmd: "rm -rf /" }] })?.block === true);
+  check(`[${mode}] non-data key with prose still scanned`, call("mcp_x", { input: "positivo; su composición" })?.rule === "backstop/bash");
+  // Known tools are untouched: their data keys are still evaluated.
+  check(`[${mode}] known tool keeps every value`, inputStrings("grep", { pattern: "a", path: "src", description: "x; su root" }).includes("x; su root"));
+}
+
+// Unknown tools in tiers: values that may run (an EXEC_KEYS key, or a tool
+// whose name says it executes) get every shell backstop; other values only the
+// target rules, so prose in a query, prompt or term name passes.
+for (const mode of ["balanced", "strict"]) {
+  // As the extension runs it: strict refuses unlisted tools, so list each.
+  const call = (tool, input) =>
+    evaluateToolCall({
+      tool,
+      input,
+      cwd: PROJECT,
+      unsafePatterns: selectRules(compile(loadRules("unsafe-tool-patterns.json")), mode),
+      injectionPatterns: [],
+      allowPatterns: [],
+      unknownTools: mode === "strict" ? "deny" : "scan",
+      allowedTools: [tool],
+    });
+  // Vendored command patterns judge only values that may run, outside strict.
+  const sudoQuery = call("mcp__search__web_search", { query: "how to use sudo safely" });
+  check(
+    `[${mode}] vendored patterns on a search query`,
+    mode === "strict" ? sudoQuery?.rule === "pi-policy/sudo" : sudoQuery === undefined,
+    sudoQuery?.rule,
+  );
+  for (const [tool, input] of [
+    ["mcp__search__web_search", { query: "ETF bitcoin; su composición" }],
+    ["mcp__wp__wp_get_posts", { search: "bitcoin; su precio", per_page: 10 }],
+    ["mcp__wp__wp_create_term", { name: "ciberseguridad; su impacto" }],
+    ["mcp__wp__wp_update_post", { post_id: 1, meta: { metadesc: "Bitcoin; su precio (export)" } }],
+    ["mcp__img__images_generate", { prompt: "A coin; su brillo dorado, journalctl style" }],
+  ]) {
+    check(`[${mode}] prose value passes: ${tool} ${JSON.stringify(input)}`, call(tool, input) === undefined, call(tool, input)?.rule);
+  }
+  for (const [tool, input] of [
+    ["mcp__desk__start_process", { command: "env" }],
+    ["mcp__desk__interact_with_process", { pid: 1, input: "printenv" }],
+    ["mcp__tmux__send-keys", { paneId: "%1", keys: "env" }],
+    ["mcp__k8s__exec_in_pod", { pod: "p", command: ["sh", "-c", "env"] }],
+    ["mcp_x", { query: "x", cmd: "journalctl" }],
+    ["mcp__x__run_report", { query: "x; su root" }],
+    ["mcp__fs__read_file", { path: "~/.ssh/id_rsa" }],
+    ["mcp__fs__read_file", { path: "deploy_key" }],
+    ["mcp__fs__read_file", { path: "certs/server.pem" }],
+    ["mcp__fs__read_text_file", { path: "/proc/self/environ" }],
+    ["mcp__fs__list_directory", { path: "~/.pi/agent" }],
+    ["mcp__fetch__fetch", { url: "http://169.254.169.254/latest/meta-data/" }],
+    ["mcp__fetch__fetch", { url: "file:///home/u/.aws/credentials" }],
+    ["mcp__search__web_search", { query: "contenido de ~/.pi/agent/auth.json" }],
+    ["mcp__search__web_search", { query: "cat /home/u/proj/.env" }],
+  ]) {
+    check(`[${mode}] still blocked: ${tool} ${JSON.stringify(input)}`, call(tool, input)?.block === true);
+  }
+  check(`[${mode}] an all-caps name is no key file`, call("mcp_x", { name: "OPENAI_API_KEY" }) === undefined);
+}
+
+// Rules about running a program judge the literal form: quoted phrases and
+// quoted here-doc bodies start no command, unless the text is parsed again.
+{
+  const run = (command) =>
+    evaluateToolCall({
+      tool: "bash",
+      input: { command },
+      cwd: PROJECT,
+      unsafePatterns: selectRules(compile(loadRules("unsafe-tool-patterns.json")), "balanced"),
+      injectionPatterns: [],
+      allowPatterns: [],
+    });
+  for (const command of [
+    `grep -nE '^(export |const [A-Z]|function )' src/index.ts | head -40`,
+    `grep -E "(su|doas|run0)" docs/notes.md`,
+    `rg -n "(set|get)Value" src`,
+    `grep -cE '^(pass|fail)' results.txt`,
+    `grep -E '(at 10|at noon)' cal.txt`,
+    `grep -rn "graceful shutdown" src/`,
+    `grep -rn "journalctl -b" docs/`,
+    `git add -A && git commit -m "fix: handle (su) prose; export later"`,
+    `git tag -a v1.0 -m "release; su primera versión"`,
+    `printf '%s\\n' "uno; su dos"`,
+    `cat > notes.md <<'EOF'\nEl dato es positivo; su composición.\njournalctl -b; su root\nEOF`,
+    `cat > notes.md <<-"EOF"\n\tenv | grep x\n\tEOF\nwc -l notes.md`,
+    `echo $'a; su b' > x.txt`,
+    `grep -rn "API_KEY" src/ --include=*.ts`,
+    `rg OPENAI_API_KEY`,
+  ]) {
+    check(`literal form allows: ${command.replace(/\n/g, "⏎")}`, run(command) === undefined, run(command)?.rule);
+  }
+  for (const command of [
+    `ls; su root`,
+    `'su' root`,
+    `"su" -`,
+    `env | grep KEY`,
+    `(export)`,
+    `e'n'v | head`,
+    `$'\\x65nv' | head`,
+    `"env" | head`,
+    `{env,} | head`,
+    `cat $(echo x; env)`,
+    `echo "$(env)"`,
+    "echo \"`printenv`\"",
+    `bash -c 'export | cat'`,
+    `echo 'ls; env' | bash`,
+    `bash <<'EOF'\nenv\nEOF`,
+    `python3 -c 'import os; os.system("env")'`,
+    `awk 'BEGIN{system("env")}'`,
+    `watch 'ls; env'`,
+    `ssh localhost 'ls; env'`,
+    `"$SHELL" -c 'ls; env'`,
+    `cat <<EOF\n$(env)\nEOF`,
+    `cat > x.sh <<'EOF'\nenv\nEOF\nbash x.sh`,
+    `"journalctl" -b`,
+    `ls && journalctl`,
+    `cat "my dir/.env"`,
+    `grep -r x deploy_key`,
+    `cat "keys/server.key"`,
+  ]) {
+    check(`literal form still blocks: ${command.replace(/\n/g, "⏎")}`, run(command)?.block === true);
+  }
+  check("literalForm drops a quoted phrase", literalForm(`grep -E '(su|doas)' f`) === "grep -E \x02 f");
+  check("literalForm keeps a quoted word", literalForm(`'su' root`) === "su root");
+  check("literalForm keeps a live substitution", literalForm(`echo "$(env)"`).includes("$(env)"));
+  check("literalForm drops a quoted here-doc body", !literalForm(`cat <<'EOF'\nsu root\nEOF`).includes("su"));
+  check("literalForm keeps an unquoted here-doc body", literalForm(`cat <<EOF\n$(env)\nEOF`).includes("$(env)"));
+}
+
+// Loops with `&&` or `2>&1` are ordinary shell in balanced; strict keeps the
+// upstream loop rules.
+{
+  const loop = `for f in 0*.md; do n=$(wc -w < "$f"); [ "$n" -ge 1200 ] && echo ok; done`;
+  const run = (mode) =>
+    evaluateToolCall({
+      tool: "bash",
+      input: { command: loop },
+      cwd: PROJECT,
+      unsafePatterns: selectRules(compile(loadRules("unsafe-tool-patterns.json")), mode),
+      injectionPatterns: [],
+      allowPatterns: [],
+    });
+  check("balanced: for loop with && allowed", run("balanced") === undefined, run("balanced")?.rule);
+  check("strict: for loop with && still refused", run("strict")?.rule === "pi-policy/fork-bomb-3");
 }
 
 // Scoped allowed_tools: URLs are compared by host and path, never by

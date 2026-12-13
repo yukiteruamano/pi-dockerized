@@ -10,8 +10,13 @@
 // Nested shells (`bash -c "…"`, `eval "…"`) are peeled by repeated passes and
 // by `nestedCommands`, which hands their payload back for a full evaluation.
 //
+// `literalForm` is the command as the shell splits it into commands, for the
+// rules about running a program: quoted phrases are arguments, never commands.
+//
 // Out of scope (documented residual): values assembled at run time
-// (`a=.e; b=nv; cat $a$b`), non-empty command substitution and `base64 | sh`.
+// (`a=.e; b=nv; cat $a$b`), non-empty command substitution, `base64 | sh`,
+// a quoted word piped or passed to a shell (`echo 'env' | sh`) and a renamed
+// shell binary running a quoted phrase.
 // A regex cannot resolve those; the container boundary has to.
 
 /** Normalize `${IFS}`/`$IFS` and tab/newline ANSI-C escapes back to spaces. */
@@ -192,4 +197,117 @@ export function globForm(cmd) {
     maskGlobs(decodeAnsiCBody(body).split("\0")[0]),
   );
   return expandBraces(dequote(ansi, { masked: true }));
+}
+
+// Stand-in for text the shell reads literally (quoted, escaped, here-doc).
+const OP_MASK = "\x02";
+const maskOps = (s) => s.replace(/[;|&()`{}<>\n]/g, OP_MASK);
+// A quoted span that holds a blank or an operator is one argument, never a
+// command name: it is dropped from the literal form.
+const PHRASE = /[\s\x02]/;
+const HEREDOC_RE = /<<(-?)[ \t]*(?:'([^'\n]+)'|"([^"\n]+)"|\\([\w.-]+))/y;
+const ANSI_C_AT = new RegExp(ANSI_C_RE.source, "sy");
+
+/**
+ * The command as the shell splits it into commands and words, for rules about
+ * running a program (`su`, `env`, `journalctl`, ...). Quoting is removed like
+ * `dequote`, so `e'n'v` and `$'\x65nv'` are still `env`; but a quoted span
+ * (single, double, `$'…'`) holding a blank or an operator is replaced by one
+ * OP_MASK, as are escaped operators and the body of a quoted-delimiter
+ * here-doc (`<<'EOF'`): `grep -E '(su|doas)'`, `git commit -m "a; su b"` and
+ * `cat > notes.md <<'EOF'` start no `su`. A double-quoted span with a live
+ * `$(…)` or backticks is kept. Only sound when nothing in the command parses
+ * that text again as code: callers fall back to every shellVariants form when
+ * REPARSER (backstops.mjs) matches (`sh -c '…'`, `eval`, `ssh host '…'`).
+ */
+export function literalForm(cmd) {
+  const src = stripEmptyExpansions(normalizeShell(cmd));
+  let out = "";
+  // "u" unquoted, "s" single, "d" double, "p" `$(`/`(` group, "t" backticks.
+  const stack = ["u"];
+  // Open quoted spans: where they start in `out`, and whether one runs code.
+  const spans = [];
+  const heredocs = [];
+  const open = (ctx) => {
+    stack.push(ctx);
+    spans.push({ start: out.length, live: false });
+  };
+  const close = () => {
+    stack.pop();
+    const span = spans.pop();
+    if (!span.live && PHRASE.test(out.slice(span.start))) out = out.slice(0, span.start) + OP_MASK;
+  };
+  for (let i = 0; i < src.length; i++) {
+    const ctx = stack[stack.length - 1];
+    const c = src[i];
+    if (ctx === "s") {
+      if (c === "'") close();
+      else out += maskOps(c);
+      continue;
+    }
+    if (ctx === "d") {
+      if (c === '"') close();
+      else if (c === "\\" && i + 1 < src.length) out += maskOps(src[++i]);
+      else if ((c === "$" && src[i + 1] === "(") || c === "`") {
+        spans[spans.length - 1].live = true;
+        out += c === "`" ? c : "$(";
+        if (c === "$") i++;
+        stack.push(c === "`" ? "t" : "p");
+      } else out += maskOps(c);
+      continue;
+    }
+    if (c === "\\" && i + 1 < src.length) {
+      const next = src[++i];
+      if (next !== "\n") out += maskOps(next);
+      continue;
+    }
+    if (c === "'" || c === '"') {
+      open(c === "'" ? "s" : "d");
+      continue;
+    }
+    if (c === "$" && src[i + 1] === "'") {
+      ANSI_C_AT.lastIndex = i;
+      const hit = ANSI_C_AT.exec(src);
+      if (hit) {
+        const text = maskOps(decodeAnsiCBody(hit[1]).split("\0")[0]);
+        out += PHRASE.test(text) ? OP_MASK : text;
+        i += hit[0].length - 1;
+        continue;
+      }
+    }
+    if (c === "`") {
+      if (ctx === "t") stack.pop();
+      else stack.push("t");
+    } else if (c === "(") stack.push("p");
+    else if (c === ")" && ctx === "p") stack.pop();
+    if (c === "<" && src[i + 1] === "<" && src[i + 2] !== "<") {
+      HEREDOC_RE.lastIndex = i;
+      const hit = HEREDOC_RE.exec(src);
+      if (hit) {
+        const word = hit[2] ?? hit[3] ?? hit[4];
+        heredocs.push({ strip: hit[1] === "-", word });
+        out += `<<${hit[1]}${OP_MASK}`;
+        i += hit[0].length - 1;
+        continue;
+      }
+    }
+    out += c;
+    // A live newline starts the pending quoted here-doc bodies.
+    if (c === "\n" && heredocs.length > 0) {
+      for (const { strip, word } of heredocs.splice(0)) {
+        while (i + 1 < src.length) {
+          const end = src.indexOf("\n", i + 1);
+          const line = src.slice(i + 1, end < 0 ? src.length : end);
+          i = end < 0 ? src.length : end;
+          if ((strip ? line.replace(/^\t+/, "") : line) === word) {
+            out += OP_MASK + "\n";
+            break;
+          }
+          out += OP_MASK;
+        }
+      }
+    }
+  }
+  // An unterminated quote: the shell would not run it; keep what was read.
+  return expandBraces(out);
 }

@@ -71,13 +71,27 @@ console.log("RESULT " + JSON.stringify(out));
   return dir;
 }
 
+// The guard's settings come from the environment. Run inside a pi-guarded
+// session, the test would inherit the session's (its audit log, allowed
+// tools, allow file, policy) and write its canaries into the real audit.log:
+// start from an environment without them, auditing to a scratch file.
+const baseEnv = Object.fromEntries(
+  Object.entries(process.env).filter(([key]) => !key.startsWith("PI_DOCKERIZED_")),
+);
+
 function runEvents(dir, events, env = {}) {
   const res = spawnSync(
     process.execPath,
     ["--experimental-strip-types", "--no-warnings", join(dir, "driver.mjs")],
     {
       encoding: "utf8",
-      env: { ...process.env, PI_DOCKERIZED_POLICY: "balanced", ...env, GUARD_EVENTS: JSON.stringify(events) },
+      env: {
+        ...baseEnv,
+        PI_DOCKERIZED_POLICY: "balanced",
+        PI_DOCKERIZED_AUDIT_FILE: join(root, "no-audit.log"),
+        ...env,
+        GUARD_EVENTS: JSON.stringify(events),
+      },
     },
   );
   const line = (res.stdout || "").split("\n").find((l) => l.startsWith("RESULT "));

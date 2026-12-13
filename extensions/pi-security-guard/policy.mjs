@@ -19,7 +19,10 @@ import {
   DENY_BASH,
   DENY_READ,
   DENY_SECRET_PATH,
+  REPARSER,
   SECRET_PATH_RE,
+  TARGET_RULES,
+  VERB_RULES,
   blankGitMessages,
   gitConfigWrite,
   gitDestructive,
@@ -29,6 +32,7 @@ import {
 import {
   compactBlanks,
   globForm,
+  literalForm,
   nestedCommands,
   normalizeShell,
   shellVariants,
@@ -49,7 +53,7 @@ export {
 
 // Bump when guard behavior changes. Single source of truth: the wrapper's
 // `version`/`doctor` read it from the image through selftest.mjs.
-export const GUARD_VERSION = 13;
+export const GUARD_VERSION = 14;
 
 // Longest value evaluated. Several vendored and backstop patterns scan with
 // `[^\n|;&]*`, which is quadratic on long lines. Beyond the cap the call is
@@ -241,8 +245,108 @@ export const PROTECTED_WRITE_RE = /(^|\/)\.git(\/|$)|(^|\/)\.gitmodules$/i;
 // and must be neither path-checked nor pattern-scanned.
 const PATH_KEYS = ["path", "file_path", "filePath", "file", "paths"];
 
+// Keys whose string value is prose or markup an unknown tool carries as data
+// (a WordPress post, an email body, a chat message), the way the write tool's
+// `content` is: never evaluated, so `positivo; su composición` is not run as
+// `su` and a table's `**+606 M$**` is not a glob. Compared lowercased without
+// `_`/`-`. Keys that may hold something executed (`command`, `cmd`, `code`,
+// `script`, `args`, `input`, `query`) and every other key stay evaluated.
+export const DATA_KEYS = new Set([
+  "content",
+  "contenthtml",
+  "contentmarkdown",
+  "rawcontent",
+  "body",
+  "bodyhtml",
+  "html",
+  "markdown",
+  "text",
+  "title",
+  "excerpt",
+  "summary",
+  "description",
+  "caption",
+  "message",
+  "comment",
+  "note",
+  "notes",
+  "subject",
+  "headline",
+  "subtitle",
+  "alt",
+  "alttext",
+]);
+
+// Keys whose value an unknown tool may run or hand to something that runs it
+// (`command: ["sh", "-c", "…"]`, `code`, `stdin`, terminal `keys`): every
+// string at or under them gets the full shell backstops. Same normalization.
+export const EXEC_KEYS = new Set([
+  "command",
+  "commands",
+  "cmd",
+  "cmds",
+  "code",
+  "script",
+  "scripts",
+  "args",
+  "argv",
+  "input",
+  "stdin",
+  "keys",
+  "shell",
+  "exec",
+  "program",
+  "expression",
+  "expr",
+  "function",
+  "line",
+  "lines",
+  "interpreter",
+  "run",
+  "statement",
+]);
+
+// Tools whose name says they execute (`run_command`, `mcp_exec`,
+// `COMPOSIO_MULTI_EXECUTE_TOOL`, `write_to_terminal`, `start_process`,
+// `browser_evaluate`, `Bash`): every value gets the full shell backstops.
+export const EXEC_TOOL_RE =
+  /(?:^|[^A-Za-z0-9])(?:exec\w*|execute\w*|shell|bash|sh|zsh|terminal|console|command|cmd|run\w*|process|script|eval\w*|ssh|docker|podman|kube\w*|tmux|repl|python|node|interpreter|sandbox)(?:[^A-Za-z0-9]|$)/i;
+
+const normalizeKey = (key) => key.toLowerCase().replace(/[_-]/g, "");
+const isDataKey = (key) => DATA_KEYS.has(normalizeKey(key));
+
+/**
+ * The strings of an unknown tool's input that are evaluated, each with
+ * whether it may run (`exec`): everything but the strings (or arrays of
+ * strings) under a DATA_KEYS key, which are data. An object under such a key
+ * is walked like any other value. A value is `exec` under an EXEC_KEYS key
+ * or when the tool's name says it executes.
+ */
+export function unknownToolValues(obj, exec = false, out = []) {
+  if (obj == null) return out;
+  if (typeof obj === "string") {
+    out.push({ value: obj, exec });
+  } else if (Array.isArray(obj)) {
+    for (const v of obj) unknownToolValues(v, exec, out);
+  } else if (typeof obj === "object") {
+    for (const [key, v] of Object.entries(obj)) {
+      const prose =
+        typeof v === "string" || (Array.isArray(v) && v.every((s) => typeof s === "string"));
+      if (prose && isDataKey(key)) continue;
+      unknownToolValues(v, exec || EXEC_KEYS.has(normalizeKey(key)), out);
+    }
+  }
+  return out;
+}
+
+/** The evaluated strings of an unknown tool's input (see unknownToolValues). */
+export function unknownToolStrings(obj) {
+  return unknownToolValues(obj).map(({ value }) => value);
+}
+
 /** Strings the policy should evaluate for a tool call. */
 export function inputStrings(tool, obj) {
+  if (!KNOWN_TOOLS.has(tool)) return unknownToolStrings(obj);
   if (!WRITE_TOOLS.has(tool)) return collectStrings(obj);
   const paths = PATH_KEYS.flatMap((key) => collectStrings(obj[key]));
   // Unknown schema: fail closed by evaluating every string.
@@ -322,6 +426,10 @@ function scanShellBackstops(command, opts, depth = 0) {
       if (hit) return hit;
     }
   }
+  // Rules about running a program judge the literal form (quoted phrases and
+  // here-doc bodies gone) unless the command parses text again as code.
+  const literal = literalForm(scanned);
+  const reparsed = REPARSER.test(literal);
   for (const form of shellVariants(scanned)) {
     if (AGENT_DIR_RE.test(form) || ANCESTOR_SWEEP.some((re) => re.test(form))) {
       return blocked(
@@ -345,6 +453,7 @@ function scanShellBackstops(command, opts, depth = 0) {
       );
     }
     for (const pattern of DENY_BASH) {
+      if (!reparsed && VERB_RULES.has(pattern)) continue;
       if (pattern.test(form)) {
         return blocked(
           "Blocked by pi-dockerized security policy: " + command,
@@ -360,6 +469,51 @@ function scanShellBackstops(command, opts, depth = 0) {
         );
       }
     }
+  }
+  if (!reparsed) {
+    for (const pattern of VERB_RULES) {
+      if (pattern.test(literal)) {
+        return blocked(
+          "Blocked by pi-dockerized security policy: " + command,
+          "backstop/bash",
+        );
+      }
+    }
+  }
+  return undefined;
+}
+
+/**
+ * The backstops for a value an unknown tool neither runs nor carries as a
+ * command (a search query, a prompt, a term name): only what names a
+ * protected target (TARGET_RULES, `.env`, the agent dir) and, for one
+ * path-like word, the read deny-list. A program name in prose runs nothing.
+ */
+function scanTargets(value) {
+  for (const form of shellVariants(value)) {
+    if (AGENT_DIR_RE.test(form)) {
+      return blocked(
+        "Blocked by pi-dockerized security policy: the agent directory holds credentials: " +
+          value,
+        "backstop/agent-dir",
+      );
+    }
+    for (const pattern of TARGET_RULES) {
+      if (pattern.test(form)) {
+        return blocked("Blocked by pi-dockerized security policy: " + value, "backstop/bash");
+      }
+    }
+    for (const pattern of DENY_SECRET_PATH) {
+      if (pattern.test(form)) {
+        return blocked("Blocked by pi-dockerized security policy: " + value, "backstop/secret-path");
+      }
+    }
+  }
+  // One word that reads like a path: the read deny-list (key files, *.pem,
+  // ~/.ssh, ...). An all-caps identifier (`API_KEY`) is a name, not a file.
+  const word = value.trim();
+  if (!/\s/.test(word) && !/^[A-Z0-9_]+$/.test(word) && DENY_READ.test(word)) {
+    return blocked("Blocked by pi-dockerized security policy: refusing to read " + word, "backstop/read");
   }
   return undefined;
 }
@@ -650,7 +804,16 @@ export function evaluateToolCall({
   );
 
   if ((TOOL_ACTIONS.has(tool) || !known) && unsafePatterns.length > 0) {
-    const hit = scanVendored({ shellLike, strings, unsafePatterns, allowPatterns });
+    // The vendored sets are command patterns: for an unknown tool, outside
+    // strict, only the values that may run (a search query that says "sudo"
+    // or "nmap" runs nothing). Strict scans every evaluated value.
+    const vendored =
+      known || unknownTools === "deny"
+        ? strings
+        : unknownToolValues(obj, EXEC_TOOL_RE.test(tool))
+            .filter(({ exec }) => exec)
+            .map(({ value }) => compactBlanks(value));
+    const hit = scanVendored({ shellLike, strings: vendored, unsafePatterns, allowPatterns });
     if (hit) return hit;
   }
 
@@ -670,9 +833,13 @@ export function evaluateToolCall({
     const hit = scanShellBackstops(command, shellOpts);
     if (hit) return hit;
   } else if (!known) {
-    for (const value of strings) {
-      if (typeof value !== "string" || value === "") continue;
-      const hit = scanShellBackstops(value, shellOpts);
+    // Full shell backstops for what may run (a command-like key, or a tool
+    // whose name says it executes); the target rules for everything else.
+    const execTool = EXEC_TOOL_RE.test(tool);
+    for (const { value, exec } of unknownToolValues(obj, execTool)) {
+      if (value === "") continue;
+      const form = compactBlanks(value);
+      const hit = exec ? scanShellBackstops(form, shellOpts) : scanTargets(form);
       if (hit) return hit;
     }
   }

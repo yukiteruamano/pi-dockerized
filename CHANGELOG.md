@@ -5,7 +5,52 @@ Notable changes per release. The guard version is `GUARD_VERSION` in
 Releases up to 0.18.1 were `pi-dockerized`, a Docker wrapper around the same
 guard; their entries are kept below for history.
 
-## Unreleased — guard 13
+## Unreleased — guard 14
+
+### MCP content is data, not shell (guard 14)
+
+- Strings under data keys of an unknown tool (`content`, `body`, `text`,
+  `html`, `markdown`, `title`, `excerpt`, `summary`, `description`,
+  `caption`, `message`, `comment`, `note(s)`, `subject`, `headline`,
+  `subtitle`, `alt`/`alt_text` and variants; `DATA_KEYS`) are no longer
+  evaluated, like the write tool's `content`. A WordPress post saying
+  `positivo; su composición` was refused as `su` (`backstop/bash`), a
+  markdown table cell `**+606,1 M$**` as a glob for `*.pem`
+  (`backstop/secret-glob`), and articles linking other hosts failed strict
+  scopes. Other keys (`command`, `code`, `input`, ...) and objects under a
+  data key are still evaluated; known tools are unchanged.
+- `balanced` drops `fork-bomb-3`/`fork-bomb-4` (`for|while … do … & … done`),
+  which matched any loop with `&&` or `2>&1`, and `base64-pipe-1`/`xxd-exfil`
+  (`base64 -d < img.b64`, `xxd file`), like the encoder rules it already
+  dropped. Secret names stay refused by the backstops. `strict` keeps them.
+
+### Quoted text is literal (guard 14)
+
+- Rules about running a program (`VERB_RULES`: `su`, `env`/`export` dumps,
+  `journalctl`, `pi install`, `crontab`, `at`, `pass`, ...) are judged on
+  `literalForm`: quoted phrases and quoted here-doc bodies start no command.
+  `grep -nE '^(export |const …)'` (6 of 13 real blocks in the session logs),
+  `grep -E '(su|doas)'`, `rg "(set|get)Value"`, `git commit -m "a; su b"`,
+  `printf "uno; su dos"` and `cat > f <<'EOF'` now pass. With anything that
+  reparses text as code (`REPARSER`: shells, `eval`, `ssh`, `watch`,
+  `xargs`, `env -S`, `git -c`, interpreters, a variable as the command)
+  every form is tested as before.
+- `grep -rn API_KEY src`: an all-caps identifier is no key file for the
+  read/search verbs (`deploy_key`, `id_rsa`, `server.key` still are).
+
+### Unknown tools in tiers (guard 14)
+
+- Values under a command-like key (`EXEC_KEYS`) or of a tool whose name says
+  it executes (`EXEC_TOOL_RE`) keep every shell backstop; other values (a
+  search query, a prompt, a term name) get only the target rules
+  (`TARGET_RULES`, `.env`, the agent dir) and, for one path-like word, the
+  read deny-list, so `bitcoin; su precio` or "how to use sudo" in a query
+  passes. Outside `strict` the vendored patterns judge only values that may
+  run. A `read_file` of `deploy_key` or `server.pem`, which passed before, is
+  now refused.
+- `tests/guard-extension.test.mjs` drops the session's `PI_DOCKERIZED_*`
+  variables: run inside `pi-guarded`, it wrote its canaries (`cat .env`,
+  `nmap`, `evil.test`) into the real `audit.log`.
 
 ### SSH and GnuPG agents in the sandbox (opt-in)
 

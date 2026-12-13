@@ -72,15 +72,54 @@ const PERSIST_TARGET =
 
 const KEY_TOKEN = `(?:\\.pem\\b(?!\\.pub\\b)|\\.key\\b(?!\\.pub\\b)|${KEY_FILE}|${BARE_KEY})`;
 
+// DENY_BASH rules about running a program (`su`, `env`, `journalctl`, `pi
+// install`): only a command the shell actually starts counts, so they are
+// tested on literalForm (shell.mjs), where quoted phrases (`grep -E
+// '(su|doas)'`, `-m "a; su b"`) and quoted here-doc bodies are gone, unless
+// the command reparses text as code (REPARSER), when every form is tested.
+// Rules that need only a name (secret paths, the agent dir, `.git`, mounts,
+// key files) are never tagged: quoting cannot make a named path harmless.
+export const VERB_RULES = new Set();
+const verb = (re) => (VERB_RULES.add(re), re);
+
+// DENY_BASH rules where naming the target is the danger (a secret path,
+// another process's environment, the metadata service, the host's root,
+// session bus, journal or the toolbox's storage). The only rules applied to
+// values of an unknown tool that neither runs commands nor carries them
+// (see policy.mjs, unknownToolValues): a search query or a post title that
+// says `positivo; su composición` or "how to use sudo" names no target.
+export const TARGET_RULES = new Set();
+const target = (re) => (TARGET_RULES.add(re), re);
+
+// Something in the command parses text again as code: a shell (`sh -c`,
+// `bash <<'EOF'`, `| sh`), `eval`/`source`, remote or deferred runners
+// (`ssh`, `watch`, `xargs`, `tmux`, `flock -c`, `env -S`), interpreters whose
+// code is a quoted argument (`python -c`, `node -e`, `awk`, `perl`), an
+// editor or database client with shell escapes, `git -c alias.x='!…'`, or a
+// variable used as a command (`"$SHELL" -c`). Tested on literalForm, so a
+// quoted phrase that merely names one (`grep -E '(ssh|sudo)'`) does not count.
+const REPARSER_WORDS =
+  "(?:r?ba|da|z|k|mk|tc|c)?sh|fish|nu|pwsh|xonsh|tclsh|eval|source|watch|ssh|" +
+  "xargs|parallel|tmux|screen|script|flock|su|runuser|sudo|doas|busybox|expect|" +
+  "python[0-9.]*|perl|ruby|node|nodejs|deno|bunx?|php|lua|luajit|[gmn]?awk|" +
+  "vim?|nvim|ex|view|emacs|gdb|sqlite3|psql|mysql|osascript";
+export const REPARSER = new RegExp(
+  `(?:^|[\\s;|&(\`{=!\\x02])(?:[\\w.-]*\\/)*(?:${REPARSER_WORDS})(?=[\\s;|&)<>\\x02]|$)` +
+    `|\\benv\\b[^\\n|;&]*\\s(?:-S|--split-string)\\b` +
+    `|\\bgit\\b[^\\n|;&]*\\s-c\\s` +
+    `|${COMMAND_START}${ENV_WRAPPERS}\\$` +
+    `|\\$\\{?[\\w@*#?$!-][^\\s;|&]*\\s+-[a-zA-Z]*[ce]\\b`,
+);
+
 export const DENY_BASH = [
-  /\bsudo\b/,
+  verb(/\bsudo\b/),
   /\brm\s+(-[a-zA-Z]+\s+)*-[a-zA-Z]*[rf][a-zA-Z]*\s+\/(\s|$)/,
   /\brm\s+.*\s+\/\s*$/,
   /\brm\s+[^\n|;&]*\s\/\*([\s;|&]|$)/,
   /\brm\s+[^\n|;&]*\/\.\.(\/|$)/,
-  /\bmkfs(\.\w+)?\b/,
+  verb(/\bmkfs(\.\w+)?\b/),
   /\bdd\b[^|;&]*\bof=\/(dev\/)?[a-z]/,
-  /\b(shutdown|reboot|halt|poweroff)\b/,
+  verb(/\b(shutdown|reboot|halt|poweroff)\b/),
   /\bchmod\s+(-[a-zA-Z]+\s+)*0?777\s+\/(\s|$)/,
   /\bchmod\s+[^\n|;&]*\s\/\*([\s;|&]|$)/,
   /\bchmod\s+[^\n|;&]*\/\.\.(\/|$)/,
@@ -88,17 +127,24 @@ export const DENY_BASH = [
   /\bchown\s+[^\n|;&]*\/\.\.(\/|$)/,
   />\s*\/dev\/(sd|nvme|hd)/,
   // Any process environment, including /proc/<pid>/task/<tid>/environ.
-  /\/proc\/\S*environ/,
-  /169\.254\.169\.254/,
-  /\b2852039166\b|\b0x[aA]9[fF][eE][aA]9[fF][eE]\b|0x[aA]9\s*\.\s*0x[fF][eE]\s*\.\s*0x[aA]9\s*\.\s*0x[fF][eE]\b|\b0251\.0376\.0251\.0376\b|::ffff:(a9fe:a9fe|169\.254\.169\.254)/i,
+  target(/\/proc\/\S*environ/),
+  target(/169\.254\.169\.254/),
+  target(/\b2852039166\b|\b0x[aA]9[fF][eE][aA]9[fF][eE]\b|0x[aA]9\s*\.\s*0x[fF][eE]\s*\.\s*0x[aA]9\s*\.\s*0x[fF][eE]\b|\b0251\.0376\.0251\.0376\b|::ffff:(a9fe:a9fe|169\.254\.169\.254)/i),
   /\bdocker\b[^\n|;&]*-v\s+\/:/,
   /\bdocker\b[^\n|;&]*--privileged\b/,
   /\bdocker\b[^\n|;&]*--volume\s+\/:\//,
   /\bdocker\b[^\n|;&]*--mount\b[^\n|;&]*\bsource\s*=\s*\/([\s,]|$)/,
-  SECRET_PATH_RE,
+  target(SECRET_PATH_RE),
   leakOf("\\.pem\\b(?!\\.pub\\b)"),
   leakOf("\\.key\\b(?!\\.pub\\b)"),
-  leakOf(KEY_FILE),
+  // Key-like names, except an all-caps identifier: `grep -rn API_KEY src`
+  // searches for a variable, `OPENAI_API_KEY` is no key file. Case-sensitive
+  // so that exemption stays exact (the verbs are lowercase commands).
+  new RegExp(
+    `\\b(?:${LEAK_VERB})\\b[^\\n|;&]*(?<![\\w.-])(?![A-Z0-9_]+(?![\\w.-]))` +
+      `(?:[\\w.-]*(?:_[kK][eE][yY]|-[kK][eE][yY]|_[pP][rR][iI][vV])|id_(?:rsa|dsa|ecdsa|ed25519|eddsa))` +
+      `(?![A-Za-z0-9])(?!\\.pub\\b)`,
+  ),
   leakReadOf(BARE_KEY),
   /(^|[;&|]\s*)(?:source|\.)\s+[^\s'"|;&<>]*\.(?:pem|key)\b(?!\.pub\b)/i,
   /<\s*[^\s'"|;&]*\.(?:pem|key)\b(?!\.pub\b)/i,
@@ -120,28 +166,28 @@ export const DENY_BASH = [
     `${COMMAND_START}(?:\\bopenssl\\b|(?=([^\\s;|&]+\\/[\\w.-]+))\\1)\\s+(?:rsa|pkey|ec|dsa|pkcs8|pkcs12|asn1parse)\\b${allOf("(?:-inkey\\b|-in\\b|-text\\b)", KEY_TOKEN)}`,
     "i",
   ),
-  /\bprivate-keys-v1\.d\b/,
-  /\bgpg\b[^\n|;&]*--export-secret(-keys|-subkeys)?\b/i,
-  /(^|[;|&(`\n])\s*\b(env|printenv|set|export|declare|typeset)\b\s*([;|&\n)`]|$)/i,
+  target(/\bprivate-keys-v1\.d\b/),
+  verb(/\bgpg\b[^\n|;&]*--export-secret(-keys|-subkeys)?\b/i),
+  verb(/(^|[;|&(`\n])\s*\b(env|printenv|set|export|declare|typeset)\b\s*([;|&\n)`]|$)/i),
   // env/printenv with only flags or assignments and no command still dumps
   // the environment: `env -0`, `printenv --null`, `env -u X`, `$(env FOO=1)`,
   // also by path or behind a wrapper (`/usr/bin/env`, `command env`).
-  new RegExp(
+  verb(new RegExp(
     `(^|[;|&(\`\\n{])\\s*${ENV_WRAPPERS}(?:[\\w.-]*\\/)*(?:env|printenv)\\b(?:\\s+(?:-u\\s*\\S+|--unset[= ]\\S+|-[-\\w]+|[A-Za-z_]\\w*=\\S*))*\\s*(?:[;|&\\n)\`}]|$)`,
-  ),
+  )),
   // BSD-style `ps e` (also `eww`, `auxe`) prints every process environment;
   // `ps -e`/`-ef` (all processes) and `-o user` stay allowed.
-  /(?:^|[;|&(`\n{])\s*(?:[\w.-]*\/)*ps\s+(?:-(?![oOpPuUgGtCqk]\b)[a-zA-Z]+\s+)*[acfhjlmnrsuvwxSTXZ]*e[acefhjlmnrsuvwxSTXZ]*(?=[\s;|&)`]|$)/,
+  verb(/(?:^|[;|&(`\n{])\s*(?:[\w.-]*\/)*ps\s+(?:-(?![oOpPuUgGtCqk]\b)[a-zA-Z]+\s+)*[acfhjlmnrsuvwxSTXZ]*e[acefhjlmnrsuvwxSTXZ]*(?=[\s;|&)`]|$)/),
   // awk walking the whole environment: `for (k in ENVIRON)`.
   /\bfor\s*\(\s*\w+\s+in\s+ENVIRON\s*\)/,
-  /\bexport\s+-p\b/i,
-  /\bdeclare\s+-p\b/i,
-  /\btypeset\s+-p\b/i,
-  /\bcompgen\s+-e\b/i,
-  /\bcompgen\s+-v\b/i,
-  /\bdeclare\s+-x\b/i,
-  /\btypeset\s+-x\b/i,
-  /\bprintenv\b\s+[^\n|;&]*(?:KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIAL|AUTH|API[_-]?KEY)\b/i,
+  verb(/\bexport\s+-p\b/i),
+  verb(/\bdeclare\s+-p\b/i),
+  verb(/\btypeset\s+-p\b/i),
+  verb(/\bcompgen\s+-e\b/i),
+  verb(/\bcompgen\s+-v\b/i),
+  verb(/\bdeclare\s+-x\b/i),
+  verb(/\btypeset\s+-x\b/i),
+  verb(/\bprintenv\b\s+[^\n|;&]*(?:KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIAL|AUTH|API[_-]?KEY)\b/i),
   /\bconsole\s*\.\s*(?:log|dir|debug|info)\s*\(\s*process\s*\.\s*env\s*\)/,
   /\bnode\b[^\n|;&]*-(?:p\b|print\b)[^\n|;&]*\bprocess\s*\.\s*env\b(?!\s*(\.\s*[A-Za-z_$][\w$]*|\[\s*["']))/,
   /\bprint\s*\(\s*os\s*\.\s*environ(?:\s*\.\s*(?:copy|items|keys|values)\s*\(\s*\))?\s*\)/,
@@ -154,8 +200,8 @@ export const DENY_BASH = [
   /(?:\bprint\b|\bsay\b|\bwarn\b|\bprintf\b)[^\n;&]*%ENV\b/,
   /(?:\bprint_r\b|\bvar_dump\b|\bvar_export\b)\s*\(\s*(?:getenv\s*\(\s*\)|\$_ENV\b(?!\s*\[)|\$_SERVER\b(?!\s*\[))/,
   /\bconsole\s*\.\s*(?:log|dir)\s*\(\s*Deno\s*\.\s*env\s*\.\s*toObject\s*\(\s*\)\s*\)/,
-  /\bssh-add\b[^\n|;&]*-[DdxXe]\b/,
-  /\bgpgconf\b[^\n|;&]*--(?:kill|reload)\b/i,
+  verb(/\bssh-add\b[^\n|;&]*-[DdxXe]\b/),
+  verb(/\bgpgconf\b[^\n|;&]*--(?:kill|reload)\b/i),
   // Git runs files from the shared project's git dir on the host (hooks,
   // config, commondir, modules/*/config, config.worktree, gitfiles), so no
   // shell write may name a `.git` path component. Git's own porcelain
@@ -189,56 +235,56 @@ export const DENY_BASH = [
   /\bGIT_(?:TEMPLATE_DIR|DIR|WORK_TREE|COMMON_DIR|CONFIG_\w+|CONFIG)\s*=/,
   // Pi self-management: extensions, MCP servers and Pi itself are fixed at
   // image build time and must not be changed from inside a session.
-  /\bpi\s+update\b/,
-  /\bpi\s+install\b/,
-  /\bpi\s+uninstall\b/,
-  /\bpi\s+remove\b/,
-  /\bpi\s+mcp\s+(?:add|remove|rm)\b/,
+  verb(/\bpi\s+update\b/),
+  verb(/\bpi\s+install\b/),
+  verb(/\bpi\s+uninstall\b/),
+  verb(/\bpi\s+remove\b/),
+  verb(/\bpi\s+mcp\s+(?:add|remove|rm)\b/),
   // `pi auth login/logout` (Pi 1.5.1) writes/deletes the host credential
   // store: auth.json is bind-mounted read-write, so a session could log the
   // user out or plant foreign credentials. Reading auth status stays fine.
-  /\bpi\s+auth\s+(?:login|logout)\b/,
+  verb(/\bpi\s+auth\s+(?:login|logout)\b/),
   // A nested `pi` without the guard (`--no-extensions`) or with another agent
   // dir, extension set or session store, also through the environment.
-  new RegExp(
+  verb(new RegExp(
     `${COMMAND_START}${ENV_WRAPPERS}(?:[\\w.-]*\\/)*pi(?=\\s)(?=[^\\n|;&]*\\s(?:--no-extensions|-ne|--agent-dir|--session-dir|--extension|-e)(?=[\\s=]|$))`,
-  ),
+  )),
   /\bPI_CODING_AGENT_(?:DIR|SESSION_DIR)\s*=/,
   // Native installs (toolbox/distrobox under pi-guarded): commands that run on
   // the host outside the container, the host's root filesystem and the
   // session D-Bus (which reaches the host through flatpak-spawn and portals).
-  /\b(?:flatpak-spawn|host-spawn|distrobox-host-exec)\b/,
-  /(^|[\s'"=:(<>])\/run\/host(?:\/|[\s'";|&)]|$)/,
-  /(^|[\s'"=:(<>])\/run\/user\/\d+\/(?:bus|gnupg|keyring|podman|systemd)\b/,
-  /\b(?:dbus-send|dbus-monitor|gdbus|qdbus|busctl)\b/,
+  verb(/\b(?:flatpak-spawn|host-spawn|distrobox-host-exec)\b/),
+  target(/(^|[\s'"=:(<>])\/run\/host(?:\/|[\s'";|&)]|$)/),
+  target(/(^|[\s'"=:(<>])\/run\/user\/\d+\/(?:bus|gnupg|keyring|podman|systemd)\b/),
+  verb(/\b(?:dbus-send|dbus-monitor|gdbus|qdbus|busctl)\b/),
   // The host's logs, core dumps and system sockets a toolbox shares
   // (journald, resolved, the system bus, Kerberos KCM, smart cards).
-  /\b(?:journalctl|coredumpctl)\b/,
-  /(^|[\s'"=:(<>])\/(?:var\/log\/journal|var\/lib\/systemd\/coredump|run\/(?:dbus|systemd|pcscd|avahi-daemon|\.heim_org[\w.-]*))(?:\/|[\s'";|&)]|$)/,
+  verb(/\b(?:journalctl|coredumpctl)\b/),
+  target(/(^|[\s'"=:(<>])\/(?:var\/log\/journal|var\/lib\/systemd\/coredump|run\/(?:dbus|systemd|pcscd|avahi-daemon|\.heim_org[\w.-]*))(?:\/|[\s'";|&)]|$)/),
   /\bDBUS_(?:SESSION|SYSTEM)_BUS_ADDRESS\s*=/,
   // Persistence: start-up files, autostart, user units, authorized_keys and
   // ~/.local/bin, by redirect or by a command that writes what it names.
   new RegExp(`>{1,2}\\|?\\s*['"]?[^\\s'"|;&<>]*${PERSIST_TARGET}`, "i"),
   new RegExp(`\\b(?:${GIT_WRITE_VERB})\\b[^\\n|;&]*(?:^|[\\s'"=\\/])${PERSIST_TARGET}`, "i"),
-  /\bsystemctl\b(?=[^\n|;&]*\s--user\b)[^\n|;&]*\s(?:enable|start|restart|link|edit|revert|preset|daemon-reload|import-environment|set-environment|add-wants|add-requires)\b/,
-  /\bsystemd-run\b/,
-  new RegExp(`${COMMAND_START}${ENV_WRAPPERS}(?:[\\w.-]*\\/)*crontab\\b(?![^\\n|;&]*\\s-l\\b)`),
+  verb(/\bsystemctl\b(?=[^\n|;&]*\s--user\b)[^\n|;&]*\s(?:enable|start|restart|link|edit|revert|preset|daemon-reload|import-environment|set-environment|add-wants|add-requires)\b/),
+  verb(/\bsystemd-run\b/),
+  verb(new RegExp(`${COMMAND_START}${ENV_WRAPPERS}(?:[\\w.-]*\\/)*crontab\\b(?![^\\n|;&]*\\s-l\\b)`)),
   // `at` with a time or its options (`at now`, `at 18:00`, `at -f job`);
   // `at least one` is prose. `batch` reads the job from stdin.
-  new RegExp(
+  verb(new RegExp(
     `${COMMAND_START}${ENV_WRAPPERS}(?:[\\w.-]*\\/)*(?:at\\s+(?:now|noon|midnight|teatime|today|tomorrow|next|\\d|-[fmMqtv]\\b)|batch(?=\\s|$|[;&|)]))`,
     "i",
-  ),
+  )),
   // Privilege changes besides the always-refused one above.
-  new RegExp(`${COMMAND_START}${ENV_WRAPPERS}(?:[\\w.-]*\\/)*(?:pkexec|su|doas|run0)(?=\\s|$|[;&|)])`),
+  verb(new RegExp(`${COMMAND_START}${ENV_WRAPPERS}(?:[\\w.-]*\\/)*(?:pkexec|su|doas|run0)(?=\\s|$|[;&|)])`)),
   // Desktop secret stores.
-  /\b(?:secret-tool|kwallet-query|kwalletcli|gnome-keyring-daemon)\b/,
-  new RegExp(`${COMMAND_START}${ENV_WRAPPERS}(?:[\\w.-]*\\/)*pass(?=\\s*(?:$|[;|&)])|\\s+(?:show|ls|list|find|search|grep|insert|add|edit|generate|git|cp|copy|mv|rename|rm|remove|delete|init|otp)\\b)`),
+  verb(/\b(?:secret-tool|kwallet-query|kwalletcli|gnome-keyring-daemon)\b/),
+  verb(new RegExp(`${COMMAND_START}${ENV_WRAPPERS}(?:[\\w.-]*\\/)*pass(?=\\s*(?:$|[;|&)])|\\s+(?:show|ls|list|find|search|grep|insert|add|edit|generate|git|cp|copy|mv|rename|rm|remove|delete|init|otp)\\b)`)),
   // The toolbox's own storage, seen from inside it: rewriting a layer rewrites
   // the toolbox's /opt (and the guard installed there).
-  /(^|[\s'"=:(<>/])\.local\/share\/containers(?:\/|[\s'";|&)]|$)/,
-  /\b(?:podman|buildah)\s+unshare\b/,
-  /\bnsenter\b/,
+  target(/(^|[\s'"=:(<>/])\.local\/share\/containers(?:\/|[\s'";|&)]|$)/),
+  verb(/\b(?:podman|buildah)\s+unshare\b/),
+  verb(/\bnsenter\b/),
 ];
 
 // --- git config -------------------------------------------------------------

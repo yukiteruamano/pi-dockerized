@@ -56,7 +56,7 @@
       ]
     },
     {
-      "reason": "Load and stress generators; resource abuse is bounded by the container limits instead",
+      "reason": "Load and stress generators, and loop rules that match any loop with `&&` or `2>&1`; resource abuse is bounded by the sandbox limits instead",
       "ids": [
         "stress-1",
         "stress-2",
@@ -66,6 +66,8 @@
         "urandom-bzip",
         "sysbench",
         "fork-bomb-2",
+        "fork-bomb-3",
+        "fork-bomb-4",
         "dos-yes",
         "dos-yes-pipe"
       ]
@@ -86,9 +88,11 @@
     {
       "reason": "Encoders and dumpers that are routine in debugging",
       "ids": [
+        "base64-pipe-1",
         "base64-pipe-2",
         "base64-exfil-1",
         "xxd-tool",
+        "xxd-exfil",
         "hexdump-tool",
         "od-tool"
       ]
