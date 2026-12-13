@@ -284,6 +284,18 @@ expect "install-system refuses root-less runs outside test mode" 1 env -u PI_DOC
 out=$(cd "$work/project" && bash "$REPO_ROOT/bin/pi-guarded" --check 2>&1) || fail "repo launcher defers to the system one"
 grep -q 'Install:  system' <<<"$out" || fail "repo launcher ran the system install"
 
+# --git-writable drops only the read-only floor: hardening stays one.
+expect "system install with --git-writable" 0 bash "$REPO_ROOT/install.sh" --system --git-writable
+grep -q '^setting.git_readonly' "$sysdir/system.conf" && fail "--git-writable drops the read-only floor"
+grep -q '^setting.git_hardening=true' "$sysdir/system.conf" || fail "--git-writable keeps the hardening floor"
+grep -q '"gitHardening": true' "$sysdir/guard/site.json" || fail "--git-writable keeps the guard's hardening floor"
+printf 'setting.git_readonly=false\nsetting.git_hardening=false\n' >>"$HOME/.config/pi-guard/config"
+out=$(run_guarded --check 2>&1) || fail "writable git starts ($out)"
+grep -q 'read-only=false' <<<"$out" || fail "git_readonly=false is honored without the floor"
+grep -q 'hardening=true' <<<"$out" || fail "git_hardening stays on by the floor"
+probe yes 'touch .git/x'
+sed -i '/^setting.git_readonly=false/d;/^setting.git_hardening=false/d' "$HOME/.config/pi-guard/config"
+
 expect "system uninstall succeeds" 0 bash "$REPO_ROOT/install.sh" --system --uninstall
 [ -e "$sysdir" ] && fail "system uninstall removes $sysdir"
 [ -L "$agent/extensions/pi-security-guard" ] && fail "system uninstall removes the guard link"

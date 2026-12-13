@@ -16,9 +16,9 @@ set -e # Exit on first error
 # system.conf in the toolbox's /opt/pi-guard, root-owned: the only step that
 # runs as root is install-system.sh (through sudo, which asks for the
 # password), and it runs no code from the repo. system.conf holds floors the
-# user config cannot lower: --policy MODE (default balanced), git read-only
-# and hardening (--git-writable leaves .git writable to the user's choice),
-# --network-none. The user side links ~/.pi/agent/extensions/pi-security-guard,
+# user config cannot lower: --policy MODE (default balanced), git hardening
+# (always), git read-only (--git-writable leaves it to the user config:
+# setting.git_readonly=false there makes .git writable), --network-none. The user side links ~/.pi/agent/extensions/pi-security-guard,
 # ~/.local/bin/pi-guarded and (when absent) ~/.pi/agent/AGENTS.md to it.
 #
 # Without --system it installs (user-owned):
@@ -193,7 +193,7 @@ site_json() {
     local min_policy=off git_hardening=false
     if [ "$SYSTEM" = true ]; then
         min_policy="$FLOOR_POLICY"
-        git_hardening="$GIT_FLOOR"
+        git_hardening=true
     fi
     node -e '
         const [home, scratch, minPolicy, gitHardening, ...aliases] = process.argv.slice(1);
@@ -357,9 +357,9 @@ system_conf() {
     printf '# toolbox. The user config and --policy may be stricter, never weaker.\n'
     printf '# Written by install.sh --system; root-owned.\n'
     printf 'setting.security_policy=%s\n' "$FLOOR_POLICY"
-    if [ "$GIT_FLOOR" = true ]; then
-        printf 'setting.git_readonly=true\nsetting.git_hardening=true\n'
-    fi
+    # Hardening is always a floor; --git-writable drops only read-only .git.
+    [ "$GIT_FLOOR" = true ] && printf 'setting.git_readonly=true\n'
+    printf 'setting.git_hardening=true\n'
     [ "$NETWORK_NONE" = true ] && printf 'setting.network=none\n'
     return 0
 }

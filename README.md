@@ -66,8 +66,8 @@ process of yours can change them, so the manifest is a real trust anchor.
   `pi` and every subagent load the root-owned guard), `~/.local/bin/pi-guarded`
   and, when you have none of your own, `~/.pi/agent/AGENTS.md`.
 - `system.conf` holds **floors**: `--policy MODE` (default `balanced`), Git
-  read-only and hardening (`--git-writable` leaves `.git` to your config),
-  `--network-none`. Your config and `pi-guarded --policy` may be stricter,
+  hardening (always), Git read-only (`--git-writable` drops this one and
+  leaves it to your config), `--network-none`. Your config and `pi-guarded --policy` may be stricter,
   never weaker. The guard reads the policy and Git floors from its
   `site.json` too, so a plain `pi` started with `PI_DOCKERIZED_POLICY=off`
   still gets them.
@@ -78,6 +78,25 @@ process of yours can change them, so the manifest is a real trust anchor.
   whatever your agent dir holds; `extensions/` is read-only there.
 - A user-mode launcher (or the repo's) hands over to `/opt/pi-guard/bin/pi-guarded`.
 - `install.sh --system --uninstall` removes it (sudo again).
+
+### Writable Git, hardening kept
+
+```bash
+./install.sh --system --git-writable --enforce-settings
+# then, in ~/.config/pi-guard/config:
+setting.git_readonly=false
+```
+
+`.git` is then writable inside the sandbox, so `git add`, `commit`, `stash`,
+`fetch` and `tag` work. Hardening stays a floor: `git clean -f`,
+`reset --hard` and forced, mirroring or deleting pushes are refused, plain
+pushes ask first, the file tools and shell redirects still cannot write into
+`.git` (hooks, config), unsafe `git config` keys are refused, and the
+post-session check reports hooks and risky config changed during the session.
+For commits, give the sandbox an identity in `~/.config/pi-guard/env`
+(`GIT_AUTHOR_NAME`, `GIT_AUTHOR_EMAIL`, `GIT_COMMITTER_NAME`,
+`GIT_COMMITTER_EMAIL`): a toolbox `~/.gitconfig` linked to the host's is not
+mounted.
 
 Without `--system` everything is user-owned (below): fine where there is no
 `sudo`, but a process of yours outside the sandbox could rewrite the guard and
