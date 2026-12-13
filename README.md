@@ -151,7 +151,11 @@ dir's runtime state (`sessions/`, `auth.json`, `mcp-auth.json`, `mcp.log`,
 `audit.log`, `models-store.json` and the `agent.rw=` entries). The agent dir
 itself is a tmpfs with each existing entry bound on top, so the lock
 directories Pi creates next to `auth.json`/`settings.json`/`trust.json`,
-`crashes.json` and `tmp/` work but vanish with the session. The home is an
+`crashes.json` and `tmp/` work but vanish with the session. `agents/` (and
+the `agent.tmp=` entries: data directories only) gets a discarded overlay:
+writable in the session, unchanged on disk, so packages that rewrite their
+files at every start (rpiv-pi's agent manifest) work without changing what
+later sessions load. The home is an
 empty tmpfs with what the layers mount (`~/.local/bin`, `~/.gitconfig`,
 `~/.npm`, `~/.pi-lens`, the detected tools).
 

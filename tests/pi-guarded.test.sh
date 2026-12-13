@@ -181,7 +181,17 @@ probe no 'test -n "$HOST_ONLY"'
 probe yes 'test "$FAKE_API_KEY" = k-1 && test "$MCP_TOKEN_X" = m-1'
 probe yes 'test "$(fakelang)" = lang'
 probe yes 'touch "$HOME/.pi/agent/pkg-state/x"'
-probe no 'touch "$HOME/.pi/agent/agents/x"'
+# agents/ gets a discarded overlay where the kernel allows one: writable in
+# the session (rpiv-pi rewrites its manifest there), unchanged on disk.
+if bwrap --ro-bind / / --overlay-src "$agent/agents" --tmp-overlay "$agent/agents" true >/dev/null 2>&1; then
+    probe yes 'echo x > "$HOME/.pi/agent/agents/.m.tmp" && mv "$HOME/.pi/agent/agents/.m.tmp" "$HOME/.pi/agent/agents/m.json"'
+    [ -e "$agent/agents/m.json" ] || [ -e "$agent/agents/.m.tmp" ] && fail "agents/ writes do not persist"
+else
+    probe no 'touch "$HOME/.pi/agent/agents/x"'
+fi
+printf 'agent.tmp=extensions\n' >>"$HOME/.config/pi-guard/config"
+expect "agent.tmp refuses code directories" 2 run_guarded --check
+sed -i '/^agent.tmp=extensions/d' "$HOME/.config/pi-guard/config"
 probe no 'test -e "$HOME/.config/secret-tool"'
 probe no 'touch /usr/x'
 probe yes 'grep -q "^NoNewPrivs:[[:space:]]*1" /proc/self/status'

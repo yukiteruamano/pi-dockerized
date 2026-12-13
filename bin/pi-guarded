@@ -155,6 +155,11 @@ MOUNT_RW=("~/.npm" "~/.pi-lens")
 DEFAULT_RO_COUNT=${#MOUNT_RO[@]}
 DEFAULT_RW_COUNT=${#MOUNT_RW[@]}
 AGENT_RW=()
+# Agent-dir directories that look writable in the session but keep nothing:
+# a discarded overlay (packages that rewrite their files at every start, as
+# rpiv-pi does in agents/). Data directories only, never code.
+AGENT_TMP=(agents)
+AGENT_TMP_ALLOWED=(agents skills prompts themes)
 HIDE=()
 
 bool_setting() {
@@ -196,6 +201,7 @@ load_config_file() {
         mount.ro) MOUNT_RO+=("$value") ;;
         mount.rw) MOUNT_RW+=("$value") ;;
         agent.rw) AGENT_RW+=("$value") ;;
+        agent.tmp) AGENT_TMP+=("$value") ;;
         hide) HIDE+=("$value") ;;
         *) die "$E_CONFIG" "$where: unknown key '$key'" ;;
         esac
@@ -433,6 +439,12 @@ resolve_project() {
 BWRAP=()
 
 ro_bind() { BWRAP+=(--ro-bind "$1" "$1"); }
+
+# bubblewrap 0.10+ and a kernel that allows overlayfs in a user namespace;
+# otherwise agent.tmp entries stay plain read-only binds.
+overlay_works() {
+    bwrap --ro-bind / / --overlay-src "$1" --tmp-overlay "$1" true >/dev/null 2>&1
+}
 rw_bind() { BWRAP+=(--bind "$1" "$1"); }
 
 # Read-only .git entries (project, nested repositories, in-project gitdirs).
@@ -534,6 +546,15 @@ build_bwrap_args() {
         done
         writable[$entry]=1
     done
+    local -A scratch=()
+    local ok
+    for entry in "${AGENT_TMP[@]}"; do
+        ok=false
+        for forced in "${AGENT_TMP_ALLOWED[@]}"; do [ "$entry" = "$forced" ] && ok=true; done
+        [ "$ok" = true ] ||
+            die "$E_CONFIG" "agent.tmp '$entry': only ${AGENT_TMP_ALLOWED[*]} (data, not code)"
+        scratch[$entry]=1
+    done
     BWRAP+=(--tmpfs "$AGENT_REAL")
     for path in "$AGENT_REAL"/* "$AGENT_REAL"/.[!.]*; do
         [ -e "$path" ] || [ -L "$path" ] || continue
@@ -547,6 +568,8 @@ build_bwrap_args() {
             BWRAP+=(--symlink "$(readlink "$path")" "$path")
         elif [ -n "${writable[$entry]:-}" ]; then
             rw_bind "$path"
+        elif [ -n "${scratch[$entry]:-}" ] && [ -d "$path" ] && overlay_works "$path"; then
+            BWRAP+=(--overlay-src "$path" --tmp-overlay "$path")
         else
             ro_bind "$path"
         fi
@@ -704,7 +727,7 @@ summary() {
     info "Guard:    $(node "$GUARD_SRC/selftest.mjs" --version) policy=$SECURITY_POLICY${ALLOWED_TOOLS:+ allowed_tools=$ALLOWED_TOOLS}"
     info "Sandbox:  bwrap network=$net home=tmpfs host-home=hidden scratch=$SCRATCH_DIR"
     info "Git:      $git"
-    info "Config:   autodetect=$AUTODETECT env-pass=${#ENV_PASS[@]} ro-mounts=${#MOUNT_RO[@]} rw-mounts=${#MOUNT_RW[@]} agent-rw=${#AGENT_RW[@]}"
+    info "Config:   autodetect=$AUTODETECT env-pass=${#ENV_PASS[@]} ro-mounts=${#MOUNT_RO[@]} rw-mounts=${#MOUNT_RW[@]} agent-rw=${#AGENT_RW[@]} agent-tmp=${#AGENT_TMP[@]}"
 }
 
 # --- main ---------------------------------------------------------------------------

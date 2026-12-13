@@ -55,6 +55,12 @@ setting.network=host
 # mcp.json, trust.json, models.json and agents/ always stay read-only.
 # agent.rw=my-package-state
 
+# Agent-dir directories that are writable in the session but keep nothing (a
+# discarded overlay), for packages that rewrite their files at every start.
+# agents/ is one by default (rpiv-pi syncs its agent manifest there); only
+# agents, skills, prompts and themes are accepted (data, never code).
+# agent.tmp=skills
+
 # Extra paths hidden behind an empty tmpfs (repeatable). Always hidden: the
 # host home, /run/host, /run/user, /run/dbus, /run/media, /var/mnt and /tmp
 # (the session gets a private /tmp with /tmp/pi as its scratch dir).
