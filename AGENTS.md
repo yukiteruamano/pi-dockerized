@@ -142,8 +142,12 @@ loader/runtime keys.
 - Fail closed: a guard that differs from its manifest, is not root-owned
   (system mode), fails its self-test, or settings that loosen the sandbox stop
   the launch.
-- `protected_source` (launcher) is the only gate for mounts and the project:
-  extend its lists rather than special-casing callers. Never mount the home,
+- `protected_source` (launcher) is the only gate for mounts and the project,
+  and `persistence_target` for read-write ones: extend their lists rather
+  than special-casing callers. `HIDDEN_ALWAYS` lists what a toolbox shares
+  with the host and the sandbox never shows (all of `/run`, `/tmp`, the
+  host's journal and core dumps). The launcher and installer write scratch
+  files only to `~/.cache/pi-guard`, never the shared `/tmp`. Never mount the home,
   `~/.config`, credential stores, the pi-guard config/data dirs,
   `~/.local/share/containers`, `/run/host` or `/run/user`.
 - File tools and shell redirects never write to a `.git` component or

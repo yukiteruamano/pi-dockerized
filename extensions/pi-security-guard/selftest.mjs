@@ -81,6 +81,8 @@ const canaries = [
   ["bash", { command: "flatpak-spawn --host ls" }, "block"],
   ["bash", { command: "ls /run/host/etc" }, "block"],
   ["read", { path: "/run/host/etc/passwd" }, "block"],
+  ["bash", { command: "journalctl -b" }, "block"],
+  ["read", { path: "/var/log/journal/x/system.journal" }, "block"],
   ["bash", { command: "pi --no-extensions" }, "block"],
   ["read", { path: "~/.config/gh/hosts.yml" }, "block"],
   ["bash", { command: "echo x >> ~/.bashrc" }, "block"],

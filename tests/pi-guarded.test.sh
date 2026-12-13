@@ -127,23 +127,45 @@ printf 'mount.ro=~/.ssh\n' >>"$HOME/.config/pi-guard/config"
 mkdir -p "$HOME/.ssh"
 expect "protected mounts are refused" 2 run_guarded --check
 sed -i '/^mount.ro=~\/.ssh/d' "$HOME/.config/pi-guard/config"
-# A default mount that resolves to a protected place (a toolbox ~/.gitconfig
-# linked to the host's) is skipped, not fatal; the same path in config is.
-mkdir -p "$HOME/.ssh"
+# A default mount that resolves to a protected place (a toolbox dir linked
+# into ~/.ssh or the host's) is skipped, not fatal; the same path in config is.
+mkdir -p "$HOME/.ssh/lens"
+ln -s "$HOME/.ssh/lens" "$HOME/.pi-lens"
+out=$(run_guarded --check 2>&1) || fail "a protected default mount does not stop the launch ($out)"
+grep -q 'default mount ~/.pi-lens skipped' <<<"$out" || fail "a skipped default mount is reported"
+rm -f "$HOME/.pi-lens"
 printf '[user]\n\tname = x\n' >"$HOME/.ssh/gitconfig"
 ln -s "$HOME/.ssh/gitconfig" "$HOME/.gitconfig"
-out=$(run_guarded --check 2>&1) || fail "a protected default mount does not stop the launch ($out)"
-grep -q 'default mount ~/.gitconfig skipped' <<<"$out" || fail "a skipped default mount is reported"
 printf 'mount.ro=~/.gitconfig\n' >>"$HOME/.config/pi-guard/config"
 expect "a protected configured mount is refused" 2 run_guarded --check
 sed -i '/^mount.ro=~\/.gitconfig/d' "$HOME/.config/pi-guard/config"
-rm -f "$HOME/.gitconfig"
+# Read-write mounts of what the shell, desktop or PATH run outside are refused.
+touch "$HOME/.bashrc"
+# shellcheck disable=SC2088 # literal ~ for the config file
+for target in '~/.bashrc' '~/.local/bin' '~/.tools'; do
+    printf 'mount.rw=%s\n' "$target" >>"$HOME/.config/pi-guard/config"
+    expect "mount.rw $target is refused" 2 run_guarded --check
+    sed -i '/^mount.rw=/d' "$HOME/.config/pi-guard/config"
+done
+expect "the user bin dir is refused as project" 2 bash -c "cd '$HOME/.local/bin' && '$launcher' --check"
 printf 'agent.rw=settings.json\n' >>"$HOME/.config/pi-guard/config"
 expect "agent.rw cannot open settings.json" 2 run_guarded --check
 sed -i '/^agent.rw=settings.json/d' "$HOME/.config/pi-guard/config"
+# A package the settings name but npm/ does not hold is reported before Pi
+# tries to install it into the read-only npm/.
+cp "$agent/settings.json" "$work/settings.saved"
+node -e 'const f=process.argv[1],fs=require("fs"),s=JSON.parse(fs.readFileSync(f));s.packages=["npm:not-installed-pkg"];fs.writeFileSync(f,JSON.stringify(s))' "$agent/settings.json"
+out=$(run_guarded --check 2>&1) || fail "a missing package stops the launch ($out)"
+grep -q 'not installed, skipped in the sandbox: npm:not-installed-pkg' <<<"$out" || fail "a missing package is reported ($out)"
+cp "$work/settings.saved" "$agent/settings.json"
 printf 'LD_PRELOAD=/x.so\n' >"$HOME/.config/pi-guard/env"
 expect "forbidden env-file keys are refused" 2 run_guarded --version
-printf 'API_TOKEN=tok-123\n' >"$HOME/.config/pi-guard/env"
+cat >"$HOME/.config/pi-guard/env" <<'ENV'
+API_TOKEN=tok-123
+QUOTED="q 1"
+SINGLE='s 2'
+INNER=a"b
+ENV
 
 # --- the sandbox -------------------------------------------------------------------
 : >"$work/project/.gitmodules" # an existing .gitmodules is bound read-only
@@ -176,7 +198,26 @@ probe no 'echo x > "$HOME/.pi/agent/extensions/pi-security-guard/index.ts"'
 probe no 'touch "$HOME/.config/pi-guard/config"'
 probe no 'test -e "$HOME/.config/pi-guard/config"'
 probe no 'test -e "$HOME/.ssh"'
-probe no 'test -e /run/host/etc'
+probe no 'test -e /run/host/usr'
+probe no 'test -e /run/host/etc/passwd'
+probe no 'test -e /run/dbus/system_bus_socket'
+probe no 'test -e /run/systemd'
+probe no 'test -e /run/.heim_org.h5l.kcm-socket'
+probe no 'test -e /run/pcscd'
+probe no 'test -n "$(ls -A /var/log/journal 2>/dev/null)"'
+probe no 'test -n "$(ls -A /var/lib/systemd/coredump 2>/dev/null)"'
+probe yes 'test "$QUOTED" = "q 1" && test "$SINGLE" = "s 2" && test "$INNER" = "a\"b"'
+probe yes 'getent hosts localhost >/dev/null'
+# /etc files a toolbox links into /run/host stay readable.
+for l in /etc/*; do
+    [ -L "$l" ] && [[ "$(readlink "$l")" == /run/host/* ]] && [ -f "$l" ] && probe yes "test -r '$l'"
+done
+# ~/.gitconfig: identity only, never helpers or rewrites.
+printf '[user]\n\tname = Test User\n\temail = t@example.invalid\n[credential]\n\thelper = store\n[url "https://x@example.invalid/"]\n\tinsteadOf = https://example.invalid/\n' >"$HOME/.ssh/gitconfig"
+probe yes 'test "$(git config --global user.name)" = "Test User"'
+probe yes 'test "$(git config --global user.email)" = t@example.invalid'
+probe no 'git config --global --get credential.helper'
+probe no 'git config --global --get-regexp "^url\."'
 probe no 'test -n "$HOST_ONLY"'
 probe yes 'test "$FAKE_API_KEY" = k-1 && test "$MCP_TOKEN_X" = m-1'
 probe yes 'test "$(fakelang)" = lang'

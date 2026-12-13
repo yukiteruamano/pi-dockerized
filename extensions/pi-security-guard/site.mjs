@@ -1,7 +1,7 @@
 // pi-dockerized security guard — where the guard runs.
 //
 // Inside the image the agent home is /home/coder and the scratch dir /tmp/pi.
-// A native install (native/install.sh) drops a site.json next to this file
+// A native install (install.sh) drops a site.json next to this file
 // describing the host instead:
 //
 //   { "agentHome": "/var/home/me/toolbox", "agentHomeAliases": ["/home/me/toolbox"],

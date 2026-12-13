@@ -264,7 +264,7 @@ detect_auto_conf() {
             skipped+=("$real (host home, hidden)")
         else
             case "$real" in
-            /tmp | /tmp/* | /run/user/* | /run/host/* | /var/mnt/* | /run/media/*)
+            /tmp | /tmp/* | /run | /run/* | /var/mnt/* | /var/log/journal/* | /var/lib/systemd/coredump/*)
                 skipped+=("$real (hidden in the sandbox)")
                 ;;
             *) path_out+=("$real") ;;
@@ -436,10 +436,15 @@ fi
 
 umask 022
 mkdir -p "$AGENT_DIR/extensions" "$BIN_DIR"
+# Scratch space in the toolbox home, never the /tmp a toolbox shares with the
+# host.
+CACHE_DIR="$HOME_REAL/.cache/pi-guard"
+mkdir -p "$CACHE_DIR"
+chmod 700 "$CACHE_DIR"
 
 if [ "$SYSTEM" = true ]; then
     # --- 1s. stage everything as the user, self-test it, hand it to root ------
-    stage=$(mktemp -d "${TMPDIR:-/tmp}/pi-guard-stage.XXXXXX")
+    stage=$(mktemp -d "$CACHE_DIR/stage.XXXXXX")
     trap 'rm -rf "$stage"' EXIT
     build_guard "$stage/guard"
     mkdir "$stage/bin"
@@ -509,7 +514,7 @@ fi
 if [ ! -f "$CONFIG_DIR/env" ]; then
     (
         umask 077
-        printf '# KEY=VALUE secrets for pi-guarded sessions (one per line, no quotes).\n' >"$CONFIG_DIR/env"
+        printf '# KEY=VALUE secrets for pi-guarded sessions (one per line; quotes optional, nothing expanded).\n' >"$CONFIG_DIR/env"
     )
 fi
 
@@ -557,12 +562,15 @@ esac
 
 # --- 6. verify: the launcher's preflight and Pi itself, in an empty project ------
 if [ "$(settings_plan)" = ok ]; then
-    verify_dir=$(mktemp -d "${TMPDIR:-/tmp}/pi-guarded-verify.XXXXXX")
-    if version=$(cd "$verify_dir" && "$BIN_DIR/pi-guarded" --version 2>/dev/null </dev/null); then
+    verify_dir=$(mktemp -d "$CACHE_DIR/verify.XXXXXX")
+    verify_log="$CACHE_DIR/verify.log"
+    if version=$(cd "$verify_dir" && "$BIN_DIR/pi-guarded" --version 2>"$verify_log" </dev/null); then
         info "verified: Pi ${version##* } starts in the sandbox with the guard"
     else
-        warn "pi-guarded could not start Pi; run 'pi-guarded --check' in a project to see why"
+        warn "pi-guarded could not start Pi:"
+        grep -E 'ERROR|WARNING' "$verify_log" | sed 's/^/    /' >&2 || tail -n 5 "$verify_log" >&2
     fi
+    rm -f "$verify_log"
     rmdir "$verify_dir" 2>/dev/null || true
 fi
 info "done. In a project: 'pi-guarded --check', then 'pi-guarded'."

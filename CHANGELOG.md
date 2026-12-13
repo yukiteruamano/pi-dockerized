@@ -5,7 +5,7 @@ Notable changes per release. The guard version is `GUARD_VERSION` in
 Releases up to 0.18.1 were `pi-dockerized`, a Docker wrapper around the same
 guard; their entries are kept below for history.
 
-## Unreleased — guard 12
+## Unreleased — guard 13
 
 ### Native only
 
@@ -45,6 +45,31 @@ guard; their entries are kept below for history.
   AGENTS.md into the sandbox, and a user-mode launcher hands over to it.
 
 ### Security
+
+- Host leaks a toolbox shares, closed in the sandbox: all of `/run` is hidden
+  (the host root, system bus, journald, resolved, Kerberos KCM, pcscd, avahi,
+  udev and logind state), and so are the host's journal and core dumps; the
+  `/etc` files a toolbox links into `/run/host` (resolv.conf, hosts,
+  host.conf, localtime) are bound back read-only, so DNS and the time zone
+  keep working. The guard refuses `journalctl`, `coredumpctl` and those paths
+  for a plain `pi` too (guard 13).
+- `~/.gitconfig` is no longer mounted: the session gets one synthesized from
+  the identity and harmless keys (never credential helpers, url rewrites or
+  includes), passed through a pipe.
+- `mount.rw` and the project may not be what the shell, desktop or PATH run
+  outside the sandbox (start-up files, `~/.local/bin`, PATH dirs,
+  autostart/systemd/flatpak dirs).
+- The launcher's scratch files (Git mark, install stage, verify dir) live in
+  the toolbox's `~/.cache/pi-guard`, never the `/tmp` it shares with the host.
+- The test seam is ignored by the installed system launcher, and the
+  preflight's node runs without the caller's `NODE_OPTIONS`/`NODE_PATH`.
+- Updates: Pi's new-version notice is no longer silenced in the sandbox
+  (`pi update` still runs outside it), and the preflight reports packages the
+  settings name but `npm/` does not hold, instead of Pi failing to install
+  them into the read-only agent dir with a misleading hint.
+- Compatibility: the env file accepts quoted values, unset `env.pass` names
+  are reported, terminal identification variables pass through, and a failed
+  install verification shows why.
 
 - `site.json` may carry `minPolicy` and `gitHardening` floors: the guard
   raises `PI_DOCKERIZED_POLICY`/`_GIT_HARDENING` to them, never lowers.

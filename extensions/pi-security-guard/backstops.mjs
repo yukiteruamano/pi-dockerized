@@ -211,6 +211,10 @@ export const DENY_BASH = [
   /(^|[\s'"=:(<>])\/run\/host(?:\/|[\s'";|&)]|$)/,
   /(^|[\s'"=:(<>])\/run\/user\/\d+\/(?:bus|gnupg|keyring|podman|systemd)\b/,
   /\b(?:dbus-send|dbus-monitor|gdbus|qdbus|busctl)\b/,
+  // The host's logs, core dumps and system sockets a toolbox shares
+  // (journald, resolved, the system bus, Kerberos KCM, smart cards).
+  /\b(?:journalctl|coredumpctl)\b/,
+  /(^|[\s'"=:(<>])\/(?:var\/log\/journal|var\/lib\/systemd\/coredump|run\/(?:dbus|systemd|pcscd|avahi-daemon|\.heim_org[\w.-]*))(?:\/|[\s'";|&)]|$)/,
   /\bDBUS_(?:SESSION|SYSTEM)_BUS_ADDRESS\s*=/,
   // Persistence: start-up files, autostart, user units, authorized_keys and
   // ~/.local/bin, by redirect or by a command that writes what it names.
@@ -626,7 +630,7 @@ export const ANCESTOR_SWEEP = [
 // exempt the SAFE_KEY_WORDS (a path component that IS exactly such a word);
 // `monkey.key` or `hotkey_key` still match through the other branches.
 const DENY_READ_BASE =
-  /^\/proc\/(?:[^/]+\/)+environ$|(^|\/)\.env(\.(?!example$)|$)|\.pem$|\.key$|(^|\/)auth\.json$|(^|\/)mcp-auth\.json$|(^|\/)trust\.json$|(^|\/)id_(rsa|dsa|ecdsa|ed25519|ed25519_sk|ecdsa_sk|eddsa)$|(^|\/)\.ssh(\/|$)|(^|\/)\.npmrc$|(^|\/)\.mcp-auth(\/|$)|(^|\/)credentials(\.|$)|(^|\/)private-keys-v1\.d(\/|$)|(^|\/)\.gitconfig$|(^|\/)\.composio(\/|$)|(^|\/)\.(?:git-credentials|netrc)$|(^|\/)\.(?:aws|kube)(\/|$)|(^|\/)\.docker\/config\.json$|(^|\/)[\w.-]*(?:_key|-key|_priv)$|(^|\/)\.(?:config\/(?:gh|gcloud|google-chrome|chromium|BraveSoftware|pi-guard)|local\/share\/(?:keyrings|containers)|password-store|mozilla|gnupg|keychain)(\/|$)|(^|\/)\.claude(?:\.json|\/\.credentials\.json)$|(^|\/)\.(?:bash|zsh)_history$|^\/run\/host(\/|$)|^\/run\/user\/\d+(\/|$)/i;
+  /^\/proc\/(?:[^/]+\/)+environ$|(^|\/)\.env(\.(?!example$)|$)|\.pem$|\.key$|(^|\/)auth\.json$|(^|\/)mcp-auth\.json$|(^|\/)trust\.json$|(^|\/)id_(rsa|dsa|ecdsa|ed25519|ed25519_sk|ecdsa_sk|eddsa)$|(^|\/)\.ssh(\/|$)|(^|\/)\.npmrc$|(^|\/)\.mcp-auth(\/|$)|(^|\/)credentials(\.|$)|(^|\/)private-keys-v1\.d(\/|$)|(^|\/)\.gitconfig$|(^|\/)\.composio(\/|$)|(^|\/)\.(?:git-credentials|netrc)$|(^|\/)\.(?:aws|kube)(\/|$)|(^|\/)\.docker\/config\.json$|(^|\/)[\w.-]*(?:_key|-key|_priv)$|(^|\/)\.(?:config\/(?:gh|gcloud|google-chrome|chromium|BraveSoftware|pi-guard)|local\/share\/(?:keyrings|containers)|password-store|mozilla|gnupg|keychain)(\/|$)|(^|\/)\.claude(?:\.json|\/\.credentials\.json)$|(^|\/)\.(?:bash|zsh)_history$|^\/run\/host(\/|$)|^\/run\/user\/\d+(\/|$)|^\/run\/(?:dbus|systemd|pcscd|avahi-daemon|\.heim_org[\w.-]*)(\/|$)|^\/var\/log\/journal(\/|$)|^\/var\/lib\/systemd\/coredump(\/|$)/i;
 export const DENY_READ = new RegExp(
   `${DENY_READ_BASE.source}|(^|\\/)(?!(?:${SAFE_KEY_WORDS})$)[\\w.-]*key$`,
   "i",

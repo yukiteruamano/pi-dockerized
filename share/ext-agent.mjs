@@ -12,6 +12,11 @@
 //                                  and none of PACKAGE_DENIED_KEYS; --host also
 //                                  rejects keys that are not preferences (see
 //                                  PREFERENCE_KEYS)
+//   ext-agent.mjs missing <dir>    list the npm: packages of <dir>/settings.json
+//                                  that <dir>/npm does not hold (or not at the
+//                                  pinned version): Pi would try to install
+//                                  them at start, which a read-only sandbox
+//                                  cannot do
 //   ext-agent.mjs --base <file> ...  compare with <file> instead of the
 //                                  settings.base.json next to this script
 //
@@ -208,6 +213,35 @@ function enforce(dir, { create, basePath = BASE_PATH }) {
   return "repaired";
 }
 
+/**
+ * The npm: package sources of `settings` that `agentDir`/npm/node_modules
+ * does not hold, or holds at another version than the exact one pinned.
+ */
+export function missingPackages(settings, agentDir) {
+  const list = Array.isArray(settings?.packages) ? settings.packages : [];
+  const missing = [];
+  for (const entry of list) {
+    const source = typeof entry === "string" ? entry : entry?.source;
+    if (typeof source !== "string" || !source.startsWith("npm:")) continue;
+    const match = source.slice(4).match(/^(@?[^@]+(?:\/[^@]+)?)(?:@(.+))?$/);
+    if (!match) continue;
+    const [, name, version] = match;
+    let installed;
+    try {
+      installed = JSON.parse(
+        readFileSync(join(agentDir, "npm", "node_modules", name, "package.json"), "utf8"),
+      ).version;
+    } catch {
+      missing.push(source);
+      continue;
+    }
+    if (version && /^\d+\.\d+\.\d+(?:[-+][\w.-]+)?$/.test(version) && installed !== version) {
+      missing.push(source);
+    }
+  }
+  return missing;
+}
+
 function main(argv) {
   // `--base FILE` replaces the reference copy next to this script.
   const args = [...argv];
@@ -220,7 +254,15 @@ function main(argv) {
   }
   const [command, target, flag] = args;
   if (!target) {
-    throw new Error("usage: ext-agent.mjs [--base FILE] seed|enforce <dir> | check <file> [--host]");
+    throw new Error(
+      "usage: ext-agent.mjs [--base FILE] seed|enforce|missing <dir> | check <file> [--host]",
+    );
+  }
+  if (command === "missing") {
+    for (const source of missingPackages(readJson(join(target, "settings.json")), target)) {
+      console.log(source);
+    }
+    return 0;
   }
   if (command === "seed" || command === "enforce") {
     const result = enforce(target, { create: command === "seed", basePath });

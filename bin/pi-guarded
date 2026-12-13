@@ -40,9 +40,11 @@ GUARD_DIR="$AGENT_DIR/extensions/pi-security-guard"
 DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/pi-guard"
 SYSTEM_DIR=/opt/pi-guard
 LOCK_UID=0
-# Test seam (tests/native-guarded.test.sh): another system dir, owned by the
-# test user. Only with PI_DOCKERIZED_TEST=1; never for root.
-if [ "${PI_DOCKERIZED_TEST:-}" = 1 ] && [ -n "${PI_GUARD_SYSTEM_DIR:-}" ] && [ "$(id -u)" != 0 ]; then
+# Test seam (tests/pi-guarded.test.sh): another system dir, owned by the
+# test user. Only with PI_DOCKERIZED_TEST=1, never for root, and never for the
+# installed system launcher itself (an .envrc cannot turn it off).
+if [ "${PI_DOCKERIZED_TEST:-}" = 1 ] && [ -n "${PI_GUARD_SYSTEM_DIR:-}" ] && [ "$(id -u)" != 0 ] &&
+    [ "$(readlink -f "${BASH_SOURCE[0]}")" != "$SYSTEM_DIR/bin/pi-guarded" ]; then
     SYSTEM_DIR="$PI_GUARD_SYSTEM_DIR"
     LOCK_UID=$(id -u)
 fi
@@ -105,6 +107,42 @@ AGENT_REAL=$(canonical "$AGENT_DIR")
 HOST_HOME=$(getent passwd "$(id -un)" 2>/dev/null | cut -d: -f6)
 HOST_HOME_REAL=""
 [ -n "$HOST_HOME" ] && HOST_HOME_REAL=$(canonical "$HOST_HOME")
+# The launcher's own scratch files: in the toolbox home, never in the /tmp a
+# toolbox shares with the host.
+STATE_DIR="$HOME_REAL/.cache/pi-guard"
+
+# Directories a toolbox shares with the host that the sandbox never shows:
+# all of /run (the host root at /run/host, the session and system buses,
+# journald, resolved, Kerberos KCM, pcscd, avahi, udev, logind state), /tmp
+# (the host's X11/ICE sockets), removable media, and the host's journal and
+# core dumps.
+HIDDEN_ALWAYS=(/run /tmp /var/mnt /var/log/journal /var/lib/systemd/coredump)
+# Host files a toolbox links /etc to (/etc/resolv.conf -> /run/host/etc/...):
+# bound back, read-only, so DNS, /etc/hosts and the time zone keep working.
+# Plus the markers that tell tools they run in a toolbox.
+RUN_KEEP=(/run/.containerenv /run/.toolboxenv /run/.toolbxenv)
+
+# Agent-dir and home paths a read-write mount (or the project) may never be:
+# what the user's shell, desktop or PATH run outside the sandbox.
+persistence_target() {
+    local src="$1" p
+    for p in "$HOME_REAL/.local/bin" "$HOME_REAL/.local/share/applications" \
+        "$HOME_REAL/.local/share/systemd" "$HOME_REAL/.local/share/flatpak" \
+        "$HOME_REAL/.config" "$HOME_REAL/.ssh" "$HOME_REAL/bin"; do
+        within "$src" "$p" || within "$p" "$src" && return 0
+    done
+    [ "$(dirname "$src")" = "$HOME_REAL" ] && [[ "${src##*/}" == .* ]] && [ ! -d "$src" ] &&
+        return 0 # ~/.bashrc, ~/.profile, ~/.zshenv, ...
+    local part
+    local -a parts=()
+    IFS=: read -r -a parts <<<"$SANDBOX_PATH"
+    for part in "${parts[@]}"; do
+        [ -n "$part" ] || continue
+        p=$(canonical "$(expand_tilde "$part")")
+        within "$src" "$p" || within "$p" "$src" && return 0
+    done
+    return 1
+}
 
 # Sources that may never be mounted into the sandbox: they are, contain or sit
 # inside credential stores, the guard's own state or the host's.
@@ -144,9 +182,13 @@ NETWORK=host
 ENV_FILE="$CONFIG_DIR/env"
 # shellcheck disable=SC2088 # expanded by expand_tilde
 SANDBOX_PATH="~/.local/bin:/usr/local/bin:/usr/bin:/bin"
-ENV_PASS=(TERM COLORTERM LANG LC_ALL LC_CTYPE TZ NO_COLOR)
+ENV_PASS=(TERM COLORTERM TERM_PROGRAM TERM_PROGRAM_VERSION COLORFGBG LANG LC_ALL LC_CTYPE TZ NO_COLOR)
+DEFAULT_PASS_COUNT=${#ENV_PASS[@]}
+# ~/.gitconfig is not mounted (in a toolbox it is often the host's, with
+# credential helpers and url rewrites): the session gets a synthesized one
+# with the identity and the harmless keys (GIT_SAFE_KEYS).
 # shellcheck disable=SC2088 # expanded by expand_tilde
-MOUNT_RO=("~/.local/bin" "~/.gitconfig")
+MOUNT_RO=("~/.local/bin")
 # shellcheck disable=SC2088 # expanded by expand_tilde
 MOUNT_RW=("~/.npm" "~/.pi-lens")
 # The defaults above are conveniences: one that resolves to a protected place
@@ -283,7 +325,7 @@ env_key_forbidden() {
     LD_* | NODE_OPTIONS | NODE_PATH | BASH_ENV | ENV | PROMPT_COMMAND | PATH | HOME | \
         PYTHONPATH | PYTHONSTARTUP | PERL5OPT | PERL5LIB | RUBYOPT | \
         PI_CODING_AGENT_DIR | PI_CODING_AGENT_SESSION_DIR | PI_PACKAGE_DIR | PI_DOCKERIZED_* | \
-        PI_SKIP_VERSION_CHECK | PI_TELEMETRY | PI_SELF_UPDATE_COMMAND | JITI_* | \
+        PI_TELEMETRY | PI_SELF_UPDATE_COMMAND | JITI_* | \
         npm_config_* | NPM_CONFIG_* | GIT_CONFIG* | GIT_SSH | GIT_SSH_COMMAND | GIT_ASKPASS | \
         GIT_EXEC_PATH | GIT_TEMPLATE_DIR | GIT_DIR | GIT_WORK_TREE | GIT_COMMON_DIR | \
         GIT_EXTERNAL_DIFF | GIT_PAGER | GIT_EDITOR | GNUPGHOME | SSH_AUTH_SOCK | \
@@ -355,6 +397,10 @@ lock_check() {
     done
 }
 
+# Node for the preflight checks, without what the calling shell (or a
+# project .envrc) could preload into it.
+node_clean() { env -u NODE_OPTIONS -u NODE_PATH -u NODE_REPL_EXTERNAL_MODULE node "$@"; }
+
 preflight() {
     command -v bwrap >/dev/null 2>&1 || die "$E_GUARD" "bubblewrap (bwrap) not found"
     command -v node >/dev/null 2>&1 || die "$E_GUARD" "node not found"
@@ -378,12 +424,12 @@ preflight() {
 
     # 2. The guard's own boot check, in the mode this session uses.
     if ! PI_DOCKERIZED_POLICY="$SECURITY_POLICY" PI_DOCKERIZED_TEST="" \
-        node "$GUARD_SRC/selftest.mjs"; then
+        node_clean "$GUARD_SRC/selftest.mjs"; then
         die "$E_GUARD" "the security guard failed its self-test"
     fi
     local site_home
-    site_home=$(PI_DOCKERIZED_TEST="" node "$GUARD_SRC/selftest.mjs" --site |
-        node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>console.log(JSON.parse(s).agentHome))')
+    site_home=$(PI_DOCKERIZED_TEST="" node_clean "$GUARD_SRC/selftest.mjs" --site |
+        node_clean -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>console.log(JSON.parse(s).agentHome))')
     [ "$(canonical "$site_home")" = "$HOME_REAL" ] ||
         die "$E_GUARD" "the guard's site.json names $site_home, not this home; reinstall it"
 
@@ -391,9 +437,19 @@ preflight() {
     #    session dir) and none of the keys that run commands or load code.
     [ -f "$AGENT_DIR/settings.json" ] ||
         die "$E_GUARD" "no $AGENT_DIR/settings.json (Pi's defaults are not pinned); run install.sh"
-    if ! node "$SUPPORT_DIR/ext-agent.mjs" --base "$SUPPORT_DIR/settings.base.json" \
+    if ! node_clean "$SUPPORT_DIR/ext-agent.mjs" --base "$SUPPORT_DIR/settings.base.json" \
         check "$AGENT_DIR/settings.json"; then
         die "$E_GUARD" "the Pi settings loosen the sandbox; fix them or run: install.sh --enforce-settings"
+    fi
+
+    # Packages the settings name but npm/ does not hold (an interrupted
+    # `pi install`, settings copied from elsewhere): Pi would run npm into the
+    # read-only npm/ at start and skip them with a misleading hint.
+    local missing
+    missing=$(node_clean "$SUPPORT_DIR/ext-agent.mjs" missing "$AGENT_DIR" 2>/dev/null) || missing=""
+    if [ -n "$missing" ]; then
+        warn "Pi packages not installed, skipped in the sandbox: $(tr '\n' ' ' <<<"$missing")"
+        warn "  install them outside it: plain 'pi update --extensions' (or 'pi install <source>')"
     fi
 
     # 4. Outside the sandbox a plain `pi` finds the guard through the link in
@@ -432,6 +488,8 @@ resolve_project() {
         die "$E_CONFIG" "refusing to run in $PROJECT: it is the host home or one of its ancestors"
     fi
     protected_source "$PROJECT" && die "$E_CONFIG" "refusing to run in $PROJECT: protected location"
+    persistence_target "$PROJECT" &&
+        die "$E_CONFIG" "refusing to run in $PROJECT: the shell, desktop or PATH run what is there"
     return 0
 }
 
@@ -522,7 +580,7 @@ build_bwrap_args() {
     fi
 
     # Hide the host and every shared runtime directory.
-    local -a hidden=(/run/host /run/user /run/dbus /run/media /var/mnt /tmp)
+    local -a hidden=("${HIDDEN_ALWAYS[@]}")
     [ -n "$HOST_HOME_REAL" ] && hidden+=("$HOST_HOME_REAL")
     hidden+=("$HOME_REAL" "${HIDE[@]}")
     for p in "${hidden[@]}"; do
@@ -530,6 +588,15 @@ build_bwrap_args() {
         [ -d "$p" ] && [ "$p" != / ] && BWRAP+=(--tmpfs "$p")
     done
     BWRAP+=(--dir "$SCRATCH_DIR" --perms 0700 --dir "/run/user/$(id -u)")
+    local link target
+    for link in /etc/*; do
+        [ -L "$link" ] || continue
+        target=$(readlink "$link")
+        [[ "$target" == /run/host/* ]] && [ -f "$target" ] && ro_bind "$target"
+    done
+    for p in "${RUN_KEEP[@]}"; do
+        [ -f "$p" ] && ro_bind "$p"
+    done
 
     # The agent dir: an empty tmpfs, then every existing entry bound on top,
     # read-only except the runtime state. Pi creates entries next to its
@@ -594,6 +661,10 @@ build_bwrap_args() {
         BWRAP+=(--remount-ro "$AGENT_REAL/extensions")
     fi
 
+    # The synthesized ~/.gitconfig (fd 9, opened by main); an explicit
+    # mount.ro of a real one, below, replaces it.
+    [ -n "$GITCONFIG_DATA" ] && BWRAP+=(--ro-bind-data 9 "$HOME_REAL/.gitconfig")
+
     # Extra home content, read-only then read-write.
     local src i
     for i in "${!MOUNT_RO[@]}"; do
@@ -618,6 +689,8 @@ build_bwrap_args() {
             warn "default mount ${MOUNT_RW[$i]} skipped: it resolves to a protected location ($src)"
             continue
         fi
+        persistence_target "$src" &&
+            die "$E_CONFIG" "mount.rw '$src': the shell, desktop or PATH run what is there; mount it read-only"
         rw_bind "$src"
     done
     # The host allow rules, read-only, where the guard is told to read them.
@@ -630,6 +703,30 @@ build_bwrap_args() {
     rw_bind "$PROJECT"
     add_git_readonly
     BWRAP+=(--chdir "$PROJECT")
+}
+
+# --- git identity -------------------------------------------------------------------
+# The keys of the user's global git config the session may see: identity and
+# harmless behavior. Never credential helpers, url rewrites, includes, hooks,
+# signing programs or anything else that runs or reaches something.
+GIT_SAFE_KEYS=(user.name user.email init.defaultBranch core.autocrlf core.eol
+    pull.rebase pull.ff push.default push.autoSetupRemote merge.conflictStyle)
+GITCONFIG_DATA=""
+synth_gitconfig() {
+    command -v git >/dev/null 2>&1 || return 0
+    local key value section="" sec name out=""
+    for key in "${GIT_SAFE_KEYS[@]}"; do
+        value=$(git config --global --get "$key" 2>/dev/null) || continue
+        value=$(strip_ctl "$value")
+        value="${value//\\/\\\\}"
+        value="${value//\"/\\\"}"
+        sec="${key%%.*}"
+        name="${key#*.}"
+        [ "$sec" = "$section" ] || out+="[$sec]"$'\n'
+        section="$sec"
+        out+=$'\t'"$name = \"$value\""$'\n'
+    done
+    GITCONFIG_DATA="$out"
 }
 
 # --- environment -----------------------------------------------------------------
@@ -666,13 +763,26 @@ launch_env() {
             [[ "$v" == *=* && "$name" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] ||
                 die "$E_CONFIG" "$ENV_FILE:$lineno: not a KEY=VALUE line"
             env_key_forbidden "$name" && die "$E_CONFIG" "$ENV_FILE:$lineno: $name controls the sandbox or the runtime"
+            # One pair of matching quotes around the whole value is dropped
+            # (dotenv style); nothing is expanded.
+            if [[ ${#value} -ge 2 && ( ("$value" == \"*\") || ("$value" == \'*\') ) ]]; then
+                value="${value:1:${#value}-2}"
+            fi
             export "$name=$value"
         done <"$ENV_FILE"
     fi
+    local i
+    for ((i = DEFAULT_PASS_COUNT; i < ${#ENV_PASS[@]}; i++)); do
+        name="${ENV_PASS[$i]}"
+        [ -n "${!name+x}" ] ||
+            warn "env.pass $name is not set: export it before pi-guarded or put it in $ENV_FILE"
+    done
 
     export HOME="$HOME_REAL" USER="$CURRENT_USER" LOGNAME="$CURRENT_USER" SHELL=/bin/bash
     export PATH="$path_out" TMPDIR=/tmp XDG_RUNTIME_DIR="/run/user/$CURRENT_UID"
-    export PI_CODING_AGENT_DIR="$AGENT_REAL" PI_SKIP_VERSION_CHECK=1 PI_TELEMETRY=0 JITI_FS_CACHE=false
+    # Pi's version check stays on (a read of pi.dev): the session says when a
+    # new Pi is out; updating it is done outside, with a plain `pi update`.
+    export PI_CODING_AGENT_DIR="$AGENT_REAL" PI_TELEMETRY=0 JITI_FS_CACHE=false
     export PI_DOCKERIZED_POLICY="$SECURITY_POLICY" PI_DOCKERIZED_ALLOWED_TOOLS="$ALLOWED_TOOLS"
     export PI_DOCKERIZED_AUDIT_FILE="$AGENT_REAL/audit.log" PI_GUARDED=1
     if [ "$GIT_HARDENING" = true ]; then export PI_DOCKERIZED_GIT_HARDENING=1; else export PI_DOCKERIZED_GIT_HARDENING=0; fi
@@ -724,7 +834,7 @@ summary() {
     local net="$NETWORK" git="read-only=$GIT_READONLY ro-mounts=$GIT_RO_COUNT hardening=$GIT_HARDENING"
     info "Project:  $PROJECT"
     info "Install:  $([ "$SYSTEM_MODE" = true ] && echo "system ($SYSTEM_DIR, root-owned) floor=$FLOOR_POLICY" || echo "user ($GUARD_SRC)")"
-    info "Guard:    $(node "$GUARD_SRC/selftest.mjs" --version) policy=$SECURITY_POLICY${ALLOWED_TOOLS:+ allowed_tools=$ALLOWED_TOOLS}"
+    info "Guard:    $(node_clean "$GUARD_SRC/selftest.mjs" --version) policy=$SECURITY_POLICY${ALLOWED_TOOLS:+ allowed_tools=$ALLOWED_TOOLS}"
     info "Sandbox:  bwrap network=$net home=tmpfs host-home=hidden scratch=$SCRATCH_DIR"
     info "Git:      $git"
     info "Config:   autodetect=$AUTODETECT env-pass=${#ENV_PASS[@]} ro-mounts=${#MOUNT_RO[@]} rw-mounts=${#MOUNT_RW[@]} agent-rw=${#AGENT_RW[@]} agent-tmp=${#AGENT_TMP[@]}"
@@ -754,6 +864,7 @@ main() {
     preflight
     seed_state
     resolve_project
+    synth_gitconfig
     build_bwrap_args
     summary
 
@@ -775,13 +886,17 @@ main() {
     fi
 
     GIT_MARK=""
-    if [ "$GIT_HARDENING" = true ]; then
-        GIT_MARK=$(mktemp "${TMPDIR:-/tmp}/pi-guarded-git.XXXXXX" 2>/dev/null) || GIT_MARK=""
+    if [ "$GIT_HARDENING" = true ] && mkdir -p "$STATE_DIR" 2>/dev/null && chmod 700 "$STATE_DIR"; then
+        # Marks left by sessions that were killed (a closed terminal).
+        find "$STATE_DIR" -maxdepth 1 -name 'git-mark.*' -mmin +1440 -delete 2>/dev/null || true
+        GIT_MARK=$(mktemp "$STATE_DIR/git-mark.XXXXXX" 2>/dev/null) || GIT_MARK=""
     fi
     # A handler (not an ignore): children get the default action back.
     trap ':' INT
     local status=0
     (
+        # The synthesized .gitconfig travels through a pipe, never a file.
+        exec 9< <(printf '%s' "$GITCONFIG_DATA")
         launch_env
         exec bwrap "${BWRAP[@]}" -- "${cmd[@]}"
     ) || status=$?

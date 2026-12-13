@@ -19,7 +19,7 @@ Two layers, both installed by `install.sh`:
 | Guard integrity | root-owned install (`--system`), SHA-256 manifest, self-test before every launch (fail closed, exit 5) |
 | Pi settings | security keys checked before every launch (`share/ext-agent.mjs`) |
 | Clean environment | rebuilt from nothing; secrets only from `~/.config/pi-guard/env` or by name |
-| Private filesystem | tmpfs over the host home, the toolbox home, `/run/host`, `/run/user`, `/run/dbus`, `/tmp`; only the project and `/tmp/pi` writable |
+| Private filesystem | tmpfs over the host home, the toolbox home, all of `/run`, `/tmp`, the host's journal and core dumps; only the project and `/tmp/pi` writable |
 | Git metadata | `.git`/`.gitmodules` (nested too, worktrees) bound read-only; post-session check of hooks and config |
 | No privileges | `no_new_privs`, all capabilities dropped; `sudo` cannot elevate |
 
@@ -93,10 +93,11 @@ setting.git_readonly=false
 pushes ask first, the file tools and shell redirects still cannot write into
 `.git` (hooks, config), unsafe `git config` keys are refused, and the
 post-session check reports hooks and risky config changed during the session.
-For commits, give the sandbox an identity in `~/.config/pi-guard/env`
-(`GIT_AUTHOR_NAME`, `GIT_AUTHOR_EMAIL`, `GIT_COMMITTER_NAME`,
-`GIT_COMMITTER_EMAIL`): a toolbox `~/.gitconfig` linked to the host's is not
-mounted.
+Commits use your identity: the session's `~/.gitconfig` is synthesized from
+your global one, with `user.name`, `user.email` and a few harmless keys
+(`init.defaultBranch`, `pull.*`, `push.*`, `core.autocrlf`/`eol`,
+`merge.conflictStyle`), never credential helpers, url rewrites or includes.
+`GIT_AUTHOR_*`/`GIT_COMMITTER_*` in `~/.config/pi-guard/env` override it.
 
 Without `--system` everything is user-owned (below): fine where there is no
 `sudo`, but a process of yours outside the sandbox could rewrite the guard and
@@ -156,12 +157,41 @@ the `agent.tmp=` entries: data directories only) gets a discarded overlay:
 writable in the session, unchanged on disk, so packages that rewrite their
 files at every start (rpiv-pi's agent manifest) work without changing what
 later sessions load. The home is an
-empty tmpfs with what the layers mount (`~/.local/bin`, `~/.gitconfig`,
-`~/.npm`, `~/.pi-lens`, the detected tools).
+empty tmpfs with what the layers mount (`~/.local/bin`, `~/.npm`,
+`~/.pi-lens`, the detected tools) and the synthesized `~/.gitconfig`.
+
+What a toolbox shares with the host and the sandbox does not show: all of
+`/run` (the host root at `/run/host`, the session and system buses,
+journald, resolved, Kerberos KCM, pcscd, avahi, udev and logind state), `/tmp`
+(the host's X11/ICE sockets), `/var/mnt`, the host's journal
+(`/var/log/journal`) and core dumps. The `/etc` files a toolbox links into
+`/run/host` (`resolv.conf`, `hosts`, `host.conf`, `localtime`) and the
+toolbox markers (`/run/.containerenv`, `/run/.toolboxenv`) are bound back
+read-only, so DNS, `/etc/hosts` and the time zone work. Nothing the
+launcher writes goes to that shared `/tmp`: its scratch files live in
+`~/.cache/pi-guard`.
+
+`mount.rw` and the project may not be what runs outside the sandbox: shell
+start-up files (`~/.bashrc`, ...), `~/.local/bin`, `~/bin`, the sandbox PATH
+directories, `~/.config`, autostart, systemd and flatpak user directories.
+Mount those read-only.
 
 Pi Packages, `pi update` and `pi auth login` change Pi itself: run them with a
 plain `pi` outside the sandbox (`pi-guarded` refuses them), then
-`pi-guarded --check`. Blocked calls are in `~/.pi/agent/audit.log`.
+`pi-guarded --check`:
+
+```bash
+pi update            # Pi itself (the managed install in ~/.pi/agent/install)
+pi update --all      # Pi and its packages
+pi install npm:NAME  # a new package
+pi-guarded --check
+```
+
+Inside the sandbox Pi still tells when a new version or package update is
+out. A package the settings name but `~/.pi/agent/npm` does not hold is
+reported by the preflight and skipped (Pi cannot install it into the
+read-only agent dir). Packages must come from `npm:`, `git:` or `https:`;
+a local path in `packages` stops the launch. Blocked calls are in `~/.pi/agent/audit.log`.
 
 ## Limits
 
@@ -185,10 +215,11 @@ plain `pi` outside the sandbox (`pi-guarded` refuses them), then
   session shares the toolbox's network namespace, which is the host's. Host
   services on localhost and abstract Unix sockets (Xwayland's
   `@/tmp/.X11-unix/X0`, systemd/D-Bus internals listed in `/proc/net/unix`)
-  stay reachable. Path-based sockets in `/run/user` (the session bus, the
-  Wayland, GnuPG and SSH agents) are hidden. `setting.network=none` closes
-  this, without model access; a separate network namespace (e.g. `pasta`)
-  would close it with access.
+  stay reachable. Path-based sockets in `/run` (the session and system
+  buses, the Wayland, GnuPG and SSH agents, journald) are hidden. `setting.network=none` closes
+  this, without model access; a separate network namespace (`pasta`, from
+  the `passt` package, not installed in this toolbox) would close it with
+  access.
 - **New Git metadata.** A `.gitmodules` or nested `.git` that did not exist at
   launch cannot be bound read-only beforehand: the guard refuses writing it
   and the post-session check reports it.

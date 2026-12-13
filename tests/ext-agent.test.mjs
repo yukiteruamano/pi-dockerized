@@ -17,6 +17,7 @@ import {
   PACKAGE_DENIED_KEYS,
   SECURITY_KEYS,
   enforced,
+  missingPackages,
   packageProblem,
   violations,
 } from "../share/ext-agent.mjs";
@@ -227,6 +228,38 @@ check("no leftover files in the seeded directory", !existsSync(join(root, "seed"
     JSON.stringify(repaired),
   );
   check("--base without a file is an error", run(["--base"]).status === 1);
+}
+
+// --- missing: packages the settings name but npm/ does not hold -------------
+{
+  const dir = join(root, "missing");
+  const pkg = (name, version) => {
+    mkdirSync(join(dir, "npm", "node_modules", name), { recursive: true });
+    writeFileSync(join(dir, "npm", "node_modules", name, "package.json"), JSON.stringify({ name, version }));
+  };
+  pkg("present", "1.0.0");
+  pkg("@scope/pinned", "2.0.0");
+  pkg("stale", "1.0.0");
+  const settings = {
+    packages: [
+      "npm:present",
+      { source: "npm:@scope/pinned@2.0.0" },
+      "npm:stale@1.1.0",
+      "npm:absent",
+      "npm:ranged@^1",
+      "git:github.com/x/y",
+    ],
+  };
+  const found = missingPackages(settings, dir);
+  check(
+    "missing lists absent and stale pinned npm packages",
+    JSON.stringify(found) === JSON.stringify(["npm:stale@1.1.0", "npm:absent", "npm:ranged@^1"]),
+    JSON.stringify(found),
+  );
+  check("missing without packages is empty", missingPackages({}, dir).length === 0);
+  writeFileSync(join(dir, "settings.json"), JSON.stringify(settings));
+  const out = run(["missing", dir]);
+  check("missing prints one source per line", out.status === 0 && out.stdout.trim().split("\n").length === 3, out.stdout);
 }
 
 rmSync(root, { recursive: true, force: true });
