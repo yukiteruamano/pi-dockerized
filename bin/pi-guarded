@@ -699,6 +699,40 @@ TIMEOUT_BIN=timeout
 
 ro_bind() { BWRAP+=(--ro-bind "$1" "$1"); }
 
+# OpenSSH refuses to read a config file it does not own, or that anyone can
+# write, and inside the sandbox every file the host's root owns shows as
+# nobody's (the user namespace maps only the session's uid). So the include in
+# /etc/ssh/ssh_config fails and git cannot even connect: no `ssh -G`, no push.
+# Each included file is copied to the state dir, which the sandbox never shows,
+# and bound over the file it resolves to: the path, the content and the crypto
+# policy stay the host's, the ownership is the session's.
+SSH_CONFIG_INCLUDE=(/etc/crypto-policies/back-ends/openssh.config)
+add_ssh_config_binds() {
+    local src target copy
+    local -a files=()
+    for src in /etc/ssh/ssh_config.d/*.conf "${SSH_CONFIG_INCLUDE[@]}"; do
+        [ -f "$src" ] && files+=("$src")
+    done
+    [ "${#files[@]}" -gt 0 ] || return 0
+    if ! mkdir -p "$STATE_DIR/ssh-config" 2>/dev/null || ! chmod 700 "$STATE_DIR/ssh-config"; then
+        warn "cannot keep the ssh configuration readable in the sandbox: git over ssh will fail"
+        return 0
+    fi
+    for src in "${files[@]}"; do
+        # A symlink (20-systemd-ssh-proxy.conf, the crypto-policy back-end) can
+        # not be mounted on, and is not what ssh stats: its target is.
+        target=$(readlink -f "$src") || continue
+        [ -f "$target" ] && [ -r "$target" ] || continue
+        copy="$STATE_DIR/ssh-config/${target//\//_}"
+        if ! cp -f "$target" "$copy" || ! chmod 0644 "$copy"; then
+            warn "cannot copy $target for the sandbox: git over ssh will fail"
+            continue
+        fi
+        BWRAP+=(--ro-bind "$copy" "$target")
+    done
+    return 0
+}
+
 # bubblewrap 0.10+ and a kernel that allows overlayfs in a user namespace;
 # otherwise agent.tmp entries stay plain read-only binds.
 overlay_works() {
@@ -1007,6 +1041,7 @@ build_bwrap_args() {
     for p in "${RUN_KEEP[@]}"; do
         [ -f "$p" ] && ro_bind "$p"
     done
+    add_ssh_config_binds
     add_agent_binds
 
     # The agent dir: an empty tmpfs, then every existing entry bound on top,

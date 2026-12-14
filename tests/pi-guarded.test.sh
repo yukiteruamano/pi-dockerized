@@ -238,6 +238,14 @@ probe no 'test -n "$(ls -A /var/log/journal 2>/dev/null)"'
 probe no 'test -n "$(ls -A /var/lib/systemd/coredump 2>/dev/null)"'
 probe yes 'test "$QUOTED" = "q 1" && test "$SINGLE" = "s 2" && test "$INNER" = "a\"b"'
 probe yes 'getent hosts localhost >/dev/null'
+# ssh reads its includes from files the session owns: host files show as
+# nobody's inside the sandbox, and OpenSSH refuses an include owned by neither
+# root nor the user (without this, git cannot push over ssh at all).
+if command -v ssh >/dev/null 2>&1; then
+    probe yes 'ssh -G github.com >/dev/null'
+    # The system crypto policy is still applied, not dropped with the include.
+    probe yes 'ssh -G github.com | grep -q "^requiredrsasize 2048"'
+fi
 # /etc files a toolbox links into /run/host stay readable.
 for l in /etc/*; do
     [ -L "$l" ] && [[ "$(readlink "$l")" == /run/host/* ]] && [ -f "$l" ] && probe yes "test -r '$l'"
@@ -604,7 +612,10 @@ if command -v ssh-agent >/dev/null 2>&1 && command -v ssh-add >/dev/null 2>&1 &&
     export SSH_AUTH_SOCK="$work/not-an-agent.sock"
     node -e 'require("net").createServer(s=>s.end()).listen(process.argv[1])' "$SSH_AUTH_SOCK" &
     fake_pid=$!
-    for _ in 1 2 3 4 5 6 7 8 9 10; do [ -S "$SSH_AUTH_SOCK" ] && break; sleep 0.2; done
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        [ -S "$SSH_AUTH_SOCK" ] && break
+        sleep 0.2
+    done
     out=$(run_guarded --check 2>&1) || fail "a bad SSH_AUTH_SOCK does not stop the launch ($out)"
     grep -q 'is not an SSH agent socket' <<<"$out" || fail "a non-agent SSH_AUTH_SOCK is refused ($out)"
     probe no 'test -n "$SSH_AUTH_SOCK"'

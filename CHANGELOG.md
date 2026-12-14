@@ -12,6 +12,14 @@ Reinstall after pulling (`./install.sh --system`, or without `--system`):
 
 ### Fixes (guard 18)
 
+- Launcher, sandbox: `git push` over ssh works again. Inside the user
+  namespace only the session's uid is mapped, so every file the host's root
+  owns shows as nobody's, and OpenSSH refuses to read an included config it
+  does not own (`Bad owner or permissions on /etc/ssh/ssh_config.d/…`), which
+  left `ssh` — and every git remote — unusable in the sandbox. The launcher now
+  copies each `ssh_config.d/*.conf` and the crypto-policy back-end to its state
+  dir and binds them over the file each one resolves to: same paths, same
+  content, same system crypto policy, owner is the session's.
 - Guard, shell: destructive git commands are refused behind a prefix that hid
   the command word — `if`, `while`, `!` and the runners that execute their
   argument (`watch`, `tmux`, `screen`, `flock`, `parallel`). `gitDestructive`
