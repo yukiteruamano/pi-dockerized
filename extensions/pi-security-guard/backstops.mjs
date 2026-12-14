@@ -14,6 +14,7 @@ import {
   DOTENV_TEMPLATES,
   SAFE_KEY_WORDS,
   baseName,
+  commandIndex,
   gitSubcommand,
   grepPatternIndex,
   secretFileKind,
@@ -24,7 +25,7 @@ import {
 // credentials src/`): secretNameLeak judges them by position. A project's own
 // `.npmrc` is configuration; the home's is refused by npmrcOutsideProject.
 export const SECRET_PATH_RE =
-  /(^|[\/\s'"=:(])[\w.-]*auth\.json([\s'"\/):;,]|$)|(^|[\/\s'"=:(])trust\.json([\s'"\/):;,]|$)|(^|[\/\s'"=:(])\.mcp-auth([\/\s'"=:;,]|$)|(^|[\/\s'"=:(])\.gitconfig([\s'"\/):;,]|$)|(^|[\/\s'"=:(])\.composio([\/\s'"=:;,]|$)|(^|[\/\s'"=:(])\.(?:git-credentials|netrc|aws|kube)([\s'"\/):;,]|$)|(^|[\/\s'"=:(])\.docker\/config\.json([\s'"):;,]|$)|(^|[\/\s'"=:(])id_(rsa|dsa|ecdsa|ed25519|ed25519_sk|ecdsa_sk|eddsa)([\s'"\/):;,]|$)|(^|[\/\s'"=:(])\.(?:config\/(?:gh|gcloud|google-chrome|chromium|BraveSoftware|pi-guard)|local\/share\/keyrings|password-store|mozilla|gnupg|keychain)([\/\s'"):;,]|$)|(^|[\/\s'"=:(])\.claude(?:\.json|\/\.credentials\.json)([\s'"):;,]|$)|(^|[\/\s'"=:(])\.(?:bash|zsh)_history([\s'"):;,]|$)/i;
+  /(^|[\/\s'"=:(])[\w.-]*auth\.json([\s'"\/):;,]|$)|(^|[\/\s'"=:(])trust\.json([\s'"\/):;,]|$)|(^|[\/\s'"=:(])\.mcp-auth([\/\s'"=:;,]|$)|(^|[\/\s'"=:(])\.gitconfig([\s'"\/):;,]|$)|(^|[\/\s'"=:(])\.composio([\/\s'"=:;,]|$)|(^|[\/\s'"=:(])\.ssh(?!\/[^\s'"\/):;]*\.pub(?![A-Za-z0-9]))([\/\s'"):;,]|$)|(^|[\/\s'"=:(])\.(?:git-credentials|netrc|aws|kube)([\s'"\/):;,]|$)|(^|[\/\s'"=:(])\.docker\/config\.json([\s'"):;,]|$)|(^|[\/\s'"=:(])id_(rsa|dsa|ecdsa|ed25519|ed25519_sk|ecdsa_sk|eddsa)([\s'"\/):;,]|$)|(^|[\/\s'"=:(])\.(?:config\/(?:gh|gcloud|google-chrome|chromium|BraveSoftware|pi-guard)|local\/share\/keyrings|password-store|mozilla|gnupg|keychain)([\/\s'"):;,]|$)|(^|[\/\s'"=:(])\.claude(?:\.json|\/\.credentials\.json)([\s'"):;,]|$)|(^|[\/\s'"=:(])\.(?:bash|zsh)_history([\s'"):;,]|$)/i;
 
 const LEAK_VERB =
   "cat|tac|less|more|head|tail|grep|egrep|fgrep|rg|sed|awk|cut|strings|xxd|od|" +
@@ -226,7 +227,7 @@ export const DENY_BASH = [
   ),
   target(/\bprivate-keys-v1\.d\b/),
   verb(/\bgpg\b[^\n|;&]*--export-secret(-keys|-subkeys)?\b/i),
-  verb(/(^|[;|&(`\n])\s*\b(env|printenv|set|export|declare|typeset)\b\s*([;|&\n)`]|$)/i),
+  verb(/(^|[;|&(`\n])\s*\b(set|export|declare|typeset)\b\s*([;|&\n)`]|$)/i),
   // env/printenv with only flags or assignments and no command still dumps
   // the environment: `env -0`, `printenv --null`, `env -u X`, `$(env FOO=1)`,
   // also by path or behind a wrapper (`/usr/bin/env`, `command env`).
@@ -325,6 +326,18 @@ export const DENY_BASH = [
   // ~/.local/bin, by redirect or by a command that writes what it names.
   new RegExp(`>{1,2}\\|?\\s*['"]?[^\\s'"|;&<>]*${PERSIST_TARGET}`, "i"),
   new RegExp(`\\b(?:${GIT_WRITE_VERB})\\b[^\\n|;&]*(?:^|[\\s'"=\\/])${PERSIST_TARGET}`, "i"),
+  // A downloader writes the file it names without a redirect or a verb:
+  // `curl -o ~/.bashrc`, `wget -O .config/autostart/x.desktop`. `curl -O`
+  // takes no path, and neither rule above sees the flag. Lazy, so the scan
+  // stops at the first output flag instead of backtracking the whole line.
+  // The directory flags (`wget -P ~/.local/bin`) end without the `/` that
+  // PERSIST_TARGET needs, hence the second branch.
+  new RegExp(
+    `(?:^|[;|&(\`\\n{])\\s*(?:[\\w.-]*\\/)*(?:curl|wget|aria2c|http)\\b[^\\n|;&]*?` +
+      `(?<![\\w-])(?:-o|-O|--output(?:-document)?|-P)(?:=|\\s+)\\s*['"]?[^\\s'"|;&<>]*` +
+      `(?:${PERSIST_TARGET}|\\.local\\/bin(?!\\/)(?![\\w.-]))`,
+    "i",
+  ),
   verb(/\bsystemctl\b(?=[^\n|;&]*\s--user\b)[^\n|;&]*\s(?:enable|start|restart|link|edit|revert|preset|daemon-reload|import-environment|set-environment|add-wants|add-requires)\b/),
   program("systemd-run"),
   verb(new RegExp(`${COMMAND_START}${ENV_WRAPPERS}(?:[\\w.-]*\\/)*crontab\\b(?![^\\n|;&]*\\s-l\\b)`)),
@@ -580,32 +593,29 @@ export function gitConfigWrite(command) {
 // ignored files (`.env`, build output) that git cannot bring back, and a forced
 // or deleting push rewrites the remote. `reset --hard` only fails on the
 // read-only `.git`, so it is refused too for `setting.git_readonly=false`.
-// Only `git` in command position counts (`echo git clean -f` is prose).
-const COMMAND_WRAPPERS = new Set([
-  "env", "command", "exec", "nohup", "time", "timeout", "xargs", "builtin", "nice", "setsid", "stdbuf",
-]);
+// Only `git` in command position counts (`echo git clean -f` is prose), past
+// the wrappers and shell keywords words.mjs already skips (`if`, `while`, `!`).
 const PUSH_REWRITE_FLAG =
   /^(?:--force(?:-with-lease(?:=.*)?|-if-includes)?|--mirror|--delete|--prune|-[A-Za-z]*[fd][A-Za-z]*)$/;
+// Runners that execute their argument as a command line, so `git` need not be
+// in command position: `watch 'git clean -fdx'`, `tmux new -d '…'`,
+// `flock /tmp/l git clean -fdx`. `xargs`, `env`, `time` and `nohup` are
+// wrappers already (words.mjs), and `ssh` runs on the remote, not here.
+const DEFERRED_RUNNERS = new Set(["watch", "tmux", "screen", "flock", "parallel"]);
 
-/** Index of `git` when it is the command of this word list, else -1. */
-function gitCommandIndex(words) {
-  for (let i = 0; i < words.length; i++) {
-    const w = words[i];
-    if (w === "git" || w.endsWith("/git")) return i;
-    const prev = words[i - 1];
-    const prefix =
-      /^[A-Za-z_]\w*=/.test(w) ||
-      COMMAND_WRAPPERS.has(w) ||
-      (COMMAND_WRAPPERS.has(prev) && w.startsWith("-")) ||
-      (prev === "timeout" && /^[\d.]+[smhd]?$/.test(w));
-    if (!prefix) return -1;
-  }
-  return -1;
+/** Index of `git` in a word list: the command word, or a runner's argument. */
+function gitIndex(list) {
+  const i = commandIndex(list);
+  if (i < 0) return -1;
+  if (baseName(list[i]) === "git") return i;
+  return DEFERRED_RUNNERS.has(baseName(list[i]))
+    ? list.findIndex((w, k) => k > i && (w === "git" || w.endsWith("/git")))
+    : -1;
 }
 
 /** Why one word list is a destructive git command, or undefined. */
 function gitDestructiveVerdict(words) {
-  let i = gitCommandIndex(words);
+  let i = gitIndex(words);
   if (i < 0) return undefined;
   for (i++; i < words.length && words[i].startsWith("-"); i++) {
     if (GIT_OPT_WITH_ARG.has(words[i])) i++;
@@ -665,7 +675,7 @@ const MAX_MESSAGE_CANDIDATES = 16;
 function inGitMessageCommand(command, offset) {
   const start = Math.max(...[";", "&", "|", "\n", "(", "`"].map((c) => command.lastIndexOf(c, offset))) + 1;
   const words = command.slice(start, offset).trim().split(/\s+/).filter(Boolean);
-  let i = gitCommandIndex(words);
+  let i = gitIndex(words);
   if (i < 0) return false;
   for (i++; i < words.length && words[i].startsWith("-"); i++) {
     if (GIT_OPT_WITH_ARG.has(words[i])) i++;

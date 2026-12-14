@@ -36,6 +36,7 @@ import {
   isAllowed,
   matchRule,
   modeOptions,
+  piToolPath,
   resolveWriteTarget,
   selectRules,
   evaluateToolCall,
@@ -53,6 +54,7 @@ import {
   gitDestructive,
   globTargetsGit,
   globTargetsSecret,
+  normalizePathWords,
 } from "../extensions/pi-security-guard/backstops.mjs";
 import {
   compactBlanks,
@@ -1538,6 +1540,45 @@ check("AGENT_DIR_RE: out of a package dir", AGENT_DIR_RE.test("cat ~/.pi/agent/g
   }
   check("blankGitMessages: only git commit-like commands", blankGitMessages("echo -m 'a b'") === "echo -m 'a b'");
   check("blankGitMessages: blanks the message", blankGitMessages("git commit -m 'a .git/x'") === "git commit -m ''");
+  // MAX_MESSAGE_CANDIDATES: past the cap the text is left as it is, so it is
+  // judged as a command (fail closed). Pinned so a change to the limit moves a
+  // verdict visibly.
+  {
+    const q = String.fromCharCode(39);
+    const messages = (n) =>
+      "git commit " + Array.from({ length: n }, (_, i) => `-m ${q}md${i}${q}`).join(" ");
+    const blanked = (s) => (s.match(new RegExp(q + q, "g")) ?? []).length;
+    check("blankGitMessages: blanks all 16", blanked(blankGitMessages(messages(16))) === 16);
+    const over = blankGitMessages(messages(17));
+    check(
+      "blankGitMessages: stops at MAX_MESSAGE_CANDIDATES",
+      blanked(over) === 16 && over.includes("md16"),
+      over,
+    );
+  }
+  // MAX_PATH_PASSES: `//`, `/./` and `x/..` resolve, and a path nested deeper
+  // than the cap keeps its `..` (unnormalized, judged as written).
+  check(
+    "normalizePathWords: home spellings and dot segments",
+    normalizePathWords("cat $HOME/.env ~coder/.env /home//a/./b") === "cat $HOME/.env ~/.env /home/a/b",
+  );
+  check(
+    "normalizePathWords: stops at MAX_PATH_PASSES",
+    normalizePathWords(`cat ${"a/".repeat(12)} ${"../".repeat(12)}.env`).includes(".."),
+  );
+
+  // Where Pi's file tools open a path: the guard judges what they reach.
+  const toolPaths = [
+    ["@~/.pi/agent/settings.json", "/home/coder/.pi/agent/settings.json"],
+    ["file:///home/coder/.pi/agent/%2eenv", "/home/coder/.pi/agent/.env"],
+    ["a\u00a0b/.env", `${PROJECT}/a b/.env`],
+    ["~/.bashrc", "/home/coder/.bashrc"],
+    [".env/", `${PROJECT}/.env`],
+  ];
+  for (const [input, want] of toolPaths) {
+    check(`piToolPath: ${input}`, piToolPath(input, PROJECT) === want, piToolPath(input, PROJECT));
+  }
+  check("piToolPath: no cwd leaves the path relative", piToolPath("a/b", undefined) === "a/b");
 
   // `git config` reads of code-running keys only print them; writes stay refused.
   const configCases = [

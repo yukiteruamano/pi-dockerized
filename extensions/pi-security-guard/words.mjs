@@ -254,6 +254,3 @@ export function secretFileKind(word) {
   if (SAFE_KEY_RE.test(key[1])) return undefined;
   return /(?:_key|-key|_priv)$|^id_/i.test(key[1]) ? "named" : "bare";
 }
-
-/** True when a file name is `credentials` plus only code/doc extensions. */
-export const codeNamed = (tail) => CODE_TAIL.test(tail);

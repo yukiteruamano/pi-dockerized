@@ -5,10 +5,36 @@ Notable changes per release. The guard version is `GUARD_VERSION` in
 Releases up to 0.18.1 were `pi-dockerized`, a Docker wrapper around the same
 guard; their entries are kept below for history.
 
-## Unreleased — guard 17
+## Unreleased — guard 18
 
 Reinstall after pulling (`./install.sh --system`, or without `--system`):
 `auto.conf` is detected again and gains the `mount.tool=` lines.
+
+### Fixes (guard 18)
+
+- Guard, shell: destructive git commands are refused behind a prefix that hid
+  the command word — `if`, `while`, `!` and the runners that execute their
+  argument (`watch`, `tmux`, `screen`, `flock`, `parallel`). `gitDestructive`
+  reads the command word the way `words.mjs` does, instead of keeping its own
+  shorter list of wrappers.
+- Guard, persistence: a downloader's output flag counts as a write
+  (`curl -o ~/.bashrc`, `wget -O .config/autostart/x.desktop`,
+  `wget -P ~/.local/bin …`) instead of needing a redirect or a `cp`-like verb.
+- Guard, shell: `~/.ssh` is refused by commands too, as `SECURITY.md` already
+  said (`cat ~/.ssh/config`, `grep -r IdentityFile ~/.ssh`); public keys
+  (`*.pub`) stay readable.
+- Guard, file tools: a relative path with no usable working directory (`/`, or
+  a missing cwd) is refused, instead of being resolved against the scratch dir
+  while Pi would resolve it outside the project.
+- Tests: `piToolPath`, the prefixed destructive git commands and the two silent
+  caps (`MAX_MESSAGE_CANDIDATES`, `MAX_PATH_PASSES`) are now pinned by the suite
+  and the corpus.
+
+### Removed (guard 18)
+
+- `codeNamed` (`words.mjs`) was exported and never called, and the
+  `env|printenv` branch of a `set|export|declare|typeset` rule was dead (the
+  `env` rule under it covers both).
 
 ### Fixes (guard 17)
 

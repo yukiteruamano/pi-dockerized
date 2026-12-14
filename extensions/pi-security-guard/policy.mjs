@@ -67,7 +67,7 @@ export {
 
 // Bump when guard behavior changes. Single source of truth: the wrapper's
 // `version`/`doctor` read it from the image through selftest.mjs.
-export const GUARD_VERSION = 17;
+export const GUARD_VERSION = 18;
 
 // Longest value evaluated. Several vendored and backstop patterns scan with
 // `[^\n|;&]*`, which is quadratic on long lines. Beyond the cap the call is
@@ -793,14 +793,21 @@ export function resolveWriteTarget(p, hops = { left: MAX_LINK_HOPS }) {
 // metadata. Both the literal path and where it really lands (symlinks
 // followed, dangling ones included) are checked. A leading `~` is refused:
 // the guard cannot know whether the tool expands it.
-function scanWriteTargets(strings, roots) {
+function scanWriteTargets(strings, roots, base) {
   // Each path as written and where Pi's write/edit tools put it (`@.git/x`,
   // `file:///…/%2egit/config`, `@~/.bashrc`).
   const paths = strings.flatMap((path) =>
-    typeof path === "string" && path !== "" ? [...new Set([path, piToolPath(path, roots[0])])] : [],
+    typeof path === "string" && path !== "" ? [...new Set([path, piToolPath(path, base)])] : [],
   );
   for (const path of paths) {
     if (path === "") continue;
+    if (!path.startsWith("/") && base === undefined) {
+      return blocked(
+        "Blocked by pi-dockerized security policy: relative write path with no usable project directory (use an absolute path): " +
+          path,
+        "backstop/write-confinement",
+      );
+    }
     if (path.startsWith("~")) {
       return blocked(
         "Blocked by pi-dockerized security policy: home-relative write path (use a project path): " +
@@ -810,7 +817,7 @@ function scanWriteTargets(strings, roots) {
     }
     const absolute = path.startsWith("/")
       ? normalizeLexical(path)
-      : normalizeLexical(roots[0] + "/" + path);
+      : normalizeLexical(base + "/" + path);
     const target = resolveWriteTarget(absolute);
     if (target === undefined) {
       return blocked(
@@ -995,10 +1002,13 @@ export function evaluateToolCall({
 
   // Writable roots: the session working directory plus the scratch dir. Never
   // treat "/" as a writable root (a session whose directory is "/" must not
-  // become a global write allow).
-  const roots = [typeof cwd === "string" ? cwd : undefined, ...EXTRA_WRITE_ROOTS].filter(
-    (r) => typeof r === "string" && r.startsWith("/") && r !== "/",
-  );
+  // become a global write allow), and never resolve a relative path against the
+  // scratch dir: Pi resolves it against the session's own directory, so with no
+  // usable one (`/`, missing) the call is refused instead.
+  const projectDir =
+    typeof cwd === "string" && cwd.startsWith("/") ? normalizeLexical(cwd) : undefined;
+  const base = projectDir === "/" ? undefined : projectDir;
+  const roots = [base, ...EXTRA_WRITE_ROOTS].filter((r) => typeof r === "string");
 
   if ((TOOL_ACTIONS.has(tool) || !known) && unsafePatterns.length > 0) {
     // The vendored sets are command patterns: for an unknown tool, outside
@@ -1049,7 +1059,7 @@ export function evaluateToolCall({
   }
 
   if (READ_TOOLS.has(tool)) {
-    const hit = scanReadTargets(readTargetStrings(tool, obj), tool, roots[0]);
+    const hit = scanReadTargets(readTargetStrings(tool, obj), tool, base);
     if (hit) return hit;
     // The grep tool's `glob` picks which files it reads (`rg --glob`).
     const glob = tool === "grep" && typeof obj === "object" ? globReadsSecret(obj.glob) : undefined;
@@ -1062,7 +1072,7 @@ export function evaluateToolCall({
   }
 
   if (WRITE_TOOLS.has(tool) && roots.length > 0) {
-    const hit = scanWriteTargets(strings, roots);
+    const hit = scanWriteTargets(strings, roots, base);
     if (hit) return hit;
   }
 
