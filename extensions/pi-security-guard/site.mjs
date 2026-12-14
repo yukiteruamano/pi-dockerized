@@ -28,13 +28,14 @@ const DEFAULTS = {
 };
 const MODES = ["off", "balanced", "strict"];
 
-// An absolute path without `.`/`..` segments, trailing slash or control bytes.
+// An absolute path without `.`/`..`/empty segments (`//`), trailing slash or
+// control bytes: the guard compares it with normalized paths.
 const cleanAbsolute = (value) =>
   typeof value === "string" &&
   /^\/[^\0-\x1f]*$/.test(value) &&
   value !== "/" &&
   !value.endsWith("/") &&
-  !value.split("/").some((part) => part === "." || part === "..");
+  !value.slice(1).split("/").some((part) => part === "" || part === "." || part === "..");
 
 function load() {
   const url =

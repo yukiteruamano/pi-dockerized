@@ -28,9 +28,16 @@ export function normalizeShell(cmd) {
     .replace(/\$'\\n'/g, " ");
 }
 
-/** Collapse runs of blanks: the quadratic matchers scale with line length. */
+// Blank lines between two newlines: a shell reads them as one separator.
+const BLANK_LINES = /\n(?:[ \t\f\v\r]*\n)+/g;
+
+/**
+ * Collapse runs of blanks and of blank lines: the quadratic matchers scale
+ * with them (a few hundred newlines, `\n\s*\s*` in the command-start
+ * patterns, took seconds).
+ */
 export function compactBlanks(cmd) {
-  return cmd.replace(/[ \t\f\v]{2,}/g, " ");
+  return cmd.replace(/[ \t\f\v]{2,}/g, " ").replace(BLANK_LINES, "\n");
 }
 
 const SIMPLE_ESCAPES = {
@@ -51,10 +58,16 @@ const SIMPLE_ESCAPES = {
 // Decode the body of one `$'...'` string (bash ANSI-C quoting).
 function decodeAnsiCBody(body) {
   return body.replace(
-    /\\(?:x([0-9a-fA-F]{1,2})|u([0-9a-fA-F]{1,4})|([0-7]{1,3})|(.))/gs,
-    (_, hex, uni, oct, ch) => {
+    /\\(?:x([0-9a-fA-F]{1,2})|u([0-9a-fA-F]{1,4})|U([0-9a-fA-F]{1,8})|c(.)|([0-7]{1,3})|(.))/gs,
+    (_, hex, uni, wide, ctl, oct, ch) => {
       if (hex !== undefined) return String.fromCharCode(parseInt(hex, 16));
       if (uni !== undefined) return String.fromCharCode(parseInt(uni, 16));
+      if (wide !== undefined) {
+        const cp = parseInt(wide, 16);
+        return cp <= 0x10ffff ? String.fromCodePoint(cp) : "";
+      }
+      // `\cx`: the control character (`\c@` NUL ... `\c_` 0x1f), as bash.
+      if (ctl !== undefined) return String.fromCharCode(ctl.charCodeAt(0) & 0x1f);
       if (oct !== undefined) return String.fromCharCode(parseInt(oct, 8) & 0xff);
       return SIMPLE_ESCAPES[ch] ?? "\\" + ch;
     },
@@ -70,15 +83,21 @@ export function decodeAnsiC(cmd) {
 
 /**
  * Drop expansions that are empty in an agent's shell, so they cannot split a
- * token: `$()`, empty backticks, `$@`/`$*` (no positional parameters), and
- * `$""` (a locale string). `.e$()nv` runs as `.env`.
+ * token: `$()`, empty backticks, `$@`/`$*` and `$1`…`$9`/`${N}` (Pi runs
+ * `bash -c` with no positional parameters), and `$""` (a locale string).
+ * `.e$()nv` and `.e$1nv` run as `.env`. `$0` is the shell's name, not empty.
  */
 export function stripEmptyExpansions(cmd) {
   return cmd
     .replace(/\$\(\s*\)|`\s*`/g, "")
     .replace(/\$\{?[@*]\}?/g, "")
+    .replace(/\$\{[1-9][0-9]*\}|\$[1-9]/g, "")
     .replace(/\$(?="")/g, "");
 }
+
+// Where an unquoted `#` starts a comment: at the start of a word.
+const COMMENT_BEFORE = /[\s;&|()]/;
+const startsComment = (src, i) => src[i] === "#" && (i === 0 || COMMENT_BEFORE.test(src[i - 1]));
 
 // Stand-in for a glob character the shell treats literally (quoted/escaped).
 const GLOB_MASK = "\x01";
@@ -105,6 +124,13 @@ export function dequote(cmd, { masked = false } = {}) {
       else if (c === "\\" && i + 1 < cmd.length && '"\\$`'.includes(cmd[i + 1])) {
         out += cmd[++i];
       } else out += lit(c);
+    } else if (startsComment(cmd, i)) {
+      // A comment runs nothing, but its quotes must not pair with the next
+      // lines' (`true # it's` would swallow them): copied as it is.
+      const end = cmd.indexOf("\n", i);
+      const stop = end < 0 ? cmd.length : end;
+      out += lit(cmd.slice(i, stop)); // its globs expand nothing
+      i = stop - 1;
     } else if (c === "'" || c === '"') {
       quote = c;
     } else if (c === "\\" && i + 1 < cmd.length) {
@@ -205,8 +231,44 @@ const maskOps = (s) => s.replace(/[;|&()`{}<>\n]/g, OP_MASK);
 // A quoted span that holds a blank or an operator is one argument, never a
 // command name: it is dropped from the literal form.
 const PHRASE = /[\s\x02]/;
-const HEREDOC_RE = /<<(-?)[ \t]*(?:'([^'\n]+)'|"([^"\n]+)"|\\([\w.-]+))/y;
 const ANSI_C_AT = new RegExp(ANSI_C_RE.source, "sy");
+const WORD_BREAK = /[\s;&|<>()]/;
+
+/**
+ * The here-doc operator at `src[i]` (`<<`, not `<<<`) when its delimiter is
+ * quoted in any part (`<<'EOF'`, `<<"E"OF`, `<<\EOF`, `<<'EOF'X`): bash
+ * reads the body literally and ends it at the whole word, quotes removed.
+ * Returns `{ strip, word, end }` (`end` just past the word), or undefined
+ * for an unquoted delimiter, whose body stays live.
+ */
+function quotedHeredoc(src, i) {
+  let j = i + 2;
+  const strip = src[j] === "-";
+  if (strip) j++;
+  while (src[j] === " " || src[j] === "\t") j++;
+  const start = j;
+  let quoted = false;
+  while (j < src.length && !WORD_BREAK.test(src[j])) {
+    const c = src[j];
+    if (c === "'" || c === '"' || (c === "$" && src[j + 1] === "'")) {
+      quoted = true;
+      const q = c === "$" ? "'" : c;
+      let k = c === "$" ? j + 2 : j + 1;
+      for (; k < src.length && src[k] !== q; k++) {
+        if (src[k] === "\\" && (q === '"' || c === "$")) k++;
+      }
+      if (k >= src.length) return undefined; // unterminated: bash would not run it
+      j = k + 1;
+    } else if (c === "\\") {
+      quoted = true;
+      j += 2;
+    } else {
+      j++;
+    }
+  }
+  if (!quoted || j === start) return undefined;
+  return { strip, word: dequote(decodeAnsiC(src.slice(start, j))), end: Math.min(j, src.length) };
+}
 
 /**
  * The command as the shell splits it into commands and words, for rules about
@@ -261,6 +323,13 @@ export function literalForm(cmd) {
       if (next !== "\n") out += maskOps(next);
       continue;
     }
+    if (startsComment(src, i)) {
+      // A comment runs nothing; dropped up to its newline, so a quote or a
+      // `<<'X'` in it cannot mask the lines bash runs next.
+      const end = src.indexOf("\n", i);
+      i = (end < 0 ? src.length : end) - 1;
+      continue;
+    }
     if (c === "'" || c === '"') {
       open(c === "'" ? "s" : "d");
       continue;
@@ -281,13 +350,11 @@ export function literalForm(cmd) {
     } else if (c === "(") stack.push("p");
     else if (c === ")" && ctx === "p") stack.pop();
     if (c === "<" && src[i + 1] === "<" && src[i + 2] !== "<") {
-      HEREDOC_RE.lastIndex = i;
-      const hit = HEREDOC_RE.exec(src);
+      const hit = quotedHeredoc(src, i);
       if (hit) {
-        const word = hit[2] ?? hit[3] ?? hit[4];
-        heredocs.push({ strip: hit[1] === "-", word });
-        out += `<<${hit[1]}${OP_MASK}`;
-        i += hit[0].length - 1;
+        heredocs.push({ strip: hit.strip, word: hit.word });
+        out += `<<${hit.strip ? "-" : ""}${OP_MASK}`;
+        i = hit.end - 1;
         continue;
       }
     }
@@ -309,5 +376,6 @@ export function literalForm(cmd) {
     }
   }
   // An unterminated quote: the shell would not run it; keep what was read.
-  return expandBraces(out);
+  // Dropped comments leave blank lines: collapsed like compactBlanks does.
+  return expandBraces(out.replace(BLANK_LINES, "\n"));
 }

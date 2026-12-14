@@ -124,16 +124,29 @@ RUN_KEEP=(/run/.containerenv /run/.toolboxenv /run/.toolbxenv)
 
 # Agent-dir and home paths a read-write mount (or the project) may never be:
 # what the user's shell or desktop run outside the sandbox...
+# Usage: persistence_fixed SRC [dir]. With `dir` the caller makes a missing
+# SRC a directory (a toolchain home cargo has not created yet): it is then a
+# startup file only when it bears one of their names.
 persistence_fixed() {
-    local src="$1" p
+    local src="$1" as_dir="${2:-}" p name
     for p in "$HOME_REAL/.local/bin" "$HOME_REAL/.local/share/applications" \
         "$HOME_REAL/.local/share/systemd" "$HOME_REAL/.local/share/flatpak" \
-        "$HOME_REAL/.config" "$HOME_REAL/.ssh" "$HOME_REAL/bin"; do
+        "$HOME_REAL/.config" "$HOME_REAL/.ssh" "$HOME_REAL/bin" \
+        ${HOST_HOME_REAL:+"$HOST_HOME_REAL/bin"}; do
         within "$src" "$p" || within "$p" "$src" && return 0
     done
-    [ "$(dirname "$src")" = "$HOME_REAL" ] && [[ "${src##*/}" == .* ]] && [ ! -d "$src" ] &&
-        return 0 # ~/.bashrc, ~/.profile, ~/.zshenv, ...
-    return 1
+    name="${src##*/}"
+    [ "$(dirname "$src")" = "$HOME_REAL" ] && [[ "$name" == .* ]] || return 1
+    [ -d "$src" ] && return 1
+    if [ "$as_dir" = dir ] && [ ! -e "$src" ] && [ ! -L "$src" ]; then
+        case "$name" in
+        .bash* | .profile | .zsh* | .zprofile | .zlog* | .login | .logout | .cshrc | .tcshrc | \
+            .kshrc | .mkshrc | .inputrc | .xprofile | .xinitrc | .xsession* | .Xresources | \
+            .Xdefaults | .pam_environment | .gitconfig | .npmrc | .netrc) return 0 ;;
+        *) return 1 ;;
+        esac
+    fi
+    return 0 # ~/.bashrc, ~/.profile, ~/.zshenv, ...
 }
 # ...and what its PATH runs. A toolchain home (mount.tool) is the one
 # read-write mount that may hold a PATH directory: the guard asks before a
@@ -159,14 +172,24 @@ protected_source() {
     for p in / "$HOME_REAL" "$HOST_HOME_REAL" "$AGENT_REAL" "$(dirname "$AGENT_REAL")"; do
         [ -n "$p" ] && within "$p" "$src" && return 0 # $src is $p or an ancestor
     done
+    # Credential stores and the guard's own files: neither they, anything
+    # inside them, nor a directory that holds them (~/.local/share would
+    # bring the keyrings back).
     for p in "$HOME_REAL/.ssh" "$HOME_REAL/.gnupg" "$HOME_REAL/.pi" "$HOME_REAL/.claude" \
         "$HOME_REAL/.claude.json" "$HOME_REAL/.config" "$HOME_REAL/.local/share/pi-guard" \
-        "$HOME_REAL/.local/share/keyrings" "$HOME_REAL/.keychain" "$HOME_REAL/.composio" \
+        "$HOME_REAL/.local/share/keyrings" "$HOME_REAL/.local/share/containers" \
+        "$HOME_REAL/.keychain" "$HOME_REAL/.composio" \
         "$HOME_REAL/.docker" "$HOME_REAL/.aws" "$HOME_REAL/.kube" "$HOME_REAL/.npmrc" \
         "$HOME_REAL/.git-credentials" "$HOME_REAL/.netrc" "$HOME_REAL/.password-store" \
-        "$(canonical "$CONFIG_DIR")" "$(canonical "$DATA_DIR")" \
+        "$(canonical "$CONFIG_DIR")" "$(canonical "$DATA_DIR")" "$AGENT_REAL" "$(canonical "$SYSTEM_DIR")" \
         /run/host /run/user /run/dbus /proc /sys /dev; do
-        within "$src" "$p" && return 0
+        within "$src" "$p" || within "$p" "$src" && return 0
+    done
+    # What the sandbox always hides, or a directory that holds it
+    # (mount.ro=/run would bring /run/host back, /var/log the journal). A
+    # directory inside one (a project under /tmp) stays possible.
+    for p in "${HIDDEN_ALWAYS[@]}"; do
+        within "$p" "$src" && return 0
     done
     if [ -n "$HOST_HOME_REAL" ] && [[ "$src" == "$HOST_HOME_REAL/."* ]]; then
         return 0 # the host's dot-directories (credentials, browser profiles)
@@ -259,16 +282,43 @@ bool_setting() {
     esac
 }
 
+# setting.path without empty elements, which would put the current directory
+# (the project) on PATH, for the session and for the launcher's own lookups.
+# Usage: clean_path_setting <where> <value>
+clean_path_setting() {
+    local where="$1" part out=""
+    local -a parts=()
+    IFS=: read -r -a parts <<<"$2"
+    for part in "${parts[@]}"; do
+        [ -n "$part" ] || continue
+        [[ "$(expand_tilde "$part")" == /* ]] ||
+            die "$E_CONFIG" "$where: setting.path entries must be absolute or start with ~/ ('$part')"
+        out="${out:+$out:}$part"
+    done
+    [ -n "$out" ] || die "$E_CONFIG" "$where: setting.path is empty"
+    printf '%s' "$out"
+}
+
+# Leading and trailing blanks of $1 removed.
+trim() {
+    local s="$1"
+    s="${s#"${s%%[![:space:]]*}"}"
+    printf '%s' "${s%"${s##*[![:space:]]}"}"
+}
+
 # Usage: load_config_file <file>
 load_config_file() {
-    local file="$1" key value lineno=0 where
+    local file="$1" line key value lineno=0 where
     [ -f "$file" ] || return 0
-    while IFS='=' read -r key value || [ -n "$key" ]; do
+    while IFS= read -r line || [ -n "$line" ]; do
         lineno=$((lineno + 1))
         where="$file:$lineno"
-        key="${key#"${key%%[![:space:]]*}"}"
-        key="${key%"${key##*[![:space:]]}"}"
-        value="${value%$'\r'}"
+        line="${line%$'\r'}"
+        # Split at the first `=` (a value may hold more of them), blanks
+        # around key and value dropped: `hide = /data ` hides /data.
+        key=$(trim "${line%%=*}")
+        value=""
+        [[ "$line" == *=* ]] && value=$(trim "${line#*=}")
         case "$key" in
         "" | "#"*) continue ;;
         setting.security_policy)
@@ -288,7 +338,7 @@ load_config_file() {
             esac
             ;;
         setting.env_file) ENV_FILE=$(expand_tilde "$value") ;;
-        setting.path) SANDBOX_PATH="$value" ;;
+        setting.path) SANDBOX_PATH=$(clean_path_setting "$where" "$value") ;;
         env.pass) ENV_PASS+=("$value") ;;
         mount.ro) MOUNT_RO+=("$value") ;;
         mount.rw) MOUNT_RW+=("$value") ;;
@@ -404,7 +454,7 @@ parse_args() {
             ;;
         --policy=*) POLICY_OVERRIDE="${1#--policy=}" ;;
         --help-guarded)
-            sed -n '4,17p' "$0" | sed 's/^# \{0,1\}//'
+            sed -n '4,21p' "$0" | sed 's/^# \{0,1\}//'
             exit 0
             ;;
         *) break ;;
@@ -453,7 +503,13 @@ lock_check() {
 node_clean() { env -u NODE_OPTIONS -u NODE_PATH -u NODE_REPL_EXTERNAL_MODULE node "$@"; }
 
 preflight() {
-    command -v bwrap >/dev/null 2>&1 || die "$E_GUARD" "bubblewrap (bwrap) not found"
+    # Absolute paths, looked up once: after launch_env the PATH is the
+    # session's, and the launcher must never run a bwrap or timeout found in
+    # the project.
+    BWRAP_BIN=$(command -v bwrap 2>/dev/null) || BWRAP_BIN=""
+    [[ "$BWRAP_BIN" == /* ]] || die "$E_GUARD" "bubblewrap (bwrap) not found"
+    TIMEOUT_BIN=$(command -v timeout 2>/dev/null) || TIMEOUT_BIN=""
+    [[ "$TIMEOUT_BIN" == /* ]] || die "$E_GUARD" "timeout (coreutils) not found"
     command -v node >/dev/null 2>&1 || die "$E_GUARD" "node not found"
     [ -d "$GUARD_SRC" ] || die "$E_GUARD" "guard not installed at $GUARD_SRC (run install.sh)"
     [ -f "$MANIFEST" ] || die "$E_GUARD" "install manifest missing: $MANIFEST"
@@ -478,9 +534,12 @@ preflight() {
         node_clean "$GUARD_SRC/selftest.mjs"; then
         die "$E_GUARD" "the security guard failed its self-test"
     fi
-    local site_home
-    site_home=$(PI_DOCKERIZED_TEST="" node_clean "$GUARD_SRC/selftest.mjs" --site |
-        node_clean -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>console.log(JSON.parse(s).agentHome))')
+    local site_json site_home
+    site_json=$(PI_DOCKERIZED_TEST="" node_clean "$GUARD_SRC/selftest.mjs" --site 2>&1) ||
+        die "$E_GUARD" "the guard cannot read its site.json: ${site_json##*$'\n'}"
+    site_home=$(printf '%s' "$site_json" |
+        node_clean -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>console.log(JSON.parse(s).agentHome))' 2>/dev/null) ||
+        die "$E_GUARD" "the guard's site.json report is not JSON; reinstall it"
     [ "$(canonical "$site_home")" = "$HOME_REAL" ] ||
         die "$E_GUARD" "the guard's site.json names $site_home, not this home; reinstall it"
 
@@ -517,11 +576,12 @@ preflight() {
 }
 
 # Runtime state Pi writes; seeded so every bind has a source (as state.sh).
-seed_state() {
+# A subshell, so its umask stays here and the session keeps the user's.
+seed_state() (
     umask 077
     mkdir -p "$AGENT_DIR/sessions"
     local f
-    for f in auth.json mcp-auth.json trust.json; do
+    for f in auth.json mcp-auth.json trust.json models-store.json; do
         [ -s "$AGENT_DIR/$f" ] || printf '{}\n' >"$AGENT_DIR/$f"
     done
     for f in mcp.log audit.log; do
@@ -529,7 +589,11 @@ seed_state() {
     done
     [ -d "$HOME/.npm" ] || mkdir -p "$HOME/.npm"
     [ -d "$HOME/.cache" ] || mkdir -p "$HOME/.cache"
-}
+    # The launcher's own state (e2e stamp, git marks): made before the mounts
+    # are built, so add_home_mounts finds it and keeps it out of the rw ~/.cache.
+    mkdir -p "$STATE_DIR"
+    chmod 700 "$STATE_DIR"
+)
 
 # --- project -------------------------------------------------------------------
 resolve_project() {
@@ -629,13 +693,16 @@ add_agent_binds() {
 
 # --- bwrap arguments -----------------------------------------------------------
 BWRAP=()
+# Set by preflight (absolute); the defaults serve sourced callers.
+BWRAP_BIN=bwrap
+TIMEOUT_BIN=timeout
 
 ro_bind() { BWRAP+=(--ro-bind "$1" "$1"); }
 
 # bubblewrap 0.10+ and a kernel that allows overlayfs in a user namespace;
 # otherwise agent.tmp entries stay plain read-only binds.
 overlay_works() {
-    bwrap --ro-bind / / --overlay-src "$1" --tmp-overlay "$1" true >/dev/null 2>&1
+    "$BWRAP_BIN" --ro-bind / / --overlay-src "$1" --tmp-overlay "$1" true >/dev/null 2>&1
 }
 rw_bind() { BWRAP+=(--bind "$1" "$1"); }
 
@@ -663,16 +730,41 @@ add_git_readonly() {
     done < <(find "$PROJECT" -maxdepth "$GIT_SCAN_DEPTH" -name node_modules -prune -o \
         -name .git -prune -print0 -o -name .gitmodules -print0 2>/dev/null)
     [ "${#sources[@]}" -gt 0 ] || return 0
-    local src
+    # The project's own metadata first and outside the cap: file names that
+    # sort before ".git" (a cloned repo with 64 `!N/.gitmodules`) must not
+    # push it past GIT_MOUNT_MAX. Then the other repositories' .git, then the
+    # .gitmodules files.
+    local src top_git="$PROJECT/.git" top_dir=""
+    local -a nested_git=() modules=()
+    if [ -f "$top_git" ] && [ ! -L "$top_git" ]; then
+        IFS= read -r line 2>/dev/null <"$top_git" || true
+        if [[ "$line" == "gitdir: "* ]]; then
+            target="${line#gitdir: }"
+            [[ "$target" == /* ]] || target="$PROJECT/$target"
+            top_dir=$(canonical "$target")
+        fi
+    fi
     while IFS= read -r -d '' src; do
-        if [ "$GIT_RO_COUNT" -ge "$GIT_MOUNT_MAX" ]; then
-            warn "more than $GIT_MOUNT_MAX git entries; the rest stay writable (reported at exit)"
+        if [ "$src" = "$top_git" ] || [ "$src" = "$PROJECT/.gitmodules" ] || [ "$src" = "$top_dir" ]; then
+            ro_bind "$src"
+            GIT_RO_COUNT=$((GIT_RO_COUNT + 1))
+        elif [ "${src##*/}" = .gitmodules ]; then
+            modules+=("$src")
+        else
+            nested_git+=("$src")
+        fi
+    done < <(printf '%s\0' "${sources[@]}" | LC_ALL=C sort -z -u)
+    add_worktree_common
+    local bound=0
+    for src in "${nested_git[@]}" "${modules[@]}"; do
+        if [ "$bound" -ge "$GIT_MOUNT_MAX" ]; then
+            warn "more than $GIT_MOUNT_MAX nested git entries; the rest stay writable (reported at exit)"
             break
         fi
         ro_bind "$src"
+        bound=$((bound + 1))
         GIT_RO_COUNT=$((GIT_RO_COUNT + 1))
-    done < <(printf '%s\0' "${sources[@]}" | LC_ALL=C sort -z -u)
-    add_worktree_common
+    done
 }
 
 # A linked worktree's main repository (outside the project): read-only, and
@@ -712,7 +804,7 @@ add_home_mounts() {
     for src in "${TOOL_HOMES[@]}"; do
         src=$(canonical "$(expand_tilde "$src")")
         protected_source "$src" && die "$E_CONFIG" "mount.tool '$src' is a protected location"
-        persistence_fixed "$src" &&
+        persistence_fixed "$src" dir &&
             die "$E_CONFIG" "mount.tool '$src': the shell or desktop run what is there"
         # One its tool has not made yet (cargo before its first download):
         # made here, so the session writes to the toolbox and not to a tmpfs.
@@ -731,7 +823,10 @@ add_home_mounts() {
     done
     for i in "${!MOUNT_RO[@]}"; do
         src=$(expand_tilde "${MOUNT_RO[$i]}")
-        [ -e "$src" ] || continue
+        if [ ! -e "$src" ]; then
+            [ "$i" -lt "$DEFAULT_RO_COUNT" ] || warn "mount.ro '${MOUNT_RO[$i]}' does not exist: not mounted"
+            continue
+        fi
         src=$(canonical "$src")
         if protected_source "$src"; then
             [ "$i" -lt "$DEFAULT_RO_COUNT" ] ||
@@ -743,7 +838,10 @@ add_home_mounts() {
     done
     for i in "${!MOUNT_RW[@]}"; do
         src=$(expand_tilde "${MOUNT_RW[$i]}")
-        [ -e "$src" ] || continue
+        if [ ! -e "$src" ]; then
+            [ "$i" -lt "$DEFAULT_RW_COUNT" ] || warn "mount.rw '${MOUNT_RW[$i]}' does not exist: not mounted"
+            continue
+        fi
         src=$(canonical "$src")
         if protected_source "$src"; then
             [ "$i" -lt "$DEFAULT_RW_COUNT" ] ||
@@ -797,6 +895,32 @@ add_home_mounts() {
     done < <(printf '%s\0' "${!MOUNT_MODE[@]}" | LC_ALL=C sort -z)
 }
 
+# The project is bound after every mount and every `hide`: a hidden directory
+# or a read-only mount inside it would come back writable. Emitted again on
+# top of it, parent before child.
+reapply_inside_project() {
+    local p mode
+    local -A inside=()
+    for p in "${!MOUNT_MODE[@]}"; do
+        [ "$p" != "$PROJECT" ] && within "$p" "$PROJECT" && inside[$p]="${MOUNT_MODE[$p]}"
+    done
+    for p in "${HIDE[@]}"; do
+        p=$(canonical "$(expand_tilde "$p")")
+        [ -d "$p" ] && [ "$p" != "$PROJECT" ] && within "$p" "$PROJECT" && inside[$p]=hide
+    done
+    [ "${#inside[@]}" -gt 0 ] || return 0
+    while IFS= read -r -d '' p; do
+        mode="${inside[$p]}"
+        case "$mode" in
+        ro) ro_bind "$p" ;;
+        rw) rw_bind "$p" ;;
+        hide) BWRAP+=(--tmpfs "$p") ;;
+        empty) BWRAP+=(--tmpfs "$p" --remount-ro "$p") ;;
+        mask) BWRAP+=(--ro-bind /dev/null "$p") ;;
+        esac
+    done < <(printf '%s\0' "${!inside[@]}" | LC_ALL=C sort -z)
+}
+
 # The mode of the innermost home mount that holds $1 (ro, rw, hide, ...);
 # fails when none does.
 mounted_mode() {
@@ -844,6 +968,9 @@ build_bwrap_args() {
     local -a hidden=("${HIDDEN_ALWAYS[@]}")
     [ -n "$HOST_HOME_REAL" ] && hidden+=("$HOST_HOME_REAL")
     hidden+=("$HOME_REAL" "${HIDE[@]}")
+    for p in "${HIDE[@]}"; do
+        [ -d "$(canonical "$(expand_tilde "$p")")" ] || warn "hide '$p' is not a directory: nothing hidden"
+    done
     HIDDEN_DIRS=()
     for p in "${hidden[@]}"; do
         p=$(canonical "$(expand_tilde "$p")")
@@ -956,8 +1083,10 @@ build_bwrap_args() {
         ALLOW_FILE="$CONFIG_DIR/allow.json"
     fi
 
-    # The project, then its git metadata read-only on top.
+    # The project, what the mounts and `hide` say about the paths inside it
+    # (the project bind would undo them), then its git metadata read-only.
     rw_bind "$PROJECT"
+    reapply_inside_project
     add_git_readonly
     BWRAP+=(--chdir "$PROJECT")
 }
@@ -1099,6 +1228,7 @@ launch_env() {
     local -A keep=()
     IFS=: read -r -a parts <<<"$SANDBOX_PATH"
     for part in "${parts[@]}" "$AGENT_REAL/bin"; do
+        [ -n "$part" ] || continue # an empty element is the current directory
         path_out="${path_out:+$path_out:}$(expand_tilde "$part")"
     done
     for name in "${PASS_NAMES[@]}"; do
@@ -1149,6 +1279,19 @@ launch_env() {
     if [ "$GIT_HARDENING" = true ]; then export PI_DOCKERIZED_GIT_HARDENING=1; else export PI_DOCKERIZED_GIT_HARDENING=0; fi
     [ -n "${ALLOW_FILE:-}" ] && export PI_DOCKERIZED_ALLOW_FILE="$ALLOW_FILE"
     return 0
+}
+
+# exec "$@" with exactly the variables launch_env exported. Bash cannot unset
+# what it cannot name (exported functions, BASH_FUNC_x%%, or `odd.name=`
+# entries of the calling environment), so the environment is rebuilt with
+# env -i from the names bash lists.
+exec_clean() {
+    local name
+    local -a vars=()
+    while IFS= read -r name; do
+        vars+=("$name=${!name}")
+    done < <(compgen -e)
+    exec /usr/bin/env -i "${vars[@]}" "$@"
 }
 
 # --- post-session git check ----------------------------------------------------
@@ -1247,7 +1390,7 @@ e2e_run() {
         if [ "$MODE" = check ]; then launch_env; else launch_env 2>/dev/null; fi
         # The canaries go to a scratch log, never the session's audit.log.
         export PI_DOCKERIZED_AUDIT_FILE="$SCRATCH_DIR/.e2e-audit.log"
-        exec timeout 120 bwrap "${BWRAP[@]}" -- "$node_bin" \
+        exec_clean "$TIMEOUT_BIN" 120 "$BWRAP_BIN" "${BWRAP[@]}" -- "$node_bin" \
             "$AGENT_REAL/extensions/pi-security-guard/e2e-check.mjs" \
             --expect-version "$version" --audit "$AGENT_REAL/audit.log" </dev/null 2>&1
     ) || status=$?
@@ -1348,7 +1491,7 @@ main() {
         exec 9< <(printf '%s' "$GITCONFIG_DATA")
         if [ -n "$GPG_PUBKEY_B64" ]; then exec 8< <(base64 -d <<<"$GPG_PUBKEY_B64"); fi
         launch_env
-        exec bwrap "${BWRAP[@]}" -- "${cmd[@]}"
+        exec_clean "$BWRAP_BIN" "${BWRAP[@]}" -- "${cmd[@]}"
     ) || status=$?
     trap - INT
     git_watch_report

@@ -36,7 +36,11 @@ if [ "$(id -u)" != 0 ]; then
 fi
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 
-# Nothing but regular files and directories, and only the expected layout.
+# Nothing but regular files and directories, and only the expected layout:
+# the files above at their place, the guard's own *.ts/*.mjs/*.json at the
+# top of guard/, its vendored policies in guard/policies/, and stage.sha256
+# (written by install.sh) or manifest.sha256. Every other file or directory,
+# at any depth, is refused.
 check_tree() {
     local root="$1" odd rel
     odd=$(find "$root" -mindepth 1 \( ! -type f ! -type d \) -print -quit)
@@ -44,10 +48,34 @@ check_tree() {
     for rel in "${REQUIRED[@]}"; do
         [ -f "$root/$rel" ] || die "missing in the stage: $rel"
     done
-    odd=$(cd "$root" && find . -mindepth 1 -type f ! -path './guard/*' ! -path './bin/pi-guarded' \
-        ! -name system.conf ! -name AGENTS.md ! -name ext-agent.mjs ! -name settings.base.json \
-        ! -name manifest.sha256 -printf '%P\n' | head -1)
+    odd=$(cd "$root" && find . -mindepth 1 -type d ! -path ./bin ! -path ./guard ! -path ./guard/policies \
+        -printf '%P\n' | head -1)
+    [ -z "$odd" ] || die "unexpected directory in the stage: $odd"
+    odd=$(cd "$root" && find . -mindepth 1 -type f \
+        ! -path ./system.conf ! -path ./AGENTS.md ! -path ./ext-agent.mjs ! -path ./settings.base.json \
+        ! -path ./manifest.sha256 ! -path ./stage.sha256 ! -path ./bin/pi-guarded \
+        ! -regex '\./guard/[A-Za-z0-9_-]+\.\(ts\|mjs\|json\)' \
+        ! -path ./guard/policies/unsafe-tool-patterns.json \
+        ! -path ./guard/policies/prompt-injection-patterns.json \
+        ! -path ./guard/policies/allow-patterns.json ! -path ./guard/policies/VERSION \
+        -printf '%P\n' | head -1)
     [ -z "$odd" ] || die "unexpected file in the stage: $odd"
+    return 0
+}
+
+# The copy holds exactly the files stage.sha256 lists, with those contents.
+# A stage directory swapped for a link while cp runs makes cp copy files the
+# user cannot read; their contents are unknown to whoever wrote the list, so
+# they fail here instead of being installed world-readable.
+check_digests() {
+    local root="$1" listed present
+    [ -f "$root/stage.sha256" ] || die "missing in the stage: stage.sha256"
+    listed=$(cut -c67- "$root/stage.sha256" | LC_ALL=C sort)
+    present=$(cd "$root" && find . -type f ! -path ./stage.sha256 ! -path ./manifest.sha256 -printf '%P\n' |
+        LC_ALL=C sort)
+    [ -n "$listed" ] && [ "$listed" = "$present" ] || die "the stage does not hold the files stage.sha256 lists"
+    (cd "$root" && sha256sum --strict --quiet -c stage.sha256 >/dev/null 2>&1) ||
+        die "a stage file does not match stage.sha256"
     return 0
 }
 
@@ -70,6 +98,8 @@ install_tree() {
     cp -R --no-preserve=all "$stage"/. "$new"/
     rm -f "$new/manifest.sha256"
     check_tree "$new"
+    check_digests "$new"
+    rm -f "$new/stage.sha256"
     [ "$TEST_MODE" = true ] || chown -R root:root "$new"
     find "$new" -type d -exec chmod 0755 {} +
     find "$new" -type f -exec chmod 0644 {} +
@@ -80,13 +110,21 @@ install_tree() {
     # no such thing: the files are root's and 0644/0755).
     [ "$TEST_MODE" = true ] && chmod -R a-w "$new"
 
-    if [ -e "$SYSTEM_DIR" ]; then
+    # One atomic exchange when mv has it (coreutils 9.5+): there is never a
+    # moment without /opt/pi-guard. $new then holds the old tree, which the
+    # EXIT trap removes. Older coreutils: two renames, as before.
+    if [ -d "$SYSTEM_DIR" ] && [ ! -L "$SYSTEM_DIR" ] && mv --exchange -T "$new" "$SYSTEM_DIR" 2>/dev/null; then
+        remove_tree "$new"
+        trap - EXIT
+    else
+        if [ -e "$SYSTEM_DIR" ] || [ -L "$SYSTEM_DIR" ]; then
+            remove_tree "$SYSTEM_DIR.old"
+            mv -T "$SYSTEM_DIR" "$SYSTEM_DIR.old"
+        fi
+        mv -T "$new" "$SYSTEM_DIR"
+        trap - EXIT
         remove_tree "$SYSTEM_DIR.old"
-        mv "$SYSTEM_DIR" "$SYSTEM_DIR.old"
     fi
-    mv "$new" "$SYSTEM_DIR"
-    trap - EXIT
-    remove_tree "$SYSTEM_DIR.old"
     info "installed $SYSTEM_DIR ($(wc -l <"$SYSTEM_DIR/manifest.sha256") files, root-owned)"
 }
 

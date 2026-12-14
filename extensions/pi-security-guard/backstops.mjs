@@ -8,6 +8,7 @@
 // optional site.json once, at load).
 
 import { SITE } from "./site.mjs";
+import { expandBraces } from "./shell.mjs";
 import {
   CODE_EXTENSIONS,
   DOTENV_TEMPLATES,
@@ -30,13 +31,14 @@ const LEAK_VERB =
   "hexdump|base64|base32|cp|mv|install|scp|rsync|tar|zip|gzip|bzip2|xz|curl|wget|" +
   "nc|ncat|socat|telnet|python[0-9.]*|node|deno|bun|perl|ruby|php|" +
   "sort|nl|rev|tr|split|comm|join|paste|pr|fmt|expand|unexpand|fold|csplit|" +
-  "diff|cmp|xargs|dd";
+  "diff|cmp|xargs|dd|bat|batcat|zcat|zless|zmore|uniq|iconv|column|jq|yq|gojq";
 
 // The subset that prints or copies a file whole (a bare `*key` word after
 // `grep` is a search term far more often than a file).
 const READ_VERB =
   "cat|tac|less|more|head|tail|cp|mv|install|scp|rsync|tar|zip|gzip|bzip2|xz|" +
-  "base64|base32|xxd|od|hexdump|strings|dd|python[0-9.]*|node|deno|bun|perl|ruby|php";
+  "base64|base32|xxd|od|hexdump|strings|dd|python[0-9.]*|node|deno|bun|perl|ruby|php|" +
+  "bat|batcat|zcat|zless|zmore";
 
 // A dotenv file by any name (`.env`, `.env.local`, `x/.env.production`), but
 // not its templates (`.env.example`, `.env.sample`, ...) nor direnv's `.envrc`.
@@ -111,8 +113,9 @@ const verb = (re) => (VERB_RULES.set(re, re), re);
 // shell keywords a command follows (`if x; then y`), a `case` arm, the
 // options of `env`/`xargs` and what `find -exec` runs. `command -v name`
 // only asks whether a program exists.
+// `coproc cmd` and `exec -a NAME cmd` start `cmd` too.
 const PROGRAM_START =
-  "(?:^|[;|&(`\\n{)]\\s*|\\s-(?:exec|execdir|ok|okdir)\\s)\\s*(?:(?:(?:env|xargs|time|exec)(?:\\s+-\\S+)*|command(?:\\s+-p)?|nohup|if|then|else|elif|do|while|until|!|(?:ba|z|da)?sh\\s+-c|[A-Za-z_]\\w*=\\S*)\\s+)*";
+  "(?:^|[;|&(`\\n{)]\\s*|\\s-(?:exec|execdir|ok|okdir)\\s)\\s*(?:(?:(?:env|xargs|time)(?:\\s+-\\S+)*|exec(?:\\s+-[cl]+|\\s+-a\\s+\\S+)*|command(?:\\s+-p)?|nohup|coproc|if|then|else|elif|do|while|until|!|(?:ba|z|da)?sh\\s+-c|[A-Za-z_]\\w*=\\S*)\\s+)*";
 
 // A rule about running one of `names` (a regex alternation). Where nothing
 // reparses text, only a command the shell starts counts: `grep -rn shutdown
@@ -152,17 +155,21 @@ const target = (re) => (TARGET_RULES.add(re), re);
 // `o.key` is a property and `d['api_key']` a dictionary key.
 // The privilege tools are not listed: as a command they are refused outright
 // (program rules below), as an argument (`grep -rn doas docs/`) they are a word.
+// `trap '…' EXIT` runs its quoted argument as a command line later.
 const SHELL_REPARSER_WORDS =
-  "(?:r?ba|da|z|k|mk|tc|c)?sh|fish|nu|pwsh|xonsh|tclsh|eval|source|watch|ssh|" +
+  "(?:r?ba|da|z|k|mk|tc|c|a)?sh|ksh93|fish|nu|pwsh|xonsh|tclsh|eval|source|trap|watch|ssh|" +
   "xargs|parallel|tmux|screen|script|flock|runuser|busybox|expect|" +
   "strace|ltrace|chroot|unshare|ionice|taskset|chrt|setpriv|fakeroot|bwrap|firejail";
 const CODE_REPARSER_WORDS =
-  "python[0-9.]*|perl|ruby|node|nodejs|deno|bunx?|php|lua|luajit|[gmn]?awk|" +
-  "vim?|nvim|ex|view|emacs|gdb|sqlite3|psql|mysql|osascript";
+  "python[0-9.]*|perl|ruby|irb|node|nodejs|deno|bunx?|php|lua|luajit|[gmn]?awk|" +
+  "Rscript|R|vim?|nvim|ex|view|emacs|gdb|sqlite3|psql|mysql|osascript";
 const reparserWord = (names) =>
   `(?:^|[\\s;|&(\`{=!\\x02])(?:[\\w.-]*\\/)*(?:${names})(?=[\\s;|&)<>\\x02]|$)`;
+// `. file` (POSIX `source`) in command position only: `cd .` and `grep x .`
+// name the current directory.
 const REPARSER_SYNTAX =
-  `\\benv\\b[^\\n|;&]*\\s(?:-S|--split-string)\\b` +
+  `(?:^|[;|&(\`{\\n]|\\b(?:then|do|else|elif)\\s)\\s*\\.\\s+\\S` +
+  `|\\benv\\b[^\\n|;&]*\\s(?:-S|--split-string)\\b` +
   `|\\bgit\\b[^\\n|;&]*\\s-c\\s` +
   `|${COMMAND_START}${ENV_WRAPPERS}\\$` +
   `|\\$\\{?[\\w@*#?$!-][^\\s;|&]*\\s+-[a-zA-Z]*[ce]\\b`;
@@ -377,15 +384,76 @@ export function forkBomb(command) {
   return false;
 }
 
+// Names a glob over key files or `credentials` may expand to (`*_key`,
+// `deploy_ke?`, `credential?.json`, `config/*credentials.y?l`), probed with
+// the glob's own regex. Aimed only: the glob keeps literal text of the name
+// (a bigram), or has no `*` (`cat *` and `cat *.txt` stay ordinary).
+// [kind, suffix the name may end with, its distinctive text]
+const GLOB_KEY_SUFFIX_PROBES = [
+  ["named", "_key", "_key"],
+  ["named", "-key", "-key"],
+  ["named", "_priv", "_priv"],
+  ["bare", "key", "key"],
+];
+const GLOB_KEY_NAME_PROBES = ["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "id_eddsa"];
+const GLOB_CREDENTIAL_PROBES = ["", ".json", ".yml", ".yaml", ".toml", ".ini", ".txt", ".xml", ".csv", ".conf", ".cfg"].map(
+  (ext) => `credentials${ext}`,
+);
+
+/** What kind of secret file a glob word can expand to (see secretFileKind), else undefined. */
+export function globSecretKind(word) {
+  if (word.startsWith("-") && !word.includes("=")) return undefined;
+  const base = baseName(word.split(/[=@:,<>]/).pop());
+  // No file name is longer than NAME_MAX (255): longer words name none, and
+  // the probes below are quadratic in the length.
+  if (!GLOB_CHAR.test(base) || base.length > 255) return undefined;
+  const re = globComponentRe(base);
+  const runs = globLiterals(base);
+  const aimed = (core) => sharesBigram(runs, core) || !base.includes("*");
+  if (GLOB_CREDENTIAL_PROBES.some((name) => re.test(name)) && aimed("credentials")) return "named";
+  if (GLOB_KEY_NAME_PROBES.some((name) => re.test(name)) && aimed("id_rsa_dsa_ecdsa_ed25519")) return "named";
+  for (const [kind, suffix, core] of GLOB_KEY_SUFFIX_PROBES) {
+    if (globCanEndWith(base, re, suffix) && aimed(core)) return kind;
+  }
+  return undefined;
+}
+
+const secretKind = (word) => secretFileKind(word) ?? globSecretKind(word);
+
+/**
+ * The secret a content filter glob selects (the grep tool's `glob`, passed
+ * to `rg --glob`, which also overrides .gitignore): `.env*`, `**\/*.pem`,
+ * `*credentials*`, `*_key`, `id_*`. Else undefined.
+ */
+export function globReadsSecret(glob) {
+  if (typeof glob !== "string" || glob === "") return undefined;
+  for (const word of expandBraces(glob).split(/\s+/).filter(Boolean)) {
+    if (word.startsWith("!")) continue; // an exclusion selects nothing
+    const hit = globTargetsSecret(word) ?? (secretKind(word) ? word : undefined);
+    if (hit) return hit;
+  }
+  return undefined;
+}
+
 /**
  * The secret-file word a (de-obfuscated) command prints or copies, else
  * undefined. Split at `;`, `&`, `|` and newlines only: `cat "$(echo x_key)"`
  * keeps its verb. `only(word)` restricts which words are judged.
  */
 export function secretNameLeak(command, only = () => true) {
-  const lists = command
-    .split(/[;&|\n]+/)
-    .map((segment) => segment.trim().split(/\s+/).filter(Boolean).map(trimWord).filter(Boolean));
+  const rawLists = command.split(/[;&|\n]+/).map((segment) => segment.trim().split(/\s+/).filter(Boolean));
+  // An input redirection reads its file whatever the command (`< deploy_key
+  // cat`, `while read l; do …; done < id_rsa`).
+  for (const raw of rawLists) {
+    for (const [i, word] of raw.entries()) {
+      const attached = /^\d*<(?![<(])(.+)$/.exec(word);
+      const file = attached ? attached[1] : /^\d*<$/.test(raw[i - 1] ?? "") ? word : undefined;
+      if (file === undefined || !only(file)) continue;
+      const name = trimWord(file);
+      if (name && secretKind(name)) return name;
+    }
+  }
+  const lists = rawLists.map((segment) => segment.map(trimWord).filter(Boolean));
   const leakAfter = (list, from) => list.slice(from + 1).some((word) => LEAK_VERB_RE.test(baseName(word)));
   // `ls *.pem | xargs cat`, `echo deploy_key | parallel cat`: the names reach
   // the reader through the pipe, so every word of the command is judged.
@@ -410,7 +478,7 @@ export function secretNameLeak(command, only = () => true) {
       if (LEAK_VERB_RE.test(name)) leak = true;
       if (READ_VERB_RE.test(name)) read = true;
       if (!leak || i === pattern || !only(word)) continue;
-      const kind = secretFileKind(word);
+      const kind = secretKind(word);
       if (kind === "pem" || kind === "named" || (kind === "bare" && read)) return word;
     }
   }
@@ -790,6 +858,30 @@ export const AGENT_DIR_RE = new RegExp(
     `${AGENT_REF}${SEP}(?!${SAFE_ENTRY})|` +
     `${AGENT_REF}${SEP}[^\\s'"|;&<>]*\\/\\.\\.(?:\\/|${WORD_END})`,
 );
+
+// Path words as the kernel reads them, for the agent-dir rules: `//` is `/`,
+// `/./` and a trailing `/.` vanish, `x/..` goes back up, and the home
+// spellings the regexes do not list become `~`/`$HOME` (`~coder`,
+// `${HOME:-x}`, `${HOME%/}`). `grep -r sk- ~/.`, `cat /home//coder/...` and
+// `cat /home/x/../coder/...` then read like the plain forms.
+const PATH_END = "(?=\\/|[\\s'\"|;&)<>`]|$)";
+const DOT_SEGMENT = new RegExp(`\\/\\.${PATH_END}`, "g");
+const PARENT_SEGMENT = new RegExp(`\\/(?!\\.\\.${PATH_END})[^\\/\\s'"|;&<>()\`]+\\/\\.\\.${PATH_END}`, "g");
+const MAX_PATH_PASSES = 8;
+export function normalizePathWords(form) {
+  let out = form
+    .replace(/\$\{HOME[^}]*\}/g, "$HOME")
+    .replace(/(^|[\s'"=(])~[a-z_][\w.-]*(?=\/|[\s'"|;&)<>`]|$)/g, "$1~")
+    .replace(/\/{2,}/g, "/");
+  // Each removed segment leaves its `/` (so `/.` stays the root), and the
+  // doubled slashes that makes are collapsed again.
+  for (let pass = 0; pass < MAX_PATH_PASSES; pass++) {
+    const next = out.replace(DOT_SEGMENT, "/").replace(PARENT_SEGMENT, "/").replace(/\/{2,}/g, "/");
+    if (next === out) break;
+    out = next;
+  }
+  return out;
+}
 
 // Recursive readers aimed at the home or root directory reach the agent dir
 // too (`grep -r sk- ~`, `rg token /`, `cp -r ~ /tmp/pi/x`, `find ~ -exec`).

@@ -85,16 +85,35 @@ function urlInScope(url, scope) {
  * be (URLs and paths by the rules above, other values by equality or a
  * `scope/` prefix). Free text (queries, messages) is otherwise unconstrained.
  */
-// `evil.example/x` or `github.com`: a tool may well fetch a bare host.
+// `evil.example/x` or `github.com`: a tool may well fetch a bare host. A
+// single label counts with a port (`localhost:6379/`).
 const HOST_LIKE = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+(?::\d+)?(?:[/?#]\S*)?$/i;
+const HOST_PORT = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?:\d+(?:[/?#]\S*)?$/i;
 const EMBEDDED_URL = /[a-z][a-z0-9+.-]*:\/\/[^\s'"<>]*/gi;
+// Schemes a WHATWG URL parser reads without `//` (`http:evil.com/x`,
+// `https:\\evil.com`, `http:/x` all reach a host).
+const SPECIAL_SCHEME = /^(?:https?|wss?|ftp|file):/i;
+
+const parseSpecial = (value) => {
+  if (!SPECIAL_SCHEME.test(value) || /^[a-z][a-z0-9+.-]*:\/\//i.test(value)) return undefined;
+  try {
+    return new URL(value);
+  } catch {
+    return null; // looks like one, cannot be parsed: fail closed
+  }
+};
 
 /**
  * The URLs a value points at: itself (also schemeless, host-shaped) or, for
  * free text, every `scheme://` inside it. null when one cannot be parsed.
  */
 function valueUrls(value) {
-  const url = parseUrl(value) ?? (HOST_LIKE.test(value) ? parseUrl("https://" + value) : undefined);
+  const special = parseSpecial(value);
+  if (special === null) return null;
+  if (special) return [special];
+  const url =
+    parseUrl(value) ??
+    (HOST_LIKE.test(value) || HOST_PORT.test(value) ? parseUrl("https://" + value) : undefined);
   if (url) return [url];
   if (!value.includes("://")) return [];
   const urls = (value.match(EMBEDDED_URL) ?? []).map(parseUrl);

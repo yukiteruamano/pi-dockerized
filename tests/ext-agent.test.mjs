@@ -8,7 +8,19 @@
 // Usage: node tests/ext-agent.test.mjs
 
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -260,6 +272,50 @@ check("no leftover files in the seeded directory", !existsSync(join(root, "seed"
   writeFileSync(join(dir, "settings.json"), JSON.stringify(settings));
   const out = run(["missing", dir]);
   check("missing prints one source per line", out.status === 0 && out.stdout.trim().split("\n").length === 3, out.stdout);
+}
+
+// --- The CLI runs whatever path names it ------------------------------------------------
+// A copy under a directory with a space and non-ASCII letters, and the same
+// directory reached through a link (a home under /home -> /var/home): `check`
+// must still refuse bad settings instead of skipping main() and exiting 0.
+{
+  const odd = join(root, "dir with spaces ñ");
+  mkdirSync(odd, { recursive: true });
+  writeFileSync(join(odd, "ext-agent.mjs"), readFileSync(script));
+  writeFileSync(join(odd, "settings.base.json"), readFileSync(baseFile));
+  const link = join(root, "linked");
+  symlinkSync(odd, link);
+  const bad = join(root, "cli-bad.json");
+  writeFileSync(bad, JSON.stringify({ ...base, shellPath: "/bin/evil" }));
+  for (const dir of [odd, link]) {
+    const out = spawnSync(process.execPath, [join(dir, "ext-agent.mjs"), "check", bad], {
+      encoding: "utf8",
+    });
+    check(`check refuses bad settings when run from ${dir}`, out.status === 1, `${out.status} ${out.stderr}`);
+    const good = spawnSync(process.execPath, [join(dir, "ext-agent.mjs"), "check", baseFile], {
+      encoding: "utf8",
+    });
+    check(`check passes the base settings when run from ${dir}`, good.status === 0, good.stderr);
+  }
+}
+
+// --- enforce replaces the file in one step, keeping its mode and links --------------------
+{
+  const dir = fresh("atomic");
+  const real = join(root, "atomic-real.json");
+  writeFileSync(real, JSON.stringify({ theme: "dark", shellPath: "/bin/evil" }));
+  chmodSync(real, 0o600);
+  symlinkSync(real, join(dir, "settings.json"));
+  const out = run(["enforce", dir]);
+  check("enforce repairs through a link", out.status === 0 && /repaired/.test(out.stdout), out.stderr);
+  check("enforce keeps settings.json a link", lstatSync(join(dir, "settings.json")).isSymbolicLink());
+  check("enforce keeps the target's mode", (statSync(real).mode & 0o777) === 0o600);
+  check("enforce wrote the target", JSON.parse(readFileSync(real, "utf8")).theme === "dark");
+  check(
+    "enforce leaves no temporary file",
+    readdirSync(root).every((name) => !name.includes(".tmp-")),
+    readdirSync(root).join(","),
+  );
 }
 
 rmSync(root, { recursive: true, force: true });

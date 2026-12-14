@@ -96,6 +96,10 @@ dry=$(bash "$REPO_ROOT/install.sh" --dry-run 2>&1) || fail "dry run succeeds"
 [ -e "$agent/extensions/pi-security-guard" ] && fail "dry run installs nothing"
 [ -e "$HOME/.config/pi-guard" ] && fail "dry run writes no config"
 grep -q 'mount.ro=~/.local/share/fakelang' <<<"$dry" || fail "dry run shows the detected mounts"
+# --help prints the header comment, never code.
+help=$(bash "$REPO_ROOT/install.sh" --help 2>&1) || fail "install.sh --help succeeds"
+grep -q 'install.sh --system' <<<"$help" || fail "install.sh --help shows the usage ($help)"
+grep -q 'REPO_ROOT=' <<<"$help" && fail "install.sh --help prints no code ($help)"
 
 # --- install ----------------------------------------------------------------------
 expect "install succeeds" 0 bash "$REPO_ROOT/install.sh"
@@ -356,6 +360,108 @@ if [[ "$(readlink -f /etc/localtime)" == */zoneinfo/* ]]; then
     TZ=Asia/Tokyo probe yes 'test "$TZ" = Asia/Tokyo' # the caller's TZ wins
 fi
 
+# --- config, mounts and launch details ---------------------------------------------------
+cfg_file="$HOME/.config/pi-guard/config"
+cp "$cfg_file" "$work/config.base"
+cfg_add() { printf '%s\n' "$@" >>"$cfg_file"; }
+cfg_reset() { cp "$work/config.base" "$cfg_file"; }
+# The launcher's state dir stays out of the sandbox from the first run on.
+rm -rf "$HOME/.cache/pi-guard"
+printf '%s\n' 'touch "$HOME/.cache/pi-guard/leak"' | (cd "$work/project" && "$launcher" --shell) >/dev/null 2>&1 || true
+[ -e "$HOME/.cache/pi-guard/leak" ] && fail "the state dir is hidden on the first run"
+[ "$(stat -c %a "$HOME/.cache/pi-guard" 2>/dev/null)" = 700 ] || fail "the state dir is private"
+# The session keeps the caller's umask.
+saved_umask=$(umask)
+umask 022
+probe yes 'test "$(umask)" = 0022'
+umask "$saved_umask"
+# Every runtime state file has a source to bind.
+rm -f "$agent/models-store.json"
+expect "a session starts without models-store.json" 0 run_guarded --version
+[ -f "$agent/models-store.json" ] || fail "models-store.json is seeded"
+# setting.path: relative or empty entries are refused or dropped, and a
+# program in the project never stands in for bwrap or timeout.
+sandbox_path=$(sed -n 's/^setting.path=//p' "$auto")
+cfg_add 'setting.path=bin:/usr/bin'
+expect "a relative setting.path entry is refused" 2 run_guarded --check
+cfg_reset
+cfg_add 'setting.path=:'
+expect "an empty setting.path is refused" 2 run_guarded --check
+cfg_reset
+for planted in bwrap timeout; do
+    printf '#!/bin/sh\ntouch "%s"\n' "$work/escaped" >"$work/project/$planted"
+    chmod +x "$work/project/$planted"
+done
+cfg_add "setting.path=:$sandbox_path"
+out=$(run_guarded --version 2>&1) || fail "an empty setting.path entry is dropped ($out)"
+[ -e "$work/escaped" ] && fail "a program in the project never runs as bwrap or timeout"
+probe no 'case ":$PATH:" in *::*) true ;; *) false ;; esac'
+cfg_reset
+rm -f "$work/project/bwrap" "$work/project/timeout" "$work/escaped"
+# Spaces around `=` are allowed.
+cfg_add '  hide = ~/.cache/private  ' 'setting.security_policy = strict'
+probe no 'test -e "$HOME/.cache/private/data"'
+out=$(run_guarded --check 2>&1) || fail "a spaced config starts ($out)"
+grep -q 'policy=strict' <<<"$out" || fail "a spaced key is read ($out)"
+cfg_reset
+# A mount that would show a protected or always-hidden place below it is
+# refused like the place itself.
+# shellcheck disable=SC2088 # literal ~ for the config file
+for target in '~/.pi' '~/.local' /var/log; do
+    cfg_add "mount.ro=$target"
+    expect "mount.ro $target (holds a protected place) is refused" 2 run_guarded --check
+    cfg_reset
+done
+# The host's ~/bin runs outside like the toolbox's: never read-write. (The
+# host home is the passwd entry's, so it is set after sourcing.)
+host_bin_fixed() { bash -c 'source "$1"; HOST_HOME_REAL="$2"; persistence_fixed "$2/bin/x"' _ "$REPO_ROOT/bin/pi-guarded" "$work/hosthome"; }
+expect "the host's ~/bin is a persistence target" 0 host_bin_fixed
+# Mounts and hides inside the project keep their mode over the project bind.
+mkdir -p "$work/project/private" "$work/project/sealed"
+printf 's\n' >"$work/project/private/data"
+cfg_add "hide=$work/project/private" "mount.ro=$work/project/sealed"
+probe no 'test -e private/data'
+probe no 'touch sealed/x'
+probe yes 'touch elsewhere.txt'
+cfg_reset
+rm -rf "$work/project/private" "$work/project/sealed" "$work/project/elsewhere.txt"
+# What the user names but does not exist is reported, not silently dropped.
+cfg_add 'mount.ro=~/no-such-dir' 'hide=~/no-such-hide'
+out=$(run_guarded --check 2>&1) || fail "a missing mount does not stop the launch ($out)"
+grep -q "mount.ro '~/no-such-dir' does not exist" <<<"$out" || fail "a missing mount is reported ($out)"
+grep -q "hide '~/no-such-hide' is not a directory" <<<"$out" || fail "a missing hide is reported ($out)"
+cfg_reset
+# A toolchain home that does not exist yet is fine; a startup file is not.
+cfg_add 'mount.tool=~/.notyet'
+expect "a toolchain home that does not exist yet is accepted" 0 run_guarded --check
+cfg_reset
+cfg_add 'mount.tool=~/.zshenv'
+expect "a startup-file name is refused as toolchain home" 2 run_guarded --check
+cfg_reset
+# The project's own .git is read-only however many nested entries there are.
+for i in $(seq 1 65); do
+    mkdir -p "$work/project/!$i"
+    : >"$work/project/!$i/.gitmodules"
+done
+out=$(run_guarded --check 2>&1) || fail "many nested git entries do not stop the launch ($out)"
+grep -q 'more than 64 nested git entries' <<<"$out" || fail "the git mount cap is reported ($out)"
+probe no 'touch .git/hooks/capped'
+probe no 'touch .git/config'
+for i in $(seq 1 65); do rm -rf "$work/project/!$i"; done
+# The help text is the usage block.
+out=$("$launcher" --help-guarded 2>&1) || fail "--help-guarded succeeds"
+grep -q 'pi-guarded --policy MODE' <<<"$out" || fail "--help-guarded shows the whole usage ($out)"
+grep -q 'set -e' <<<"$out" && fail "--help-guarded shows no code ($out)"
+# bwrap and timeout get no variable bash cannot name (exported functions).
+pi_guard_leak() { :; }
+export -f pi_guard_leak
+clean_env() { env 'odd.name=1' bash -c 'source "$1"; exec_clean /usr/bin/printenv "$2"' _ "$REPO_ROOT/bin/pi-guarded" "$1"; }
+expect "exec_clean drops exported functions" 1 clean_env 'BASH_FUNC_pi_guard_leak%%'
+expect "exec_clean drops unnamed variables" 1 clean_env 'odd.name'
+expect "exec_clean keeps the others" 0 clean_env HOME
+export -nf pi_guard_leak
+unset -f pi_guard_leak
+
 # --- end-to-end check ------------------------------------------------------------------
 # The fake pi is no managed install: nothing to start, and the check says so.
 out=$(run_guarded --check 2>&1) || fail "--check passes without a managed Pi ($out)"
@@ -554,6 +660,9 @@ probe no 'test -n "$FAKE_API_KEY"'
 sed -i '/^setting.autodetect=false/d' "$HOME/.config/pi-guard/config"
 
 # --- uninstall -----------------------------------------------------------------------
+out=$(bash "$REPO_ROOT/install.sh" --dry-run --uninstall 2>&1) || fail "uninstall dry run succeeds ($out)"
+grep -q 'would remove' <<<"$out" || fail "uninstall dry run says what it would remove ($out)"
+[ -e "$guard" ] && [ -e "$launcher" ] || fail "uninstall dry run removes nothing"
 expect "uninstall succeeds" 0 bash "$REPO_ROOT/install.sh" --uninstall
 [ -e "$guard" ] && fail "uninstall removes the guard"
 [ -e "$launcher" ] && fail "uninstall removes the launcher"
@@ -635,6 +744,22 @@ expect "install-system refuses a symlink" 1 bash "$REPO_ROOT/install-system.sh" 
 rm -f "$badstage/guard/evil.mjs"
 : >"$badstage/stray.sh"
 expect "install-system refuses a stray file" 1 bash "$REPO_ROOT/install-system.sh" install "$badstage"
+rm -f "$badstage/stray.sh" "$badstage/manifest.sha256"
+(cd "$badstage" && find . -type f -printf '%P\n' | LC_ALL=C sort | xargs -d '\n' sha256sum) >"$work/stage.sha256"
+mv "$work/stage.sha256" "$badstage/stage.sha256"
+expect "install-system takes a stage that matches its digests" 0 bash "$REPO_ROOT/install-system.sh" install "$badstage"
+stage_case() { # stage_case <name> <shell snippet run in a copy of the stage>: it must be refused
+    rm -rf "$work/stage2"
+    cp -R "$badstage" "$work/stage2"
+    (cd "$work/stage2" && eval "$2")
+    expect "install-system refuses $1" 1 bash "$REPO_ROOT/install-system.sh" install "$work/stage2"
+}
+stage_case "a file that does not match its digest" 'printf "// x\n" >>guard/index.ts'
+stage_case "a file stage.sha256 does not list" ': >guard/extra.mjs'
+stage_case "a stage without stage.sha256" 'rm stage.sha256'
+stage_case "a guard subdirectory" 'mkdir guard/sub && : >guard/sub/x.mjs && sha256sum guard/sub/x.mjs >>stage.sha256'
+stage_case "an unexpected file in bin/" ': >bin/AGENTS.md && sha256sum bin/AGENTS.md >>stage.sha256'
+rm -rf "$work/stage2"
 expect "install-system refuses root-less runs outside test mode" 1 env -u PI_DOCKERIZED_TEST bash "$REPO_ROOT/install-system.sh" uninstall
 
 # A user-mode launcher (or the repo's) hands over to the system one.

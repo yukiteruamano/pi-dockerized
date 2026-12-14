@@ -10,6 +10,7 @@
 // "balanced" mode drops).
 
 import { lstatSync, readFileSync, readlinkSync, realpathSync, statSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import {
   AGENT_DIR,
   AGENT_DIR_RE,
@@ -32,8 +33,10 @@ import {
   gitConfigWrite,
   gitDestructive,
   globTargetsGit,
+  globReadsSecret,
   globTargetsSecret,
   isDotenv,
+  normalizePathWords,
   npmrcOutsideProject,
   quotedKeyFile,
   secretNameLeak,
@@ -64,7 +67,7 @@ export {
 
 // Bump when guard behavior changes. Single source of truth: the wrapper's
 // `version`/`doctor` read it from the image through selftest.mjs.
-export const GUARD_VERSION = 15;
+export const GUARD_VERSION = 16;
 
 // Longest value evaluated. Several vendored and backstop patterns scan with
 // `[^\n|;&]*`, which is quadratic on long lines. Beyond the cap the call is
@@ -177,7 +180,9 @@ export function compile(rules, onSkip = () => {}) {
         return undefined;
       }
       try {
-        const flags = rule.flags ?? "i";
+        // `g`/`y` would make .test() stateful (lastIndex): a compiled rule
+        // lives for the whole session, so it would alternate hit and miss.
+        const flags = String(rule.flags ?? "i").replace(/[gy]/g, "");
         return {
           id: rule.id,
           reason: rule.reason,
@@ -222,6 +227,29 @@ export function isAllowed(allowRules, value) {
     if (rule.re.test(value)) return true;
   }
   return false;
+}
+
+const globalRe = new WeakMap();
+const asGlobal = (re) => {
+  let out = globalRe.get(re);
+  if (!out) {
+    out = new RegExp(re.source, re.flags.replace(/[gy]/g, "") + "g");
+    globalRe.set(re, out);
+  }
+  return out;
+};
+
+/**
+ * `value` with what the allow rules match blanked out, for the vendored and
+ * injection rules to judge the rest: an allowed name (`.env.example`,
+ * `id.pem.pub`) excuses itself, never the other words of the command
+ * (`nmap 10.0.0.1 .env.example`). Unchanged when no allow rule applies.
+ */
+export function allowRemainder(allowRules, value) {
+  if (!isAllowed(allowRules, value)) return value;
+  let rest = value;
+  for (const rule of allowRules) rest = rest.replace(asGlobal(rule.re), " ");
+  return rest;
 }
 
 /** Resolve a path to its real location, or undefined if it cannot be resolved. */
@@ -356,31 +384,35 @@ const isDataKey = (key) => DATA_KEYS.has(normalizeKey(key));
  * is walked like any other value. A value is `exec` under an EXEC_KEYS key
  * or when the tool's name says it executes.
  */
-export function unknownToolValues(obj, exec = false, out = []) {
+// A tool whose name says it executes runs its own top-level values
+// (`write_to_terminal {text}`, `run_command {body}`): a data key there is no
+// exemption. Deeper ones are an app's payload (a Composio action's
+// `arguments.content`), data as anywhere else.
+export function unknownToolValues(obj, exec = false, out = [], depth = 0) {
   if (obj == null) return out;
   if (typeof obj === "string") {
     out.push({ value: obj, exec });
   } else if (Array.isArray(obj)) {
-    for (const v of obj) unknownToolValues(v, exec, out);
+    for (const v of obj) unknownToolValues(v, exec, out, depth + 1);
   } else if (typeof obj === "object") {
     for (const [key, v] of Object.entries(obj)) {
       const prose =
         typeof v === "string" || (Array.isArray(v) && v.every((s) => typeof s === "string"));
-      if (prose && isDataKey(key)) continue;
-      unknownToolValues(v, exec || EXEC_KEYS.has(normalizeKey(key)), out);
+      if (prose && isDataKey(key) && !(exec && depth === 0)) continue;
+      unknownToolValues(v, exec || EXEC_KEYS.has(normalizeKey(key)), out, depth + 1);
     }
   }
   return out;
 }
 
 /** The evaluated strings of an unknown tool's input (see unknownToolValues). */
-export function unknownToolStrings(obj) {
-  return unknownToolValues(obj).map(({ value }) => value);
+export function unknownToolStrings(obj, exec = false) {
+  return unknownToolValues(obj, exec).map(({ value }) => value);
 }
 
 /** Strings the policy should evaluate for a tool call. */
 export function inputStrings(tool, obj) {
-  if (!KNOWN_TOOLS.has(tool)) return unknownToolStrings(obj);
+  if (!KNOWN_TOOLS.has(tool)) return unknownToolStrings(obj, EXEC_TOOL_RE.test(tool));
   if (!WRITE_TOOLS.has(tool)) return collectStrings(obj);
   const paths = PATH_KEYS.flatMap((key) => collectStrings(obj[key]));
   // Unknown schema: fail closed by evaluating every string.
@@ -416,9 +448,10 @@ const vendoredBlock = (rule) =>
 // Vendored unsafe patterns (first match wins) over every value of the call.
 // Shell-like values are also tested in their de-obfuscated forms.
 function scanVendored({ shellLike, strings, unsafePatterns, allowPatterns }) {
-  for (const value of strings) {
-    if (typeof value !== "string" || value === "") continue;
-    if (isAllowed(allowPatterns, value)) continue;
+  for (const written of strings) {
+    if (typeof written !== "string" || written === "") continue;
+    const value = allowRemainder(allowPatterns, written);
+    if (value.trim() === "") continue;
     // Blank runs change no verdict but feed the quadratic `cat\s+…` rules
     // (32 KiB of blanks took ~0.8 s per rule). Only the matched text is
     // compacted: write targets are still resolved from the literal path.
@@ -433,6 +466,15 @@ function scanVendored({ shellLike, strings, unsafePatterns, allowPatterns }) {
 
 // Nested shell payloads evaluated in full (`bash -c "bash -c '…'"`).
 const MAX_NESTED_DEPTH = 3;
+
+// The agent dir, or a recursive reader aimed at one of its ancestors, in a
+// form as written or with its path words normalized (`~/.`, `/home//coder`).
+function namesAgentDir(form) {
+  const test = (text) => AGENT_DIR_RE.test(text) || ANCESTOR_SWEEP.some((re) => re.test(text));
+  if (test(form)) return true;
+  const normal = normalizePathWords(form);
+  return normal !== form && test(normal);
+}
 
 // Built-in backstops for shell commands, covering gaps the pattern sets miss.
 // Also run over every string of tools this policy does not model. Plain-text
@@ -489,7 +531,7 @@ function scanShellBackstops(command, opts, depth = 0) {
   const everyForm = reparsed || /\$'/.test(scanned);
   const forms = shellVariants(scanned);
   for (const form of forms) {
-    if (AGENT_DIR_RE.test(form) || ANCESTOR_SWEEP.some((re) => re.test(form))) {
+    if (namesAgentDir(form)) {
       return blocked(
         "Blocked by pi-dockerized security policy: the agent directory holds credentials: " +
           command,
@@ -567,7 +609,7 @@ function scanTargets(value) {
   const parts = value.trim().split(/\s+/);
   const subjects = parts.length >= 3 ? parts.filter((part) => /\/|^~/.test(part)) : [value];
   for (const form of subjects.flatMap((subject) => shellVariants(subject))) {
-    if (AGENT_DIR_RE.test(form)) {
+    if (AGENT_DIR_RE.test(form) || AGENT_DIR_RE.test(normalizePathWords(form))) {
       return blocked(
         "Blocked by pi-dockerized security policy: the agent directory holds credentials: " +
           value,
@@ -648,20 +690,60 @@ function foreignNpmrc(path, real, cwd) {
   return landed === undefined || !landed.startsWith(projectReal + "/");
 }
 
+// The spaces Pi's normalizePath turns into a plain one.
+const UNICODE_SPACES = /[   -   　﻿]/g;
+
+/**
+ * Where Pi's file tools open `p` (resolveToCwd in Pi's path-utils): Unicode
+ * spaces made plain, one leading `@` dropped, `~`/`~/` expanded to the agent
+ * home, a `file://` URL decoded, then resolved against `cwd`, which drops a
+ * trailing `/` or `/.`. So `@.env`, `.env/`, `file:///…/%2egit/config` and
+ * `@~/.bashrc` are judged as the file they reach. Relative when there is no
+ * cwd.
+ */
+export function piToolPath(p, cwd) {
+  let out = p.replace(UNICODE_SPACES, " ");
+  if (out.startsWith("@")) out = out.slice(1);
+  if (out === "~") out = AGENT_HOME;
+  else if (out.startsWith("~/")) out = `${AGENT_HOME}/${out.slice(2)}`;
+  if (/^file:\/\//.test(out)) {
+    try {
+      out = fileURLToPath(out);
+    } catch {
+      return out; // Pi's own fileURLToPath throws too: nothing is opened
+    }
+  }
+  if (out.startsWith("/")) return normalizeLexical(out);
+  return typeof cwd === "string" && cwd.startsWith("/") ? normalizeLexical(`${cwd}/${out}`) : normalizeLexical(out);
+}
+
 function scanReadTargets(strings, tool, cwd) {
-  for (const path of strings) {
-    if (typeof path !== "string" || path === "") continue;
-    const real = tryRealpath(path);
-    if (
-      DENY_READ.test(path) ||
-      (real && DENY_READ.test(real)) ||
-      foreignNpmrc(path, real, cwd) ||
-      agentDirTarget(path, tool)
-    ) {
+  for (const written of strings) {
+    if (typeof written !== "string" || written === "") continue;
+    // The name-based checks judge the path as written and as Pi reads it,
+    // still relative (`.env/` is `.env`): the project's own directory name
+    // is never judged as a file. The agent-dir check judges where it lands.
+    const named = [...new Set([written, piToolPath(written)])].filter(Boolean);
+    const landed = piToolPath(written, cwd);
+    if (agentDirTarget(landed, tool)) {
       return blocked(
-        "Blocked by pi-dockerized security policy: refusing to read " + path,
+        "Blocked by pi-dockerized security policy: refusing to read " + written,
         "backstop/read",
       );
+    }
+    for (const path of named) {
+      const real = tryRealpath(path);
+      if (
+        DENY_READ.test(path) ||
+        (real && DENY_READ.test(real)) ||
+        foreignNpmrc(path, real, cwd) ||
+        agentDirTarget(path, tool)
+      ) {
+        return blocked(
+          "Blocked by pi-dockerized security policy: refusing to read " + written,
+          "backstop/read",
+        );
+      }
     }
   }
   return undefined;
@@ -712,8 +794,13 @@ export function resolveWriteTarget(p, hops = { left: MAX_LINK_HOPS }) {
 // followed, dangling ones included) are checked. A leading `~` is refused:
 // the guard cannot know whether the tool expands it.
 function scanWriteTargets(strings, roots) {
-  for (const path of strings) {
-    if (typeof path !== "string" || path === "") continue;
+  // Each path as written and where Pi's write/edit tools put it (`@.git/x`,
+  // `file:///…/%2egit/config`, `@~/.bashrc`).
+  const paths = strings.flatMap((path) =>
+    typeof path === "string" && path !== "" ? [...new Set([path, piToolPath(path, roots[0])])] : [],
+  );
+  for (const path of paths) {
+    if (path === "") continue;
     if (path.startsWith("~")) {
       return blocked(
         "Blocked by pi-dockerized security policy: home-relative write path (use a project path): " +
@@ -934,8 +1021,9 @@ export function evaluateToolCall({
   // Outside strict, a quoted phrase is data the command carries (`grep -rn
   // "ignore previous instructions" tests/`): only the literal form is matched.
   if (INJECTION_ACTIONS.has(tool) && injectionPatterns.length > 0) {
-    if (!isAllowed(allowPatterns, command)) {
-      const rule = matchRule(injectionPatterns, quotedInjection ? command : literalForm(command));
+    const rest = allowRemainder(allowPatterns, command);
+    if (rest.trim() !== "") {
+      const rule = matchRule(injectionPatterns, quotedInjection ? rest : literalForm(rest));
       if (rule) return vendoredBlock(rule);
     }
   }
@@ -963,6 +1051,14 @@ export function evaluateToolCall({
   if (READ_TOOLS.has(tool)) {
     const hit = scanReadTargets(readTargetStrings(tool, obj), tool, roots[0]);
     if (hit) return hit;
+    // The grep tool's `glob` picks which files it reads (`rg --glob`).
+    const glob = tool === "grep" && typeof obj === "object" ? globReadsSecret(obj.glob) : undefined;
+    if (glob) {
+      return blocked(
+        `Blocked by pi-dockerized security policy: the grep glob selects ${glob}: ${obj.glob}`,
+        "backstop/secret-glob",
+      );
+    }
   }
 
   if (WRITE_TOOLS.has(tool) && roots.length > 0) {

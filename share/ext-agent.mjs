@@ -23,7 +23,17 @@
 // install.sh runs `seed`/`enforce`; pi-guarded runs `check` before every
 // session and fails closed.
 
-import { readFileSync, writeFileSync, existsSync, mkdirSync } from "node:fs";
+import {
+  readFileSync,
+  writeFileSync,
+  existsSync,
+  mkdirSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  statSync,
+  chmodSync,
+} from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -198,18 +208,41 @@ export function enforced(settings, base) {
   return out;
 }
 
+// Replace `file` in one step (a temporary file renamed over it), so neither a
+// crash nor a Pi reading it at the same time sees it half written. A link
+// (dotfiles) stays a link: its target is what gets replaced.
+function writeAtomic(file, text) {
+  let target = file;
+  let mode; // an existing file keeps its permissions, a new one follows the umask
+  try {
+    target = realpathSync(file);
+    mode = statSync(target).mode & 0o777;
+  } catch {
+    // not there yet: create it under its own name
+  }
+  const tmp = `${target}.tmp-${process.pid}`;
+  try {
+    writeFileSync(tmp, text, { flag: "wx" });
+    if (mode !== undefined) chmodSync(tmp, mode);
+    renameSync(tmp, target);
+  } catch (error) {
+    rmSync(tmp, { force: true });
+    throw error;
+  }
+}
+
 function enforce(dir, { create, basePath = BASE_PATH }) {
   const base = readJson(basePath);
   const file = join(dir, "settings.json");
   mkdirSync(dir, { recursive: true });
   if (!existsSync(file)) {
     if (!create) throw new Error(`${file} does not exist`);
-    writeFileSync(file, JSON.stringify(base, null, 2) + "\n");
+    writeAtomic(file, JSON.stringify(base, null, 2) + "\n");
     return "seeded";
   }
   const current = readJson(file);
   if (violations(current, base).length === 0) return "ok";
-  writeFileSync(file, JSON.stringify(enforced(current, base), null, 2) + "\n");
+  writeAtomic(file, JSON.stringify(enforced(current, base), null, 2) + "\n");
   return "repaired";
 }
 
@@ -281,7 +314,20 @@ function main(argv) {
   throw new Error(`unknown command "${command}"`);
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+// Run as a script, however it was named: through a link (a home under
+// /home -> /var/home), or from a path with spaces or non-ASCII characters,
+// which import.meta.url holds resolved and percent-encoded. A mismatch would
+// skip main() and exit 0, so `check` would pass any settings.
+function invokedDirectly() {
+  if (!process.argv[1]) return false;
+  try {
+    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+}
+
+if (invokedDirectly()) {
   try {
     process.exit(main(process.argv.slice(2)));
   } catch (error) {

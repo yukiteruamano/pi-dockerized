@@ -5,10 +5,50 @@ Notable changes per release. The guard version is `GUARD_VERSION` in
 Releases up to 0.18.1 were `pi-dockerized`, a Docker wrapper around the same
 guard; their entries are kept below for history.
 
-## Unreleased — guard 15
+## Unreleased — guard 16
 
 Reinstall after pulling (`./install.sh --system`, or without `--system`):
 `auto.conf` is detected again and gains the `mount.tool=` lines.
+
+### Fixes (guard 16)
+
+- Guard, file tools: paths are read the way Pi reads them (a leading `@`,
+  `~`, `file://` URLs, a trailing `/` or `/.`), so `@.env`, `.env/` or
+  `file:///…/.bashrc` no longer slip past the secret, agent-dir and
+  persistence checks.
+- Guard, shell: a `#` comment no longer hides the lines after it, a heredoc
+  delimiter with a quoted part (`'EOF'X`, `"E"OF`) is read whole, `$1`/`${1}`
+  inside a word no longer splits a name, `$'\U…'` and `$'\c…'` are decoded;
+  path spellings (`//`, `/./`, `/x/../`, `~user`, `${HOME:-…}`) are
+  normalized before the agent-dir checks; `. /dev/stdin`, `trap`, `coproc`,
+  `exec -a`, `ash`, `irb`, `R` count as re-parsers; a file read through `<`
+  and globs that can only name a secret (`deploy_ke?`, `*_key`,
+  `credential?.json`) count as reads; `bat`, `zcat`, `jq`, `yq`… count as
+  readers. Blank-line runs no longer slow the evaluation down.
+- Guard, other tools: grep's `glob` is checked for secrets; terminal tools
+  with `text`/`body`/`message` fields are scanned; MCP arguments nested in a
+  data field stay data. An allowed name (`.env.example`) excuses only itself,
+  not the rest of the command; vendored rules with `g`/`y` flags no longer
+  alternate verdicts; `allowed_tools` scopes see URLs written without `//`
+  and `host:port`; `site.json` refuses `//` in a path; `prettier`/`biome`
+  globs are no longer exempt.
+- Launcher: the state dir is hidden from the first run on; the session keeps
+  the caller's umask; `models-store.json` is seeded; the project's own `.git`
+  is bound read-only before the nested-entry cap; `mount.*` and `hide`
+  inside the project keep their mode; a mount that holds a protected or
+  always-hidden place (`~/.pi`, `~/.local`, `/var/log`) is refused, and so is
+  a read-write mount of the host's `~/bin`; `setting.path` refuses relative
+  entries and drops empty ones, and `bwrap`/`timeout` are resolved to
+  absolute paths before the launch; config lines may have spaces around `=`;
+  a missing `mount.ro`/`mount.rw`/`hide` is reported; a toolchain home that
+  does not exist yet is accepted; `bwrap`/`timeout` run with a clean
+  environment (no exported functions); `--help-guarded` prints the usage; an
+  unreadable `site.json` stops the launch.
+- Installers: `--dry-run --uninstall` writes nothing; `--help` prints only
+  the usage; `install-system.sh` checks the stage against `stage.sha256`,
+  refuses unexpected directories and swaps `/opt/pi-guard` atomically;
+  `ext-agent.mjs` runs from a path with spaces or through a link and writes
+  `settings.json` atomically.
 
 ### Destructive actions: asked about, or refused in strict (guard 15)
 

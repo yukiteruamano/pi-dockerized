@@ -138,8 +138,9 @@ const NAME_ONLY = new Set([
 ]);
 // Also harmless for a glob that merely could expand to a secret's name:
 // linters, formatters and test runners report positions, not contents.
+// Not prettier or biome: without --check/--write they print the file.
 const GLOB_SAFE = new Set([
-  ...NAME_ONLY, "mkdir", "wc", "file", "echo", "printf", "eslint", "prettier", "biome", "tsc",
+  ...NAME_ONLY, "mkdir", "wc", "file", "echo", "printf", "eslint", "tsc",
   "ruff", "black", "mypy", "pytest", "jest", "vitest", "mocha",
 ]);
 const GIT_NAME_ONLY = new Set(["check-ignore", "ls-files", "status"]);

@@ -98,7 +98,7 @@ while [ $# -gt 0 ]; do
     --git-writable) GIT_FLOOR=false ;;
     --network-none) NETWORK_NONE=true ;;
     -h | --help)
-        sed -n '4,49p' "$0" | sed 's/^# \{0,1\}//'
+        sed -n '4,/^$/{/^#/p}' "$0" | sed 's/^# \{0,1\}//'
         exit 0
         ;;
     *) die "unknown option: $1" ;;
@@ -108,6 +108,16 @@ done
 if [ "$SYSTEM" = false ] && { [ "$FLOOR_POLICY" != balanced ] || [ "$GIT_FLOOR" = false ] || [ "$NETWORK_NONE" = true ]; }; then
     die "--policy, --git-writable and --network-none set system floors: use them with --system"
 fi
+
+# The lines of log $2 matching $1, indented, on stderr; its last five lines
+# when none does, so a failure is never reported without its reason.
+show_log_problems() {
+    if grep -qE "$1" "$2"; then
+        grep -E "$1" "$2" | sed 's/^/    /' >&2
+    else
+        tail -n 5 "$2" | sed 's/^/    /' >&2
+    fi
+}
 
 # Run the root half: sudo, or (test seam) directly.
 run_system() {
@@ -129,6 +139,15 @@ remove_user_guard() {
     rm -rf "$DATA_DIR"
 }
 
+if [ "$UNINSTALL" = true ] && [ "$DRY_RUN" = true ]; then
+    # --dry-run writes nothing, uninstall included: say what would go.
+    info "dry run: would remove $GUARD_DIR, $DATA_DIR, $BIN_DIR/pi-guarded and $CONFIG_DIR/auto.conf"
+    [ "$(readlink "$AGENT_DIR/AGENTS.md" 2>/dev/null)" = "$SYSTEM_DIR/AGENTS.md" ] &&
+        info "dry run: would remove the $AGENT_DIR/AGENTS.md link"
+    [ "$SYSTEM" = true ] && info "dry run: would remove $SYSTEM_DIR (sudo install-system.sh uninstall)"
+    info "dry run: nothing removed"
+    exit 0
+fi
 if [ "$UNINSTALL" = true ]; then
     remove_user_guard
     rm -f "$BIN_DIR/pi-guarded" "$CONFIG_DIR/auto.conf"
@@ -172,7 +191,7 @@ tool_home_ok() (
     # shellcheck source=bin/pi-guarded
     source "$LAUNCHER"
     dir=$(canonical "$1")
-    ! protected_source "$dir" && ! persistence_fixed "$dir"
+    ! protected_source "$dir" && ! persistence_fixed "$dir" dir
 )
 under_home() { [[ "$1" == "$HOME_REAL/"* ]]; }
 # shellcheck disable=SC2088 # a literal ~ for the config file
@@ -496,7 +515,7 @@ chmod 700 "$CACHE_DIR"
 if [ "$SYSTEM" = true ]; then
     # --- 1s. stage everything as the user, self-test it, hand it to root ------
     stage=$(mktemp -d "$CACHE_DIR/stage.XXXXXX")
-    trap 'rm -rf "$stage"' EXIT
+    trap 'rm -rf "$stage" "$stage.sha256"' EXIT
     build_guard "$stage/guard"
     mkdir "$stage/bin"
     install -m 0755 "$LAUNCHER" "$stage/bin/pi-guarded"
@@ -504,6 +523,10 @@ if [ "$SYSTEM" = true ]; then
     install -m 0644 "$SHARE_DIR/settings.base.json" "$stage/settings.base.json"
     agents_md >"$stage/AGENTS.md"
     system_conf >"$stage/system.conf"
+    # What root must find in its copy (install-system.sh check_digests).
+    # Written next to the stage first, so the list does not name itself.
+    (cd "$stage" && find . -type f -printf '%P\n' | LC_ALL=C sort | xargs -d '\n' sha256sum) >"$stage.sha256"
+    mv "$stage.sha256" "$stage/stage.sha256"
     chmod -R a+rX "$stage"
     run_system install "$stage"
     trap - EXIT
@@ -623,13 +646,13 @@ if [ "$(settings_plan)" = ok ]; then
         fi
     else
         warn "pi-guarded --check failed:"
-        grep -E 'ERROR|WARNING|FAIL|STOP' "$verify_log" | sed 's/^/    /' >&2 || tail -n 5 "$verify_log" >&2
+        show_log_problems 'ERROR|WARNING|FAIL|STOP' "$verify_log"
     fi
     if version=$(cd "$verify_dir" && "$BIN_DIR/pi-guarded" --version 2>"$verify_log" </dev/null); then
         info "verified: Pi ${version##* } starts in the sandbox with the guard"
     else
         warn "pi-guarded could not start Pi:"
-        grep -E 'ERROR|WARNING' "$verify_log" | sed 's/^/    /' >&2 || tail -n 5 "$verify_log" >&2
+        show_log_problems 'ERROR|WARNING' "$verify_log"
     fi
     rm -f "$verify_log"
     rmdir "$verify_dir" 2>/dev/null || true

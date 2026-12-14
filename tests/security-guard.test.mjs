@@ -29,10 +29,12 @@ import {
   GUARD_VERSION,
   MAX_EVAL_LENGTH,
   RULE_OVERRIDES,
+  allowRemainder,
   allowedScope,
   compile,
   inScope,
   isAllowed,
+  matchRule,
   modeOptions,
   resolveWriteTarget,
   selectRules,
@@ -1239,6 +1241,21 @@ check("normalizeShell folds bare $IFS", normalizeShell("cat$IFS.env") === "cat .
     "prefix names do not collide",
     tryFetch({ url: "https://example.com" }, ["mcp"])?.rule === "backstop/unknown-tool",
   );
+  // URLs a WHATWG parser reads without `//`, and a single-label host with a
+  // port, are URLs too: one in-scope value elsewhere does not excuse them.
+  for (const url of ["http:evil.com/x", "https:\\\\evil.com/x", "http:/evil.com/x", "localhost:6379/"]) {
+    check(
+      `scope refuses the non-canonical URL ${url}`,
+      tryFetch({ url, headers: { Referer: "https://github.com/myorg" } }, ["mcp_fetch:github.com/myorg"])
+        ?.rule === "backstop/unknown-tool-scope",
+    );
+  }
+  check(
+    "scope accepts a canonical in-scope URL with an in-scope header",
+    tryFetch({ url: "https://github.com/myorg/repo", headers: { Referer: "https://github.com/myorg" } }, [
+      "mcp_fetch:github.com/myorg",
+    ]) === undefined,
+  );
   check(
     "allowedScope parses entries",
     JSON.stringify(allowedScope(["a", "b:x+y"], "b")) === '["x","y"]' &&
@@ -1694,6 +1711,12 @@ check("AGENT_DIR_RE: unlisted entry", AGENT_DIR_RE.test("cat ~/.pi/agent/models.
     env: { ...process.env, PI_DOCKERIZED_TEST: "1", PI_DOCKERIZED_SITE_FILE: siteFile },
   });
   check("an invalid site.json fails loudly", bad.status !== 0, String(bad.stdout));
+  // `//` in a home would never equal a normalized path: refused too.
+  writeFileSync(siteFile, JSON.stringify({ agentHome: "/home//coder" }));
+  const doubled = spawnSync(process.execPath, [join(repo, "extensions/pi-security-guard/selftest.mjs"), "--site"], {
+    env: { ...process.env, PI_DOCKERIZED_TEST: "1", PI_DOCKERIZED_SITE_FILE: siteFile },
+  });
+  check("a site.json home with // fails loudly", doubled.status !== 0, String(doubled.stdout));
   // Outside test mode the variable is ignored: the image defaults stand.
   const ignored = spawnSync(process.execPath, [join(repo, "extensions/pi-security-guard/selftest.mjs"), "--site"], {
     env: { ...process.env, PI_DOCKERIZED_TEST: "", PI_DOCKERIZED_SITE_FILE: siteFile },
@@ -1796,6 +1819,26 @@ check("GUARD_VERSION is a positive integer", Number.isInteger(GUARD_VERSION) && 
     "ask destructive/tool",
   );
   is("a built-in tool is not judged by name", run("edit", { path: "src/remove.ts", oldText: "a", newText: "b" }), "allow");
+}
+
+// A vendored rule with `g`/`y` must not turn stateful (lastIndex): every
+// evaluation of the same value gets the same verdict.
+{
+  const [rule] = compile([{ id: "g-flag", reason: "test", pattern: "danger", flags: "gi" }]);
+  check("compile drops g/y flags", !/[gy]/.test(rule.re.flags), rule.re.flags);
+  const verdicts = [1, 2, 3].map(() => Boolean(matchRule([rule], "run danger now")));
+  check("a g-flagged rule matches every time", verdicts.every(Boolean), JSON.stringify(verdicts));
+}
+
+// The allow rules excuse the allowed name, not the rest of the command.
+{
+  const allowRules = compile(loadRules("allow-patterns.json"));
+  check("allowRemainder blanks an allowed name", allowRemainder(allowRules, "cat .env.example").trim() === "cat");
+  check(
+    "allowRemainder keeps the other words",
+    allowRemainder(allowRules, "nmap 10.0.0.1 .env.example").includes("nmap 10.0.0.1"),
+  );
+  check("allowRemainder leaves other values alone", allowRemainder(allowRules, "ls -la") === "ls -la");
 }
 
 // --- Corpus (tests/corpus/*.json) -----------------------------------------------
