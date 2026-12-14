@@ -5,10 +5,16 @@ Notable changes per release. The guard version is `GUARD_VERSION` in
 Releases up to 0.18.1 were `pi-dockerized`, a Docker wrapper around the same
 guard; their entries are kept below for history.
 
-## Unreleased — guard 16
+## Unreleased — guard 17
 
 Reinstall after pulling (`./install.sh --system`, or without `--system`):
 `auto.conf` is detected again and gains the `mount.tool=` lines.
+
+### Fixes (guard 17)
+
+- Guard: the installed Pi packages (`~/.pi/agent/npm/`, `~/.pi/agent/git/`)
+  can be read, so the model can open the `SKILL.md` of a package's skill;
+  `..` out of them and the secret names inside them stay refused.
 
 ### Fixes (guard 16)
 

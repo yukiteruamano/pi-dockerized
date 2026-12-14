@@ -838,13 +838,25 @@ export function globTargetsGit(command) {
 // mcp-auth.json, models.json with provider keys, trust.json, logs). Only the
 // listed entries may be named; the directory itself, `~/.pi`, any other entry
 // and `..` out of a listed one are refused, so `grep -r . ~/.pi/agent` or
-// `jq . ~/.pi/agent/a*.json` cannot sweep it.
+// `jq . ~/.pi/agent/a*.json` cannot sweep it. `npm/` and `git/` hold the
+// installed Pi packages (code, skills, prompts, themes; read-only in the
+// sandbox): Pi points the model at the SKILL.md files inside them.
 // The home comes from site.mjs: /home/coder in the image, the host's (plus
 // its symlinked spellings, e.g. /home -> /var/home) in a native install.
 export const AGENT_HOME = SITE.agentHome;
 export const AGENT_HOMES = [AGENT_HOME, ...SITE.agentHomeAliases];
 export const AGENT_DIR = `${AGENT_HOME}/.pi/agent`;
-export const AGENT_SAFE_ENTRIES = ["sessions", "skills", "prompts", "themes", "AGENTS.md", "settings.json", "mcp.json"];
+export const AGENT_SAFE_ENTRIES = [
+  "sessions",
+  "skills",
+  "prompts",
+  "themes",
+  "npm",
+  "git",
+  "AGENTS.md",
+  "settings.json",
+  "mcp.json",
+];
 const HOME_REF = `(?:~|\\$HOME|\\$\\{HOME\\}|${AGENT_HOMES.map(escapeRe).join("|")})`;
 const SEP = "\\/+(?:\\.\\/+)*";
 const WORD_END = "(?=[\\s'\"|;&)<>`]|$)";

@@ -430,6 +430,14 @@ const alwaysDeny = [
   ["read", "/home/coder/.pi/agent/models.json"],
   ["read", "/home/coder/.pi/agent/sessions/../mcp.log"],
   ["read", "~/.pi/agent/models.json"],
+  // The package dirs are readable; `..` out of them and secrets inside are not.
+  ["read", "/home/coder/.pi/agent/npm/../auth.json"],
+  ["read", "/home/coder/.pi/agent/git/../models.json"],
+  ["read", "/home/coder/.pi/agent/npm/node_modules/x/.env"],
+  ["read", "/home/coder/.pi/agent/npm/node_modules/x/auth.json"],
+  ["bash", "cat ~/.pi/agent/npm/../auth.json"],
+  ["bash", "cat ~/.pi/agent/npm/.npmrc"],
+  ["bash", "cat ~/.pi/agent/npmx/a"],
   ["grep", "/home/coder/.pi/agent"],
   ["grep", "/home/coder"],
   ["grep", "/"],
@@ -555,6 +563,8 @@ const alwaysAllow = [
   ["bash", "ls ~/.pi/agent/skills"],
   ["bash", "cat ~/.pi/agent/AGENTS.md"],
   ["bash", "cat ~/.pi/agent/sessions/x.jsonl"],
+  ["bash", "cat ~/.pi/agent/npm/node_modules/@scope/pkg/skills/x/SKILL.md"],
+  ["bash", "ls ~/.pi/agent/git/github.com/user/repo/skills"],
   ["bash", "cat .pi/settings.json"],
   ["bash", "grep -rn foo src"],
   ["bash", "grep -rn foo ~/work/proj"],
@@ -567,6 +577,9 @@ const alwaysAllow = [
   ["bash", "ps -p 1 -o comm"],
   ["bash", "command -v node"],
   ["read", "/home/coder/.pi/agent/skills/x/SKILL.md"],
+  ["read", "/home/coder/.pi/agent/npm/node_modules/@scope/pkg/skills/x/SKILL.md"],
+  ["read", "~/.pi/agent/npm/node_modules/@scope/pkg/skills/x/SKILL.md"],
+  ["read", "/home/coder/.pi/agent/git/github.com/user/repo/skills/x/SKILL.md"],
   ["read", "/home/coder/.pi/agent/settings.json"],
   ["find", "/home/coder"],
 ];
@@ -1349,6 +1362,8 @@ check("globTargetsSecret: key suffix", globTargetsSecret("cat server.k?y") === "
 check("globTargetsSecret: literal suffix left to the leak rules", globTargetsSecret("ls *.pem") === undefined);
 check("AGENT_DIR_RE: safe entry", !AGENT_DIR_RE.test("ls ~/.pi/agent/skills/x"));
 check("AGENT_DIR_RE: unlisted entry", AGENT_DIR_RE.test("cat ~/.pi/agent/models.json"));
+check("AGENT_DIR_RE: package dir", !AGENT_DIR_RE.test("cat ~/.pi/agent/npm/node_modules/p/skills/x/SKILL.md"));
+check("AGENT_DIR_RE: out of a package dir", AGENT_DIR_RE.test("cat ~/.pi/agent/git/../models.json"));
 
 // RULE_OVERRIDES: each replaces a vendored rule that still ships exactly the
 // pattern it was written for, so a policies refresh cannot silently swap in a
