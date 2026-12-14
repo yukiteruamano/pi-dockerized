@@ -5,7 +5,128 @@ Notable changes per release. The guard version is `GUARD_VERSION` in
 Releases up to 0.18.1 were `pi-dockerized`, a Docker wrapper around the same
 guard; their entries are kept below for history.
 
-## Unreleased — guard 14
+## Unreleased — guard 15
+
+Reinstall after pulling (`./install.sh --system`, or without `--system`):
+`auto.conf` is detected again and gains the `mount.tool=` lines.
+
+### Destructive actions: asked about, or refused in strict (guard 15)
+
+- New tier between allow and block (`destructive.mjs`): a recursive `rm` (or
+  `rm *`) or a sweeping `find … -delete`/`-exec rm` aimed at the project
+  root, the home, a parent of either or anything outside the project and the
+  scratch dirs; `git checkout -f`, `checkout -- .`, `restore .`,
+  `stash clear`, `branch -D`, `reflog expire`, `gc --prune=now`,
+  `update-ref -d`, `filter-branch`, `git rm -r .`; `shred`/`wipe`/`srm`;
+  `mv … /dev/null`; a `chmod -R` that strips every permission; a redirect or
+  write over an existing `.env`; interpreter code that deletes the home or
+  the working directory; an unmodelled tool whose name says it deletes.
+- `balanced` and `off` ask through Pi's dialog (`ctx.ui.confirm`), once per
+  call, with the reason and the redacted command. No dialog (print mode,
+  RPC) or a failing one: refused. `strict` refuses. Deleting named paths
+  inside the project (`rm -rf node_modules dist`,
+  `find . -name "*.log" -delete`) stays ordinary work.
+- `git clean -f`, `git reset --hard` and forced, mirroring or deleting pushes
+  stay refused in every mode with Git hardening; with
+  `setting.git_hardening=false` they are destructive actions (asked about,
+  refused in `strict`) instead of allowed.
+- `evaluateToolCall` returns `{ ask: true, reason, rule }` for them;
+  `modeOptions(mode)` holds what a mode means. The self-test has canaries
+  for the three verdicts.
+- The audit log records every answer (`approved`, `declined`, `no-dialog`), a
+  line per session start (guard, policy, rule count) and guard errors with
+  their detail. Its default path is the agent dir's `audit.log`.
+
+### False positives (guard 15)
+
+Checked against a corpus of everyday calls (`tests/corpus/benign.json`,
+about 200 that must pass in `balanced` and `off`), with hostile neighbours
+that must still fail (`tests/corpus/hostile.json`). Now passing:
+
+- **Words, not substrings** (`words.mjs`): the dangerous-command backstops
+  match a program being run. `cat src/shutdown.ts`, `git log --grep reboot`,
+  `command -v dd`, `npm run mkfs-test`, `dd if=a of=b.img` (only block
+  devices are refused) and `rm -rf ./build/` no longer trip them. In
+  `balanced`/`off` the privilege tools count where they are run, not where
+  they are named (`grep -r sudo docs`); `strict` keeps the vendored word
+  rules. `find … -exec PROGRAM` counts as running it.
+- **Dotenv templates and neighbours:** `.env.example`, `.sample`,
+  `.template`, `.dist`, `.defaults` and `.envrc` are readable; a dotenv name
+  as a search pattern (`grep -rn '.env' src`, `rg "\.env\b"`) is a pattern,
+  while `grep KEY .env` is still a read.
+- **Key-like names:** source files and identifiers (`key.ts`,
+  `primary_key`, `API_KEY` as a pattern, `src/credentials/index.ts`) are not
+  key files; `deploy_key`, `id_rsa`, `*.pem`, `*.key` and globs that can
+  match them still are, also behind `xargs` or `find -exec`.
+- **`.npmrc`:** the project's own is configuration and readable; one outside
+  the project (`~/.npmrc`, or through a symlink that leaves it) is refused.
+- **Environment:** `declare -x NAME=value` and `export NAME=value` pass; the
+  bare dumps do not. Removing a stale `.git/index.lock` passes.
+- **`balanced` drops** the vendored rules a built-in backstop already
+  enforces more precisely (`cat-env`, `cat-pem`, `cat-key`,
+  `cat-credentials`, `systemd-run`, `nsenter`, ...; listed with the reason
+  in `balanced-excluded.json`) and `dos-devzero`.
+- The fork-bomb rule is a linear scan now (`forkBomb`): the back-reference
+  regex it replaces took seconds on a 32 KiB input.
+
+Kept refused on purpose (each with its reason in the corpus): bare `env`,
+`nmap` (allow it in `allow.json`), `git config --global --add
+safe.directory`, `--env-file .env`, `source .env`, editing or deleting `.env` from the shell,
+`git add .env`, a file named just `key`.
+
+### Caches and toolchain homes persist
+
+- `~/.cache` is mounted read-write (without `pi-guard`, Claude's, Emacs's and
+  the browsers' directories, thumbnails and keyring files), so uv, pip, Go
+  and Playwright downloads are kept in the toolbox home.
+- New `mount.tool=DIR` (repeatable): a toolchain home, read-write. The
+  installer detects `CARGO_HOME` (`~/.cargo`), the first `GOPATH` entry
+  (`~/go`), `BUN_INSTALL` (`~/.bun`) and the pnpm store under `PNPM_HOME`.
+  Token files (`credentials`, `credentials.toml`) are masked. Protected
+  places and what runs at login (`~/.local`, `~/.config/...`, `~/.ssh`) are
+  refused.
+- Their program directories (`DIR/bin` and PATH directories inside) are
+  read-only in every policy mode: a session runs those tools but cannot
+  replace, add or remove one, since the shell runs them outside the sandbox
+  too. `go install`, `cargo install`, `bun add -g`, `pnpm add -g` and
+  `uv tool install` are done outside the session. Project-local work is
+  unaffected (`go get`/`build`/`test`, `GOBIN=$PWD/bin go install`,
+  `cargo add`/`build`, `cargo install --root .tools`, `uv venv`/`add`/`run`,
+  `pnpm add`, `bun add`): checked with the real toolchains in the sandbox.
+- `hide=` works inside a mount. Mounts are bound parent before child, each
+  with one mode (`ro`, `rw`, `hide`, read-only empty, masked file).
+
+### Time zone and inherited variables
+
+- The session has the toolbox's time zone: `/etc/localtime` resolves to the
+  zone file, and `TZ` is set to the zone's name unless exported.
+- Passed by default besides the terminal and locale: more terminal
+  identification (`TERM_PROGRAM`, `COLORFGBG`, `KONSOLE_VERSION`, `TMUX`,
+  ...), every `LC_*`, `FORCE_COLOR`/`CLICOLOR`, `EDITOR`, `VISUAL`, `PAGER`,
+  `LESS`, `LS_COLORS`; and, only when they name a directory the sandbox
+  mounts, `GOPATH`, `GOBIN`, `GOCACHE`, `GOMODCACHE`, `CARGO_HOME`,
+  `RUSTUP_HOME`, `RUST_SRC_PATH`, `BUN_INSTALL`, `PNPM_HOME`, `UV_CACHE_DIR`
+  and `XDG_{CACHE,CONFIG,DATA,STATE}_HOME`.
+- `pi-guarded --check` lists every home mount with its mode, the toolchain
+  homes, the time zone and the names of the variables passed.
+- Not carried in, by design: the display, D-Bus and Qt/GTK theming.
+
+### End-to-end check (`pi-guarded --check`)
+
+- New `e2e-check.mjs` in the guard (so the manifest covers it): inside the
+  session's sandbox it starts the installed Pi through its SDK (no model
+  call) and verifies that Pi loaded this guard once, that a `tool_call`
+  handler is registered, that canary calls sent through Pi's pre-tool hook
+  are refused or allowed as the policy says, and that the audit log records
+  them; it warns about built-in tools the policy does not model and
+  summarises a week of `audit.log`. No tool runs; the canaries name paths
+  that do not exist.
+- `--check` always runs it: exit 5 when it fails or cannot run. A session
+  runs it when Pi's version, the guard, the policy, the settings or the
+  packages changed since it last passed (stamp in `~/.cache/pi-guard`); a
+  failure stops the launch, an SDK it cannot drive is a warning.
+- `install.sh` verifies with `--check` before starting Pi;
+  `install-system.sh` requires `guard/e2e-check.mjs` in the stage.
 
 ### MCP content is data, not shell (guard 14)
 

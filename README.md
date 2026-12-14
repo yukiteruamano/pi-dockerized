@@ -8,8 +8,10 @@ Two layers, both installed by `install.sh`:
 
 - **`pi-security-guard`** (`extensions/pi-security-guard/`): a Pi extension
   that checks every tool call (bash, read, write, edit, MCP...) against
-  backstops and the vendored policy sets (`policies/`) and blocks or asks.
-  Pi auto-discovers it, so a plain `pi` and every subagent load it.
+  backstops and the vendored policy sets (`policies/`) and blocks it, or asks
+  you first when it is destructive (a recursive delete of the project or the
+  home, discarding Git work...). Pi auto-discovers it, so a plain `pi` loads
+  it too.
 - **`pi-guarded`** (`bin/pi-guarded`): starts Pi inside a
   [bubblewrap](https://github.com/containers/bubblewrap) sandbox (`bwrap`,
   unprivileged, present in every Fedora toolbox) after checking the guard:
@@ -17,9 +19,11 @@ Two layers, both installed by `install.sh`:
 | Protection | How |
 |---|---|
 | Guard integrity | root-owned install (`--system`), SHA-256 manifest, self-test before every launch (fail closed, exit 5) |
+| Guard still wired | end-to-end check: the installed Pi loads the guard and sends its tool calls through it (`--check`, and once after every Pi, guard, settings or package change) |
+| Destructive actions | `balanced`/`off`: the guard asks before each one; `strict`: refused |
 | Pi settings | security keys checked before every launch (`share/ext-agent.mjs`) |
 | Clean environment | rebuilt from nothing; secrets only from `~/.config/pi-guard/env` or by name |
-| Private filesystem | tmpfs over the host home, the toolbox home, all of `/run`, `/tmp`, the host's journal and core dumps; only the project and `/tmp/pi` writable |
+| Private filesystem | tmpfs over the host home, the toolbox home, all of `/run`, `/tmp`, the host's journal and core dumps; writable: the project, `/tmp/pi`, `~/.cache` and the toolchain homes' caches (Go, Cargo, Bun, the pnpm store); their program directories read-only |
 | Git metadata | `.git`/`.gitmodules` (nested too, worktrees) bound read-only; post-session check of hooks and config |
 | No privileges | `no_new_privs`, all capabilities dropped; `sudo` cannot elevate |
 
@@ -31,9 +35,11 @@ install-system.sh       the only root step: copies a checked stage to /opt/pi-gu
 bin/pi-guarded          the launcher
 share/                  AGENTS.md (sandbox rules), settings.base.json,
                         ext-agent.mjs, config.example, allow.json.example
-extensions/pi-security-guard/   the guard
+extensions/pi-security-guard/   the guard (policy, backstops, destructive
+                        actions, self-test, end-to-end check)
 policies/               vendored pattern sets (scripts/refresh-policies.sh)
-tests/                  guard, settings and install tests
+tests/                  guard, settings and install tests; tests/corpus/ holds
+                        calls that must pass, be asked about or be refused
 ```
 
 Requirements in the toolbox: `node` (22+), `bwrap`, `sha256sum`, and Pi
@@ -47,14 +53,14 @@ detected):
 ```bash
 ./install.sh --system --dry-run           # what would be detected and changed; writes nothing
 ./install.sh --system --enforce-settings  # install (sudo asks for the password once), detect, verify
-cd ~/GIT/my-project && pi-guarded --check # preflight + what the sandbox will look like
+cd ~/GIT/my-project && pi-guarded --check # preflight, what the sandbox will look like, end-to-end check
 pi-guarded                                # Pi, sandboxed
 ```
 
 ### System install (`--system`, recommended)
 
 The guard, its manifest, the launcher, `AGENTS.md` and `system.conf` go to the
-**toolbox's** `/opt/pi-guard` (the container's own `/opt`, never the
+**toolbox's** `/opt/pi-guard` (the toolbox's own `/opt`, never the
 immutable host's), owned by root: without the toolbox's `sudo` password no
 process of yours can change them, so the manifest is a real trust anchor.
 
@@ -63,7 +69,7 @@ process of yours can change them, so the manifest is a real trust anchor.
   regular files in the expected layout, copies it, sets `root:root`, `0644`/
   `0755`, writes the manifest and swaps it in.
 - Your side gets links: `~/.pi/agent/extensions/pi-security-guard` (so a plain
-  `pi` and every subagent load the root-owned guard), `~/.local/bin/pi-guarded`
+  `pi` loads the root-owned guard), `~/.local/bin/pi-guarded`
   and, when you have none of your own, `~/.pi/agent/AGENTS.md`.
 - `system.conf` holds **floors**: `--policy MODE` (default `balanced`), Git
   hardening (always), Git read-only (`--git-writable` drops this one and
@@ -89,8 +95,10 @@ setting.git_readonly=false
 
 `.git` is then writable inside the sandbox, so `git add`, `commit`, `stash`,
 `fetch` and `tag` work. Hardening stays a floor: `git clean -f`,
-`reset --hard` and forced, mirroring or deleting pushes are refused, plain
-pushes ask first, the file tools and shell redirects still cannot write into
+`reset --hard` and forced, mirroring or deleting pushes are refused in every
+mode (run them yourself, outside the session), the other commands that
+discard work (`checkout -- .`, `restore .`, `stash clear`, `branch -D`, ...)
+ask first, the file tools and shell redirects still cannot write into
 `.git` (hooks, config), unsafe `git config` keys are refused, and the
 post-session check reports hooks and risky config changed during the session.
 Commits use your identity: the session's `~/.gitconfig` is synthesized from
@@ -137,13 +145,20 @@ Without `--system` everything is user-owned (below): fine where there is no
 `sudo`, but a process of yours outside the sandbox could rewrite the guard and
 its manifest together.
 
-The install ends by starting Pi in the sandbox (`pi --version`) to verify the
-whole chain. It detects, into `~/.config/pi-guard/auto.conf` (rewritten by
-every install):
+The install ends with `pi-guarded --check` in an empty project (the preflight
+and the end-to-end check) and by starting Pi in the sandbox (`pi --version`),
+to verify the whole chain. It detects, into `~/.config/pi-guard/auto.conf`
+(rewritten by every install):
 
 - the PATH directories under the home (mounted read-only) and the tool roots
   their links point into (`~/.local/share/uv` for a linked Python, ...);
   protected ones (`~/.config/...`, `~/.composio`, ...) are listed, not mounted;
+- the toolchain homes (`mount.tool=`): `CARGO_HOME` (`~/.cargo`), the first
+  `GOPATH` entry (`~/go`), `BUN_INSTALL` (`~/.bun`) and the pnpm store under
+  `PNPM_HOME`, when they are under the home and look like that tool's
+  directory. They are mounted read-write, their program directories
+  read-only, so downloads and builds land in the toolbox home and are still
+  there next session (see "Caches and toolchain homes");
 - the variables `mcp.json`/`models.json` interpolate (`${WP_TOKEN}`) and the
   exported `*_API_KEY`/`*_API_TOKEN` ones, passed **by name**: values are read
   from the shell that starts `pi-guarded`, never stored;
@@ -158,8 +173,7 @@ It installs:
 
 - `~/.pi/agent/extensions/pi-security-guard/`: the guard, the vendored
   policies and `site.json` (this home, its `/home` ↔ `/var/home` spellings and
-  the scratch dir). Auto-discovered, so a plain `pi` and every subagent load
-  it too.
+  the scratch dir). Auto-discovered, so a plain `pi` loads it too.
 - `~/.pi/agent/AGENTS.md`: the sandbox rules (only when absent; `--force-agents`
   replaces it after a backup).
 - `~/.local/share/pi-guard/`: the manifest, `ext-agent.mjs` and the reference
@@ -179,10 +193,11 @@ pi-guarded [PI ARGS]          # Pi in the current directory (the project)
 pi-guarded --policy strict    # one run in another policy mode
 pi-guarded --shell            # bash in the same sandbox, to see what Pi sees
 pi-guarded --dry-run          # print the bwrap command
+pi-guarded --check            # preflight, mounts and variables, end-to-end check
 ```
 
-Inside the sandbox only the project and `/tmp/pi` are writable, plus the agent
-dir's runtime state (`sessions/`, `auth.json`, `mcp-auth.json`, `mcp.log`,
+Inside the sandbox the project, `/tmp/pi`, `~/.cache` and the toolchain homes
+are writable, plus the agent dir's runtime state (`sessions/`, `auth.json`, `mcp-auth.json`, `mcp.log`,
 `audit.log`, `models-store.json` and the `agent.rw=` entries). The agent dir
 itself is a tmpfs with each existing entry bound on top, so the lock
 directories Pi creates next to `auth.json`/`settings.json`/`trust.json`,
@@ -192,7 +207,74 @@ writable in the session, unchanged on disk, so packages that rewrite their
 files at every start (rpiv-pi's agent manifest) work without changing what
 later sessions load. The home is an
 empty tmpfs with what the layers mount (`~/.local/bin`, `~/.npm`,
-`~/.pi-lens`, the detected tools) and the synthesized `~/.gitconfig`.
+`~/.pi-lens`, `~/.cache`, the detected tools and toolchain homes) and the
+synthesized `~/.gitconfig`.
+
+### Caches and toolchain homes
+
+A toolbox with its own home keeps the host's home clean, so what a session
+downloads belongs in that toolbox home, not in a tmpfs lost on exit:
+
+- **`~/.cache`** is mounted read-write (uv, pip, Go's build cache, ccache,
+  Playwright, ...). Hidden inside it: `pi-guard`, Claude's, Emacs's and the
+  browsers' directories, thumbnails and keyring files.
+- **Toolchain homes** (`mount.tool=DIR`: detected by the installer, or yours
+  in the config) are mounted read-write: Go's module cache, Cargo's registry
+  and Git checkouts, Bun's install cache, the pnpm store. Their token files
+  (`credentials`, `credentials.toml`) are masked.
+- **Their program directories** (`DIR/bin` and the PATH directories inside)
+  hold what your shell also runs *outside* the sandbox, so they are
+  **read-only in every policy mode**: the tools run, but a session cannot
+  replace, add or remove one (a `bin` that does not exist yet is an empty
+  read-only directory). `go install`, `cargo install`, `bun add -g`,
+  `bun upgrade`, `pnpm add -g` and `uv tool install` fail there with
+  "read-only file system": run them yourself, outside the session.
+- **Project-local work is unaffected**, because it writes to the project and
+  the caches: `go get`/`build`/`test`/`run`, `go get -tool`,
+  `GOBIN=$PWD/bin go install …`; `cargo add`/`build`/`test`,
+  `cargo install --root .tools …`; `uv venv`/`add`/`sync`/`run`, `uvx`,
+  `python -m venv` with `pip`; `pnpm add`/`install`/`dlx`/`exec`;
+  `bun add`/`install`/`x`; `make`, `gcc` (ccache). In `strict` the vendored
+  rules also refuse `go install` and `cargo install` wherever they install.
+- The variables that say where those directories are reach the session when
+  they point at something mounted: `GOPATH`, `GOBIN`, `GOCACHE`,
+  `GOMODCACHE`, `CARGO_HOME`, `RUSTUP_HOME`, `BUN_INSTALL`, `PNPM_HOME`,
+  `UV_CACHE_DIR`, `XDG_CACHE_HOME`... `pi-guarded --check` lists every mount
+  with its mode and the names of the variables passed.
+
+A cache is shared with what you run outside the sandbox: a session can leave
+a build artifact there that a later build of yours picks up. Hide a
+directory with `hide=`, or set `setting.autodetect=false` and list your own
+mounts.
+
+### Destructive actions
+
+Some calls are not attacks but cost work when they go wrong. The guard
+recognises them (`destructive.mjs`):
+
+| Action | What counts |
+|---|---|
+| Recursive deletes | `rm -r` (or `rm *`) aimed at the project root, the home, a parent of either, or anything outside the project and the scratch dirs (`~/.cache/x`, a toolchain home) |
+| Sweeping `find` | `find … -delete` / `-exec rm` over the home or outside, or over the whole project with no `-name`-like test |
+| Discarding Git work | `checkout -f`, `checkout -- .`, `restore .`, `stash clear`, `branch -D`, `reflog expire`, `gc --prune=now`, `update-ref -d`, `filter-branch`, `git rm -r .` |
+| Beyond recovery | `shred`, `wipe`, `srm`; `mv … /dev/null`; `chmod -R` that takes every permission away from the project or the home |
+| Overwriting a dotenv | a redirect or the write tool over a `.env` that exists |
+| Code that deletes trees | `python -c`/`node -e` deleting the home or the working directory recursively (`shutil.rmtree`, `fs.rmSync`, ...) |
+| Tools that delete | a tool the policy does not model whose name says so (`*_delete_*`, `*_remove_*`, `*_destroy_*`, `*_drop_*`, `*_purge_*`) |
+
+- **`balanced`, `off`:** Pi shows a dialog with the reason and the command;
+  you approve or decline that one call. Where there is no dialog (print
+  mode, RPC) it is refused.
+- **`strict`:** refused.
+- Deleting something named inside the project is ordinary work and passes:
+  `rm -rf node_modules dist`, `find . -name "*.log" -delete`.
+- `git clean -f`, `git reset --hard` and forced, mirroring or deleting pushes
+  are not asked about: with Git hardening (the default, and a floor of the
+  system install) they are refused in every mode.
+- The backstops are not negotiable: `rm -rf /`, a secret read or a host
+  escape is refused, never asked.
+
+Every answer is in the audit log (`approved`, `declined`, `no-dialog`).
 
 What a toolbox shares with the host and the sandbox does not show: all of
 `/run` (the host root at `/run/host`, the session and system buses,
@@ -201,7 +283,12 @@ journald, resolved, Kerberos KCM, pcscd, avahi, udev and logind state), `/tmp`
 (`/var/log/journal`) and core dumps. The `/etc` files a toolbox links into
 `/run/host` (`resolv.conf`, `hosts`, `host.conf`, `localtime`) and the
 toolbox markers (`/run/.containerenv`, `/run/.toolboxenv`) are bound back
-read-only, so DNS, `/etc/hosts` and the time zone work. Nothing the
+read-only, so DNS and `/etc/hosts` work. The time zone is the toolbox's:
+`/etc/localtime` resolves to the same zone file, and `TZ` is set to its name
+unless you export your own. Besides the terminal and locale variables, the
+session gets the editor and pager names and the directory variables above;
+nothing else from your shell (no `DISPLAY`, `WAYLAND_DISPLAY`, `DBUS_*`,
+`XDG_RUNTIME_DIR`, and `SSH_AUTH_SOCK` only with a forwarded agent). Nothing the
 launcher writes goes to that shared `/tmp`: its scratch files live in
 `~/.cache/pi-guard`.
 
@@ -225,7 +312,40 @@ Inside the sandbox Pi still tells when a new version or package update is
 out. A package the settings name but `~/.pi/agent/npm` does not hold is
 reported by the preflight and skipped (Pi cannot install it into the
 read-only agent dir). Packages must come from `npm:`, `git:` or `https:`;
-a local path in `packages` stops the launch. Blocked calls are in `~/.pi/agent/audit.log`.
+a local path in `packages` stops the launch.
+
+### After an update: `pi-guarded --check`
+
+The preflight proves the guard is intact and judges calls correctly. The
+end-to-end check proves the Pi that is installed still *asks* it. Inside the
+session's sandbox it starts Pi through Pi's own SDK (the same discovery of
+extensions and packages; no model is called) and verifies that:
+
+- Pi loaded this guard, once, and a `tool_call` handler is registered;
+- canary calls sent through the hook Pi runs before every tool are refused
+  (a credential file, a dotenv file, a private key, a write outside the
+  project, a write to Git metadata, a destructive action with nobody to
+  ask) and ordinary ones pass. No tool runs, and every canary names a path
+  that does not exist;
+- the audit log records the session start and each refusal;
+- Pi has no built-in tool the policy does not model (a warning).
+
+It ends with a summary of the last week of `audit.log`, guard errors
+included. `--check` always runs it and fails (exit 5) when it fails or
+cannot run. A session runs it once whenever Pi's version, the guard, the
+policy, the settings or the installed packages changed since it last passed:
+a failure stops the launch; when it cannot run (a Pi whose SDK it cannot
+drive) the session starts with a warning. Without a managed Pi install
+(`~/.pi/agent/install`) there is no SDK to start and it is skipped.
+
+### The audit log
+
+`~/.pi/agent/audit.log` (JSON lines, credentials redacted) holds a line per
+session start (guard version, policy, rule count), per refused call (tool,
+rule, target), per destructive action with your answer, and per guard error
+(`guard/error`: the call was refused because the guard itself failed). The
+state files Pi keeps in the agent dir's tmpfs are lost with the session;
+this log is where to look when something misbehaved.
 
 ## Limits
 
@@ -264,6 +384,13 @@ a local path in `packages` stops the launch. Blocked calls are in `~/.pi/agent/a
 - **Desktop.** No Wayland/X11 socket and no D-Bus: Pi copies through OSC 52
   (the terminal's clipboard), image paste from the clipboard (`wl-paste`)
   and opening a browser do not work. Pasting text into the terminal does.
+  Qt/GTK theming is not carried in: Pi is a terminal program and takes its
+  colours from the terminal, and no graphical program can start in the
+  session.
+- **The destructive tier reads the command text.** A delete inside a script
+  the session wrote, one built at run time, or one a remote command does
+  (`ssh host 'rm -rf …'`, `curl -X DELETE`) is not seen.
+  `tests/corpus/hostile.json` lists the known gaps. Commit often.
 - **Themes and settings.** `settings.json` is read-only in the session: a
   theme picked there (`/settings`) lasts until Pi exits; set it with a plain
   `pi` or in the file. Light/dark detection works (the terminal's answer,

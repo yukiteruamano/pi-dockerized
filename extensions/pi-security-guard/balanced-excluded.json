@@ -56,7 +56,7 @@
       ]
     },
     {
-      "reason": "Load and stress generators, and loop rules that match any loop with `&&` or `2>&1`; resource abuse is bounded by the sandbox limits instead",
+      "reason": "Load and stress generators, and loop rules that match any loop with `&&` or `2>&1`. Nothing bounds resource use in their place (bubblewrap sets no limits); the classic fork bomb is a backstop of its own",
       "ids": [
         "stress-1",
         "stress-2",
@@ -69,7 +69,8 @@
         "fork-bomb-3",
         "fork-bomb-4",
         "dos-yes",
-        "dos-yes-pipe"
+        "dos-yes-pipe",
+        "dos-devzero"
       ]
     },
     {
@@ -95,6 +96,25 @@
         "xxd-exfil",
         "hexdump-tool",
         "od-tool"
+      ]
+    },
+    {
+      "reason": "Rules a built-in backstop already enforces, more precisely: the backstop judges the command that runs and the file it reads (`grep -rn sudo docs/`, `grep -rn '.env' src`, `cat x.json | jq .key` and `declare -x NODE_ENV=test` only name a word), the vendored regex matches the word anywhere",
+      "ids": [
+        "sudo",
+        "systemd-run",
+        "nsenter",
+        "cat-env",
+        "less-env",
+        "more-env",
+        "head-env",
+        "tail-env",
+        "grep-env",
+        "cat-pem",
+        "cat-key",
+        "cat-credentials",
+        "env-direct-6",
+        "dd-devzero"
       ]
     },
     {

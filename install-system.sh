@@ -16,7 +16,8 @@ set -e # Exit on first error
 SYSTEM_DIR=/opt/pi-guard
 # Every file a stage may (and must) hold, relative to it. guard/ is checked
 # separately: its files are the guard's.
-REQUIRED=(system.conf AGENTS.md ext-agent.mjs settings.base.json bin/pi-guarded guard/index.ts guard/site.json guard/selftest.mjs)
+REQUIRED=(system.conf AGENTS.md ext-agent.mjs settings.base.json bin/pi-guarded guard/index.ts guard/site.json
+    guard/selftest.mjs guard/e2e-check.mjs)
 
 die() {
     printf '[install-system] ERROR: %s\n' "$*" >&2

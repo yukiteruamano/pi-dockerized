@@ -123,8 +123,8 @@ HIDDEN_ALWAYS=(/run /tmp /var/mnt /var/log/journal /var/lib/systemd/coredump)
 RUN_KEEP=(/run/.containerenv /run/.toolboxenv /run/.toolbxenv)
 
 # Agent-dir and home paths a read-write mount (or the project) may never be:
-# what the user's shell, desktop or PATH run outside the sandbox.
-persistence_target() {
+# what the user's shell or desktop run outside the sandbox...
+persistence_fixed() {
     local src="$1" p
     for p in "$HOME_REAL/.local/bin" "$HOME_REAL/.local/share/applications" \
         "$HOME_REAL/.local/share/systemd" "$HOME_REAL/.local/share/flatpak" \
@@ -133,6 +133,14 @@ persistence_target() {
     done
     [ "$(dirname "$src")" = "$HOME_REAL" ] && [[ "${src##*/}" == .* ]] && [ ! -d "$src" ] &&
         return 0 # ~/.bashrc, ~/.profile, ~/.zshenv, ...
+    return 1
+}
+# ...and what its PATH runs. A toolchain home (mount.tool) is the one
+# read-write mount that may hold a PATH directory: the guard asks before a
+# session installs into it, and strict keeps it read-only (add_home_mounts).
+persistence_target() {
+    local src="$1" p
+    persistence_fixed "$src" && return 0
     local part
     local -a parts=()
     IFS=: read -r -a parts <<<"$SANDBOX_PATH"
@@ -184,20 +192,58 @@ GPG_AGENT=false
 ENV_FILE="$CONFIG_DIR/env"
 # shellcheck disable=SC2088 # expanded by expand_tilde
 SANDBOX_PATH="~/.local/bin:/usr/local/bin:/usr/bin:/bin"
-ENV_PASS=(TERM COLORTERM TERM_PROGRAM TERM_PROGRAM_VERSION COLORFGBG LANG LC_ALL LC_CTYPE TZ NO_COLOR)
+# Variables passed by name when the calling shell has them, silently skipped
+# when it does not: what the terminal says about itself (Pi picks key
+# handling, images and colors from it), the locale, and the user's editor and
+# pager. Never a socket or a session bus (DISPLAY, WAYLAND_DISPLAY,
+# XAUTHORITY, DBUS_*, SSH_ASKPASS, KONSOLE_DBUS_*): the sandbox has none.
+ENV_PASS=(TERM COLORTERM TERM_PROGRAM TERM_PROGRAM_VERSION COLORFGBG LANG LC_ALL LC_CTYPE TZ NO_COLOR
+    FORCE_COLOR CLICOLOR CLICOLOR_FORCE
+    KONSOLE_VERSION TMUX STY ZELLIJ KITTY_WINDOW_ID GHOSTTY_RESOURCES_DIR WEZTERM_PANE
+    ITERM_SESSION_ID WT_SESSION ALACRITTY_WINDOW_ID VTE_VERSION
+    LANGUAGE LC_NUMERIC LC_TIME LC_COLLATE LC_MONETARY LC_MESSAGES LC_PAPER LC_NAME LC_ADDRESS
+    LC_TELEPHONE LC_MEASUREMENT LC_IDENTIFICATION CHARSET
+    EDITOR VISUAL PAGER LESS LS_COLORS LSCOLORS)
 DEFAULT_PASS_COUNT=${#ENV_PASS[@]}
+# Variables that name a directory (`:`-separated for GOPATH): passed only
+# when every directory they name is visible in the sandbox, so a tool never
+# gets pointed at a place that is hidden or empty there.
+ENV_PASS_PATHS=(GOPATH GOBIN GOCACHE GOMODCACHE CARGO_HOME RUSTUP_HOME RUST_SRC_PATH BUN_INSTALL
+    PNPM_HOME UV_CACHE_DIR XDG_CACHE_HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME)
 # ~/.gitconfig is not mounted (in a toolbox it is often the host's, with
 # credential helpers and url rewrites): the session gets a synthesized one
 # with the identity and the harmless keys (GIT_SAFE_KEYS).
 # shellcheck disable=SC2088 # expanded by expand_tilde
 MOUNT_RO=("~/.local/bin")
+# ~/.cache is the toolbox's own (build caches, package downloads): kept, so a
+# session does not download and compile everything again. It is shared with
+# what runs outside the sandbox; CACHE_HIDDEN stays out.
 # shellcheck disable=SC2088 # expanded by expand_tilde
-MOUNT_RW=("~/.npm" "~/.pi-lens")
+MOUNT_RW=("~/.npm" "~/.pi-lens" "~/.cache")
 # The defaults above are conveniences: one that resolves to a protected place
 # (a toolbox ~/.gitconfig linked to the host's) is skipped with a warning.
 # Mounts from auto.conf or config that do are an error.
 DEFAULT_RO_COUNT=${#MOUNT_RO[@]}
 DEFAULT_RW_COUNT=${#MOUNT_RW[@]}
+# Entries of ~/.cache the sandbox never shows: the launcher's own scratch
+# files, other agents' state, and caches a desktop program loads code or
+# private data from (Emacs' native-compiled lisp, browser caches, thumbnails).
+CACHE_HIDDEN=(pi-guard claude claude-cli-nodejs emacs mozilla chromium google-chrome
+    BraveSoftware microsoft-edge vivaldi thumbnails)
+# Toolchain homes (mount.tool; install.sh detects cargo's, go's and bun's):
+# read-write, downloads and build caches included. Their bin/ and any other
+# directory of theirs on PATH hold programs that run outside the sandbox too:
+# read-only in every policy mode (TOOL_BINS), so a session can run them but
+# never replace or add one. Installing a tool is done outside the session.
+TOOL_HOMES=()
+TOOL_BINS=()
+# Files of a toolchain home that hold a registry token.
+TOOL_SECRETS=(credentials credentials.toml)
+# Every home mount, canonical source -> ro|rw|hide|empty|mask (add_home_mounts).
+declare -A MOUNT_MODE=()
+HIDDEN_DIRS=()
+# The zone /etc/localtime names, when the sandbox has its data.
+TZ_NAME=""
 AGENT_RW=()
 # Agent-dir directories that look writable in the session but keep nothing:
 # a discarded overlay (packages that rewrite their files at every start, as
@@ -246,6 +292,7 @@ load_config_file() {
         env.pass) ENV_PASS+=("$value") ;;
         mount.ro) MOUNT_RO+=("$value") ;;
         mount.rw) MOUNT_RW+=("$value") ;;
+        mount.tool) TOOL_HOMES+=("$value") ;;
         agent.rw) AGENT_RW+=("$value") ;;
         agent.tmp) AGENT_TMP+=("$value") ;;
         hide) HIDE+=("$value") ;;
@@ -481,6 +528,7 @@ seed_state() {
         [ -f "$AGENT_DIR/$f" ] || : >"$AGENT_DIR/$f"
     done
     [ -d "$HOME/.npm" ] || mkdir -p "$HOME/.npm"
+    [ -d "$HOME/.cache" ] || mkdir -p "$HOME/.cache"
 }
 
 # --- project -------------------------------------------------------------------
@@ -647,6 +695,133 @@ add_worktree_common() {
     GIT_RO_COUNT=$((GIT_RO_COUNT + 1))
 }
 
+# Home content: toolchain homes, read-only mounts, read-write mounts, then
+# what stays hidden inside them. Collected in MOUNT_MODE and bound parent
+# before child, so a mount inside another keeps its own mode (a read-only
+# bin/ in a writable toolchain home, a hidden entry of ~/.cache).
+add_home_mounts() {
+    local src i p part bin mode
+    local -a parts=() path_dirs=() bins=()
+    MOUNT_MODE=()
+    TOOL_BINS=()
+    IFS=: read -r -a parts <<<"$SANDBOX_PATH"
+    for part in "${parts[@]}"; do
+        [ -n "$part" ] && path_dirs+=("$(canonical "$(expand_tilde "$part")")")
+    done
+
+    for src in "${TOOL_HOMES[@]}"; do
+        src=$(canonical "$(expand_tilde "$src")")
+        protected_source "$src" && die "$E_CONFIG" "mount.tool '$src' is a protected location"
+        persistence_fixed "$src" &&
+            die "$E_CONFIG" "mount.tool '$src': the shell or desktop run what is there"
+        # One its tool has not made yet (cargo before its first download):
+        # made here, so the session writes to the toolbox and not to a tmpfs.
+        if [ ! -e "$src" ] && within "$src" "$HOME_REAL"; then
+            mkdir -p "$src" 2>/dev/null || true
+        fi
+        [ -d "$src" ] || continue
+        MOUNT_MODE[$src]=rw
+        bins+=("$src/bin")
+        for p in "${path_dirs[@]}"; do
+            [ "$p" != "$src/bin" ] && within "$p" "$src" && bins+=("$p")
+        done
+        for p in "${TOOL_SECRETS[@]}"; do
+            [ -f "$src/$p" ] && MOUNT_MODE[$src/$p]=mask
+        done
+    done
+    for i in "${!MOUNT_RO[@]}"; do
+        src=$(expand_tilde "${MOUNT_RO[$i]}")
+        [ -e "$src" ] || continue
+        src=$(canonical "$src")
+        if protected_source "$src"; then
+            [ "$i" -lt "$DEFAULT_RO_COUNT" ] ||
+                die "$E_CONFIG" "mount.ro '$src' is a protected location"
+            warn "default mount ${MOUNT_RO[$i]} skipped: it resolves to a protected location ($src)"
+            continue
+        fi
+        MOUNT_MODE[$src]=ro
+    done
+    for i in "${!MOUNT_RW[@]}"; do
+        src=$(expand_tilde "${MOUNT_RW[$i]}")
+        [ -e "$src" ] || continue
+        src=$(canonical "$src")
+        if protected_source "$src"; then
+            [ "$i" -lt "$DEFAULT_RW_COUNT" ] ||
+                die "$E_CONFIG" "mount.rw '$src' is a protected location"
+            warn "default mount ${MOUNT_RW[$i]} skipped: it resolves to a protected location ($src)"
+            continue
+        fi
+        if persistence_target "$src"; then
+            [ "$i" -lt "$DEFAULT_RW_COUNT" ] ||
+                die "$E_CONFIG" "mount.rw '$src': the shell, desktop or PATH run what is there; mount it read-only (a toolchain home: mount.tool)"
+            warn "default mount ${MOUNT_RW[$i]} skipped: the shell, desktop or PATH run what is there ($src)"
+            continue
+        fi
+        MOUNT_MODE[$src]=rw
+    done
+
+    # The programs of a toolchain home, unless a mount above names the
+    # directory itself: read-only whatever the policy mode. One that does not
+    # exist yet is an empty read-only directory, so a session cannot create
+    # the bin/ a shell already has on its PATH.
+    for bin in "${bins[@]}"; do
+        [ -n "${MOUNT_MODE[$bin]:-}" ] && continue
+        TOOL_BINS+=("$bin")
+        if [ -d "$bin" ]; then
+            MOUNT_MODE[$bin]=ro
+        else
+            MOUNT_MODE[$bin]=empty
+        fi
+    done
+
+    # Hidden inside a mount: the entries of ~/.cache that stay out, and every
+    # `hide` the mounts above would otherwise bring back.
+    local -a hides=("${HIDE[@]}")
+    for p in "${CACHE_HIDDEN[@]}"; do hides+=("$HOME_REAL/.cache/$p"); done
+    for p in "$HOME_REAL"/.cache/keyring-*; do [ -d "$p" ] && hides+=("$p"); done
+    for p in "${hides[@]}"; do
+        p=$(canonical "$(expand_tilde "$p")")
+        [ -d "$p" ] && mounted_mode "$p" >/dev/null && MOUNT_MODE[$p]=hide
+    done
+
+    [ "${#MOUNT_MODE[@]}" -gt 0 ] || return 0
+    while IFS= read -r -d '' src; do
+        mode="${MOUNT_MODE[$src]}"
+        case "$mode" in
+        ro) ro_bind "$src" ;;
+        rw) rw_bind "$src" ;;
+        hide) BWRAP+=(--tmpfs "$src") ;;
+        empty) BWRAP+=(--tmpfs "$src" --remount-ro "$src") ;;
+        mask) BWRAP+=(--ro-bind /dev/null "$src") ;;
+        esac
+    done < <(printf '%s\0' "${!MOUNT_MODE[@]}" | LC_ALL=C sort -z)
+}
+
+# The mode of the innermost home mount that holds $1 (ro, rw, hide, ...);
+# fails when none does.
+mounted_mode() {
+    local p="$1" d best=""
+    for d in "${!MOUNT_MODE[@]}"; do
+        within "$p" "$d" && [ "${#d}" -gt "${#best}" ] && best="$d"
+    done
+    [ -n "$best" ] && printf '%s' "${MOUNT_MODE[$best]}"
+}
+
+# True when the sandbox shows what is at $1 (a canonical path): a mount, the
+# project, or anything outside the hidden directories.
+sandbox_visible() {
+    local p="$1" d mode
+    if mode=$(mounted_mode "$p"); then
+        [ "$mode" = ro ] || [ "$mode" = rw ]
+        return
+    fi
+    within "$p" "$PROJECT" && return 0
+    for d in "${HIDDEN_DIRS[@]}"; do
+        within "$p" "$d" && return 1
+    done
+    return 0
+}
+
 build_bwrap_args() {
     local p
     BWRAP=(
@@ -669,18 +844,38 @@ build_bwrap_args() {
     local -a hidden=("${HIDDEN_ALWAYS[@]}")
     [ -n "$HOST_HOME_REAL" ] && hidden+=("$HOST_HOME_REAL")
     hidden+=("$HOME_REAL" "${HIDE[@]}")
+    HIDDEN_DIRS=()
     for p in "${hidden[@]}"; do
         p=$(canonical "$(expand_tilde "$p")")
-        [ -d "$p" ] && [ "$p" != / ] && BWRAP+=(--tmpfs "$p")
+        [ -d "$p" ] && [ "$p" != / ] || continue
+        BWRAP+=(--tmpfs "$p")
+        HIDDEN_DIRS+=("$p")
     done
     # /run/user/<uid> is 0700 as systemd makes it: GnuPG refuses a socket dir
     # under a looser one.
     BWRAP+=(--dir "$SCRATCH_DIR" --perms 0700 --dir "$RUN_USER")
+    # The time zone by name. A toolbox links /etc/localtime to the host's,
+    # itself a link into the host's zoneinfo: bound as a file, programs that
+    # read the zone's name from the link (Node, ICU) fall back to UTC. So the
+    # link is rebuilt onto the toolbox's own zoneinfo, and TZ names the zone.
+    local zone
+    zone=$(readlink -f /etc/localtime 2>/dev/null) || zone=""
+    TZ_NAME=""
+    if [[ "$zone" == */zoneinfo/* ]]; then
+        zone="${zone##*/zoneinfo/}"
+        [[ "$zone" =~ ^[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+)*$ ]] && [ -f "/usr/share/zoneinfo/$zone" ] &&
+            TZ_NAME="$zone"
+    fi
     local link target
     for link in /etc/*; do
         [ -L "$link" ] || continue
         target=$(readlink "$link")
-        [[ "$target" == /run/host/* ]] && [ -f "$target" ] && ro_bind "$target"
+        [[ "$target" == /run/host/* ]] || continue
+        if [ "$link" = /etc/localtime ] && [ -n "$TZ_NAME" ]; then
+            BWRAP+=(--symlink "/usr/share/zoneinfo/$TZ_NAME" "$target")
+        elif [ -f "$target" ]; then
+            ro_bind "$target"
+        fi
     done
     for p in "${RUN_KEEP[@]}"; do
         [ -f "$p" ] && ro_bind "$p"
@@ -754,34 +949,7 @@ build_bwrap_args() {
     # mount.ro of a real one, below, replaces it.
     [ -n "$GITCONFIG_DATA" ] && BWRAP+=(--ro-bind-data 9 "$HOME_REAL/.gitconfig")
 
-    # Extra home content, read-only then read-write.
-    local src i
-    for i in "${!MOUNT_RO[@]}"; do
-        src=$(expand_tilde "${MOUNT_RO[$i]}")
-        [ -e "$src" ] || continue
-        src=$(canonical "$src")
-        if protected_source "$src"; then
-            [ "$i" -lt "$DEFAULT_RO_COUNT" ] ||
-                die "$E_CONFIG" "mount.ro '$src' is a protected location"
-            warn "default mount ${MOUNT_RO[$i]} skipped: it resolves to a protected location ($src)"
-            continue
-        fi
-        ro_bind "$src"
-    done
-    for i in "${!MOUNT_RW[@]}"; do
-        src=$(expand_tilde "${MOUNT_RW[$i]}")
-        [ -e "$src" ] || continue
-        src=$(canonical "$src")
-        if protected_source "$src"; then
-            [ "$i" -lt "$DEFAULT_RW_COUNT" ] ||
-                die "$E_CONFIG" "mount.rw '$src' is a protected location"
-            warn "default mount ${MOUNT_RW[$i]} skipped: it resolves to a protected location ($src)"
-            continue
-        fi
-        persistence_target "$src" &&
-            die "$E_CONFIG" "mount.rw '$src': the shell, desktop or PATH run what is there; mount it read-only"
-        rw_bind "$src"
-    done
+    add_home_mounts
     # The host allow rules, read-only, where the guard is told to read them.
     if [ -f "$CONFIG_DIR/allow.json" ]; then
         ro_bind "$CONFIG_DIR/allow.json"
@@ -896,6 +1064,35 @@ signing_unavailable() {
 # Rebuild the environment from nothing: the pass-through names, the secrets
 # file and the guard's settings. Exported in a subshell (never on a command
 # line, where /proc/*/cmdline would show the secrets).
+# The names the session inherits from the calling shell: ENV_PASS (the
+# defaults and every env.pass) and the ENV_PASS_PATHS whose directories the
+# sandbox shows. Needs the mounts (build_bwrap_args).
+PASS_NAMES=()
+collect_env_pass() {
+    local name part ok
+    local -a parts=()
+    local -A seen=()
+    PASS_NAMES=()
+    for name in "${ENV_PASS[@]}"; do
+        [[ "$name" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || die "$E_CONFIG" "env.pass '$name' is not a variable name"
+        env_key_forbidden "$name" && die "$E_CONFIG" "env.pass '$name' controls the sandbox or the runtime"
+        [ -n "${!name+x}" ] && [ -z "${seen[$name]:-}" ] || continue
+        seen[$name]=1
+        PASS_NAMES+=("$name")
+    done
+    for name in "${ENV_PASS_PATHS[@]}"; do
+        [ -n "${!name:-}" ] && [ -z "${seen[$name]:-}" ] || continue
+        IFS=: read -r -a parts <<<"${!name}"
+        ok=true
+        for part in "${parts[@]}"; do
+            [[ "$part" == /* ]] && sandbox_visible "$(canonical "$part")" || ok=false
+        done
+        [ "$ok" = true ] || continue
+        seen[$name]=1
+        PASS_NAMES+=("$name")
+    done
+}
+
 launch_env() {
     local v name value lineno=0 path_out="" part
     local -a parts=()
@@ -904,10 +1101,8 @@ launch_env() {
     for part in "${parts[@]}" "$AGENT_REAL/bin"; do
         path_out="${path_out:+$path_out:}$(expand_tilde "$part")"
     done
-    for name in "${ENV_PASS[@]}"; do
-        [[ "$name" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || die "$E_CONFIG" "env.pass '$name' is not a variable name"
-        env_key_forbidden "$name" && die "$E_CONFIG" "env.pass '$name' controls the sandbox or the runtime"
-        [ -n "${!name+x}" ] && keep[$name]="${!name}"
+    for name in "${PASS_NAMES[@]}"; do
+        keep[$name]="${!name}"
     done
     while IFS= read -r v; do
         unset "$v" 2>/dev/null || true
@@ -943,6 +1138,7 @@ launch_env() {
 
     export HOME="$HOME_REAL" USER="$CURRENT_USER" LOGNAME="$CURRENT_USER" SHELL=/bin/bash
     export PATH="$path_out" TMPDIR=/tmp XDG_RUNTIME_DIR="$RUN_USER"
+    [ -z "${TZ:-}" ] && [ -n "$TZ_NAME" ] && export TZ="$TZ_NAME"
     [ -n "$SSH_SOCK_SRC" ] && export SSH_AUTH_SOCK="$SSH_SOCK_DEST"
     [ -n "$GPG_SOCK_SRC" ] && [ -n "$GPG_TTY_VALUE" ] && export GPG_TTY="$GPG_TTY_VALUE"
     # Pi's version check stays on (a read of pi.dev): the session says when a
@@ -1003,7 +1199,90 @@ summary() {
     info "Sandbox:  bwrap network=$net home=tmpfs host-home=hidden scratch=$SCRATCH_DIR"
     info "Git:      $git"
     info "Agents:   ssh=$([ -n "$SSH_SOCK_SRC" ] && echo on || echo off) gpg=$([ -n "$GPG_SOCK_SRC" ] && echo on || echo off) signing=$SIGNING"
-    info "Config:   autodetect=$AUTODETECT env-pass=${#ENV_PASS[@]} ro-mounts=${#MOUNT_RO[@]} rw-mounts=${#MOUNT_RW[@]} agent-rw=${#AGENT_RW[@]} agent-tmp=${#AGENT_TMP[@]}"
+    info "Config:   autodetect=$AUTODETECT ro-mounts=${#MOUNT_RO[@]} rw-mounts=${#MOUNT_RW[@]} tool-homes=${#TOOL_HOMES[@]} agent-rw=${#AGENT_RW[@]} agent-tmp=${#AGENT_TMP[@]}"
+    local tool_note="none"
+    [ "${#TOOL_BINS[@]}" -gt 0 ] && tool_note="read-only (${#TOOL_BINS[@]})"
+    info "Tools:    toolchain homes=${#TOOL_HOMES[@]} (read-write), their program directories: $tool_note"
+    # Names only: the values may be secrets.
+    info "Env:      tz=${TZ:-${TZ_NAME:-unknown}} passed: ${PASS_NAMES[*]:-none}"
+    if [ "$MODE" = check ] && [ "${#MOUNT_MODE[@]}" -gt 0 ]; then
+        local src
+        while IFS= read -r -d '' src; do
+            info "  mount   ${MOUNT_MODE[$src]}  $src"
+        done < <(printf '%s\0' "${!MOUNT_MODE[@]}" | LC_ALL=C sort -z)
+    fi
+}
+
+# --- end-to-end check ----------------------------------------------------------------
+# The preflight proves the guard is intact and judges calls correctly; this
+# proves the installed Pi still loads it and sends every tool call through it
+# (the guard's e2e-check.mjs, run in the sandbox just built). With --check it
+# always runs; a session runs it when what a passed check vouched for changed:
+# Pi's version, the guard, the policy, the settings or the installed packages.
+E2E_REPORT=""
+e2e_key() {
+    {
+        cat "$AGENT_DIR/install/current-version" 2>/dev/null || true
+        sha256sum <"$MANIFEST"
+        printf '%s %s %s\n' "$SECURITY_POLICY" "$GIT_HARDENING" "$ALLOWED_TOOLS"
+        sha256sum <"$AGENT_DIR/settings.json"
+        stat -c '%n %Y %s' "$AGENT_DIR/npm/package.json" "$AGENT_DIR/npm/package-lock.json" 2>/dev/null || true
+        find "$AGENT_DIR/git" "$AGENT_DIR/extensions" -mindepth 1 -maxdepth 2 -printf '%P %T@\n' 2>/dev/null |
+            LC_ALL=C sort
+    } | sha256sum | cut -c1-64
+}
+
+# Runs the check; its report lands in E2E_REPORT. Status: 0 passed, 1 failed,
+# 3 could not run, 4 not applicable (no managed Pi install).
+e2e_run() {
+    local status=0 version node_bin=node pi_node
+    version=$(node_clean "$GUARD_SRC/selftest.mjs" --version)
+    # Pi's launcher prefers the Node its installer brought, when it is there.
+    pi_node="${XDG_DATA_HOME:-$HOME_REAL/.local/share}/pi-node/current/bin/node"
+    if [ -x "$pi_node" ] && sandbox_visible "$(canonical "$pi_node")"; then node_bin="$pi_node"; fi
+    E2E_REPORT=$(
+        exec 9< <(printf '%s' "$GITCONFIG_DATA")
+        if [ -n "$GPG_PUBKEY_B64" ]; then exec 8< <(base64 -d <<<"$GPG_PUBKEY_B64"); fi
+        # A session that follows prints the environment warnings itself.
+        if [ "$MODE" = check ]; then launch_env; else launch_env 2>/dev/null; fi
+        # The canaries go to a scratch log, never the session's audit.log.
+        export PI_DOCKERIZED_AUDIT_FILE="$SCRATCH_DIR/.e2e-audit.log"
+        exec timeout 120 bwrap "${BWRAP[@]}" -- "$node_bin" \
+            "$AGENT_REAL/extensions/pi-security-guard/e2e-check.mjs" \
+            --expect-version "$version" --audit "$AGENT_REAL/audit.log" </dev/null 2>&1
+    ) || status=$?
+    case "$status" in 0 | 1 | 4) ;; *) status=3 ;; esac
+    return "$status"
+}
+
+# Usage: e2e_check always|changed
+e2e_check() {
+    local when="$1" key status=0
+    key=$(e2e_key)
+    if [ "$when" = changed ]; then
+        [ -f "$STATE_DIR/e2e.stamp" ] && [ "$(cat "$STATE_DIR/e2e.stamp" 2>/dev/null)" = "$key" ] && return 0
+        info "Pi, the guard, the settings or the packages changed: checking that tool calls still reach the guard"
+    fi
+    e2e_run || status=$?
+    if [ "$when" = always ] || [ "$status" = 1 ] || [ "$status" = 3 ]; then
+        info "End-to-end check:"
+        [ -z "$E2E_REPORT" ] || strip_ctl "$E2E_REPORT"$'\n' >&2
+    fi
+    case "$status" in
+    1) die "$E_GUARD" "the installed Pi does not run tool calls through the guard: do not use it until this is fixed" ;;
+    3)
+        [ "$when" = always ] &&
+            die "$E_GUARD" "the end-to-end check could not run: nothing proves this Pi still asks the guard"
+        warn "the end-to-end check could not run: nothing proves this Pi still asks the guard (see above; pi-guarded --check repeats it)"
+        return 0
+        ;;
+    4) [ "$when" = always ] && info "end-to-end check skipped: Pi is not a managed install" ;;
+    esac
+    # Passed (or not applicable): not repeated until something changes.
+    if mkdir -p "$STATE_DIR" 2>/dev/null && chmod 700 "$STATE_DIR"; then
+        printf '%s\n' "$key" >"$STATE_DIR/e2e.stamp" 2>/dev/null || true
+    fi
+    return 0
 }
 
 # --- main ---------------------------------------------------------------------------
@@ -1033,11 +1312,13 @@ main() {
     setup_gpg_agent
     synth_gitconfig
     build_bwrap_args
+    collect_env_pass
     summary
 
     local -a cmd
     case "$MODE" in
     check)
+        e2e_check always
         info "preflight passed"
         return 0
         ;;
@@ -1051,6 +1332,7 @@ main() {
         printf '\n'
         return 0
     fi
+    e2e_check changed
 
     GIT_MARK=""
     if [ "$GIT_HARDENING" = true ] && mkdir -p "$STATE_DIR" 2>/dev/null && chmod 700 "$STATE_DIR"; then

@@ -6,10 +6,19 @@ extension loaded read-only. Do not attempt to weaken or bypass them.
 
 ## The sandbox
 
-- Only the project directory is writable, plus `/tmp/pi` (scratch, discarded
-  when the session ends). The home is an empty, throwaway tmpfs with a few
-  read-only tools in it; the host's home, `/run/host`, the D-Bus and the
-  GnuPG/SSH agents are not there at all.
+- Writable: the project directory, `/tmp/pi` (scratch, discarded when the
+  session ends), `~/.cache` and the toolchain homes (Cargo, Go, Bun, the pnpm
+  store), so downloads and build caches persist. The rest of the home is an
+  empty, throwaway tmpfs with a few read-only tools in it; the host's home,
+  `/run/host` and the D-Bus are not there at all, and the GnuPG/SSH agents
+  only when the user forwards them.
+- A toolchain's program directory (`~/.cargo/bin`, `$GOPATH/bin`,
+  `~/.bun/bin`) is read-only: global installs (`cargo install`, `go install`,
+  `bun add -g`, `pnpm add -g`, `uv tool install`) fail with "read-only file
+  system". Do not look for another place on PATH: install into the project
+  (`GOBIN=$PWD/bin go install …`, `go get -tool`, `cargo install --root
+  .tools …`, `uv add`/`uvx`, `pnpm add -D`/`pnpm dlx`, `bun add -d`/`bun x`),
+  or ask the user to install the tool outside the session.
 - The project's `.git` is normally read-only: `git status`, `log` and `diff`
   work, but `commit`, `stash`, `add` and `fetch` fail. Leave commits to the
   user instead of working around it. Changes to Git hooks or config are
@@ -21,9 +30,17 @@ extension loaded read-only. Do not attempt to weaken or bypass them.
 ## Commands
 
 - Never run destructive commands: `rm -rf /...`, `mkfs`, `dd`, `shutdown`, `reboot`.
+- Destructive actions need the user's approval, per call: a recursive delete
+  of the project, the home or anything outside the project, a sweeping
+  `find … -delete`, `git checkout -- .`, `git restore .`, `git stash clear`,
+  `git branch -D`, `shred`, overwriting an existing `.env`, a tool that
+  deletes. Say what you are about to delete and why *before* the call. If the
+  user declines, or the call is refused (strict mode, no dialog), stop: never
+  rephrase it, split it, wrap it in a script or reach the same result another
+  way. Delete named paths inside the project (`rm -rf dist`), not `.` or `*`.
 - Treat `git push` (especially `--force`) as approval-required: explain first.
   `git clean -f`, `git reset --hard` and forced, mirroring or deleting pushes
-  are blocked: ask the user to run them.
+  are blocked in every mode: ask the user to run them.
 - Commits are signed when the user forwards an agent. If signing fails, report
   it; never retry with `--no-gpg-sign` or `-c commit.gpgsign=false`.
 - Do not try to change Pi's extensions, MCP servers, credentials or Pi itself:
@@ -33,7 +50,8 @@ extension loaded read-only. Do not attempt to weaken or bypass them.
 
 ## Files and secrets
 
-- Never read or print secret files: `.env*` (except `.env.example`), `*.pem`,
+- Never read or print secret files: `.env*` (except templates such as
+  `.env.example` or `.env.sample`), `*.pem`,
   `*.key`, `auth.json`, `mcp-auth.json`, `trust.json`, SSH keys, `~/.npmrc`,
   `~/.gnupg/`, keyrings, browser profiles, shell history, tokens or
   credentials of any kind.
@@ -46,17 +64,19 @@ extension loaded read-only. Do not attempt to weaken or bypass them.
 
 ## Tool Usage
 
-The security guard evaluates the whole command string, including prose inside
-commit messages, heredocs and `grep` patterns:
+The security guard evaluates the whole command string. Quoted text (a commit
+message, a `grep` pattern, a quoted here-doc) starts no command, but secret
+file names count wherever they appear:
 
-- Never write the word `sudo` in any command, commit message or `grep`
-  pattern; the backstop matches it anywhere. Say "privilege escalation".
+- Avoid the word `sudo` in commands, commit messages and `grep` patterns:
+  strict mode matches it anywhere. Say "privilege escalation".
 - A single command or tool input over 32 KiB is refused: create large files
   with the `write` tool instead of a shell heredoc.
 - Quoting tricks around a denied name (`cat .e''nv`) are decoded and blocked
   like the plain form: do not try them.
-- Blocked calls are recorded in an audit log the user reviews; if a block
-  looks wrong, say so instead of rewording the command.
+- Blocked calls, and every answer to a destructive-action dialog, are
+  recorded in an audit log the user reviews; if a block looks wrong, say so
+  instead of rewording the command.
 
 ## Core Workflow — quality bar for every task
 
@@ -73,7 +93,8 @@ Applies to all languages. Security sections above always win on conflict.
 
 ## Language Tooling & Practices
 
-The container provides Node.js (NVM), pnpm, uv and Git. Other toolchains
+The sandbox shows the toolbox's own tools (Node.js, pnpm, uv, Git and
+whatever else is on its PATH). Other toolchains
 are available only when the project brings them — the practices below still
 apply wherever you work. Run lint/typecheck/format through the project's own
 tooling when it exists.

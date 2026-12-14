@@ -48,10 +48,15 @@ gitleaks git --no-banner --redact . && gitleaks dir --no-banner --redact .   # n
 - **`extensions/pi-security-guard/` is the source of truth.** `index.ts` wires
   the Pi `tool_call` handler (rule loading, audit log, fail-closed wrapper);
   `policy.mjs` holds the pure, testable evaluation; `backstops.mjs` the built-in
-  deny-lists; `shell.mjs` the de-obfuscation; `scope.mjs` the `allowed_tools`
-  scopes; `site.mjs` the install's `site.json` (home, scratch dir, floors);
-  `selftest.mjs` the boot check; `balanced-excluded.json` what the `balanced`
-  mode drops (with reasons). **Bump `GUARD_VERSION` in `policy.mjs` when the
+  deny-lists; `words.mjs` the word-level reading of a command (which word is
+  the program, which a pattern, which a file); `destructive.mjs` the actions
+  that are asked about (or refused in `strict`); `shell.mjs` the
+  de-obfuscation; `scope.mjs` the `allowed_tools` scopes; `site.mjs` the
+  install's `site.json` (home, scratch dir, floors); `selftest.mjs` the boot
+  check; `e2e-check.mjs` the end-to-end check against the installed Pi (its
+  canaries must stay harmless if they were ever let through: paths that do
+  not exist, never a real delete); `balanced-excluded.json` what the
+  `balanced` mode drops (with reasons). **Bump `GUARD_VERSION` in `policy.mjs` when the
   guard or `policies/` change** — CI fails a pull request that touches them
   without raising it.
 - **`policies/*.json` are vendored verbatim** from upstream opencode-policy
@@ -60,9 +65,20 @@ gitleaks git --no-banner --redact . && gitleaks dir --no-banner --redact .   # n
   or `policies/allow-patterns.json` over editing the vendored files.
 - Add a case to `tests/security-guard.test.mjs` for every new deny/allow
   behavior — both that the dangerous thing is blocked and that normal
-  development is not. Wiring (audit, allow file, unknown tools, self-test) is
-  covered by `tests/guard-extension.test.mjs`; the sandbox and the installer by
-  `tests/pi-guarded.test.sh`.
+  development is not. Wiring (audit, allow file, unknown tools, the
+  destructive-action dialog, self-test) is covered by
+  `tests/guard-extension.test.mjs`; the sandbox, the installer and the
+  end-to-end check by `tests/pi-guarded.test.sh`.
+- **`tests/corpus/` is the false-positive budget.** `benign.json` holds everyday
+  development calls that must pass in `balanced` and `off` (`allow`) and the
+  few that stay refused on purpose, each with its reason (`kept`);
+  `hostile.json` what must be refused in every mode (`block`), by the
+  vendored rules (`vendored`), asked about (`ask`), and the gaps the guard
+  knowingly does not see (`gaps`: the suite fails when one starts being
+  caught, so move it). A false positive is fixed by adding the call to
+  `benign.json` first; never loosen a rule without a hostile neighbour in
+  `hostile.json` that still fails. No real names, hosts or variable names
+  from your sessions go into the corpus.
 - `share/ext-agent.mjs` keeps the settings' security keys intact. If you add a
   key to `share/settings.base.json` that is part of the sandbox, add it to
   `SECURITY_KEYS` there.

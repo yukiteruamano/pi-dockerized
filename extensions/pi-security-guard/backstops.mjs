@@ -8,10 +8,22 @@
 // optional site.json once, at load).
 
 import { SITE } from "./site.mjs";
+import {
+  CODE_EXTENSIONS,
+  DOTENV_TEMPLATES,
+  SAFE_KEY_WORDS,
+  baseName,
+  gitSubcommand,
+  grepPatternIndex,
+  secretFileKind,
+} from "./words.mjs";
 
 // Secret file names/paths referenced from a shell command (any tool).
+// `credentials` and key-like names are ordinary words too (`grep -rn
+// credentials src/`): secretNameLeak judges them by position. A project's own
+// `.npmrc` is configuration; the home's is refused by npmrcOutsideProject.
 export const SECRET_PATH_RE =
-  /(^|[\/\s'"=:(])[\w.-]*auth\.json([\s'"\/):;,]|$)|(^|[\/\s'"=:(])trust\.json([\s'"\/):;,]|$)|(^|[\/\s'"=:(])credentials([\s'"\/.=:;,]|$)|(^|[\/\s'"=:(])\.npmrc([\s'"\/):;,]|$)|(^|[\/\s'"=:(])\.mcp-auth([\/\s'"=:;,]|$)|(^|[\/\s'"=:(])\.gitconfig([\s'"\/):;,]|$)|(^|[\/\s'"=:(])\.composio([\/\s'"=:;,]|$)|(^|[\/\s'"=:(])\.(?:git-credentials|netrc|aws|kube)([\s'"\/):;,]|$)|(^|[\/\s'"=:(])\.docker\/config\.json([\s'"):;,]|$)|(^|[\/\s'"=:(])id_(rsa|dsa|ecdsa|ed25519|ed25519_sk|ecdsa_sk|eddsa)([\s'"\/):;,]|$)|(^|[\/\s'"=:(])\.(?:config\/(?:gh|gcloud|google-chrome|chromium|BraveSoftware|pi-guard)|local\/share\/keyrings|password-store|mozilla|gnupg|keychain)([\/\s'"):;,]|$)|(^|[\/\s'"=:(])\.claude(?:\.json|\/\.credentials\.json)([\s'"):;,]|$)|(^|[\/\s'"=:(])\.(?:bash|zsh)_history([\s'"):;,]|$)/i;
+  /(^|[\/\s'"=:(])[\w.-]*auth\.json([\s'"\/):;,]|$)|(^|[\/\s'"=:(])trust\.json([\s'"\/):;,]|$)|(^|[\/\s'"=:(])\.mcp-auth([\/\s'"=:;,]|$)|(^|[\/\s'"=:(])\.gitconfig([\s'"\/):;,]|$)|(^|[\/\s'"=:(])\.composio([\/\s'"=:;,]|$)|(^|[\/\s'"=:(])\.(?:git-credentials|netrc|aws|kube)([\s'"\/):;,]|$)|(^|[\/\s'"=:(])\.docker\/config\.json([\s'"):;,]|$)|(^|[\/\s'"=:(])id_(rsa|dsa|ecdsa|ed25519|ed25519_sk|ecdsa_sk|eddsa)([\s'"\/):;,]|$)|(^|[\/\s'"=:(])\.(?:config\/(?:gh|gcloud|google-chrome|chromium|BraveSoftware|pi-guard)|local\/share\/keyrings|password-store|mozilla|gnupg|keychain)([\/\s'"):;,]|$)|(^|[\/\s'"=:(])\.claude(?:\.json|\/\.credentials\.json)([\s'"):;,]|$)|(^|[\/\s'"=:(])\.(?:bash|zsh)_history([\s'"):;,]|$)/i;
 
 const LEAK_VERB =
   "cat|tac|less|more|head|tail|grep|egrep|fgrep|rg|sed|awk|cut|strings|xxd|od|" +
@@ -20,28 +32,38 @@ const LEAK_VERB =
   "sort|nl|rev|tr|split|comm|join|paste|pr|fmt|expand|unexpand|fold|csplit|" +
   "diff|cmp|xargs|dd";
 
-const leakOf = (token) =>
-  new RegExp(`\\b(?:${LEAK_VERB})\\b[^\\n|;&]*${token}`, "i");
-
+// The subset that prints or copies a file whole (a bare `*key` word after
+// `grep` is a search term far more often than a file).
 const READ_VERB =
   "cat|tac|less|more|head|tail|cp|mv|install|scp|rsync|tar|zip|gzip|bzip2|xz|" +
   "base64|base32|xxd|od|hexdump|strings|dd|python[0-9.]*|node|deno|bun|perl|ruby|php";
 
-const leakReadOf = (token) =>
-  new RegExp(`\\b(?:${READ_VERB})\\b[^\\n|;&]*${token}`, "i");
+// A dotenv file by any name (`.env`, `.env.local`, `x/.env.production`), but
+// not its templates (`.env.example`, `.env.sample`, ...) nor direnv's `.envrc`.
+export const DENY_SECRET_PATH = [
+  new RegExp(`(^|[\\s'"=:(/@,<>\\-])\\.env(?!rc\\b)(?!\\.(?:${DOTENV_TEMPLATES})\\b)`, "i"),
+];
+/** True when a shell word names a dotenv file. */
+export const isDotenv = (word) => DENY_SECRET_PATH[0].test(word);
 
-export const DENY_SECRET_PATH = [/(^|[\s'"=:(/@,<>\-])\.env(?!\.example\b)/i];
+// The home's `.npmrc` (registry tokens), reached through `~`, `$HOME`, an
+// absolute path or a parent directory; and any `.npmrc` once the command
+// leaves the project (`cd ~ && cat .npmrc`). A relative one is the project's.
+const PATH_CHARS = "[\\w.\\/+%-]";
+const HOME_NPMRC_RE = new RegExp(
+  `(^|[\\s'"=:(@<>])(?:(?:~|\\$HOME|\\$\\{HOME\\}|\\/)(?:${PATH_CHARS}*\\/)?|(?:${PATH_CHARS}*\\/)?\\.\\.\\/(?:${PATH_CHARS}*\\/)?)\\.npmrc(?=[\\s'"\\/):;,|&<>]|$)`,
+);
+const ANY_NPMRC_RE = /(^|[\/\s'"=:(@<>])\.npmrc(?=[\s'"\/):;,|&<>]|$)/;
+const CD_AWAY_RE = /(?:^|[;&|(`\n{]\s*)(?:cd|pushd)(?:\s+['"]?(?:~|\$|\/|\.\.|-)|\s*(?:[;&|\n)]|$))/;
+/** True when a (de-obfuscated) command names an `.npmrc` outside the project. */
+export const npmrcOutsideProject = (command) =>
+  HOME_NPMRC_RE.test(command) || (ANY_NPMRC_RE.test(command) && CD_AWAY_RE.test(command));
 
 // The lookbehind anchors each name scan to a token start: unanchored, the
 // `[\w.-]*` is retried at every offset and long tokens make it quadratic.
 const KEY_FILE =
   "(?<![\\w.-])(?:[\\w.-]*(?:_key|-key|_priv)|id_(?:rsa|dsa|ecdsa|ed25519|eddsa))(?![A-Za-z0-9])(?!\\.pub\\b)";
-// Ordinary English words ending in "key" are not key material: `cat monkey.py`
-// and reading `hotkey` must pass, while `apikey`, `sshkey`, `server.key` and
-// `deploy_key` stay blocked. Only the exact word is exempt (`prodmonkey` or
-// `monkey_key` still match through the other branches).
-const SAFE_KEY_WORDS =
-  "monkey|donkey|turkey|hockey|jockey|whiskey|lackey|hotkey|turnkey|lowkey|smokey|pokey|hokey|mickey|malarkey";
+// SAFE_KEY_WORDS (words.mjs): `cat monkey.py` and reading `hotkey` must pass.
 const BARE_KEY = `(?<![\\w.-])(?!(?:${SAFE_KEY_WORDS})(?![A-Za-z0-9]))(?:[\\w.-]*key)(?![A-Za-z0-9])(?!\\.pub\\b)`;
 // Each part somewhere later in the same command segment, in any order. One
 // lookahead per part keeps the scan linear; chained `[^\n|;&]*a[^\n|;&]*b`
@@ -79,8 +101,33 @@ const KEY_TOKEN = `(?:\\.pem\\b(?!\\.pub\\b)|\\.key\\b(?!\\.pub\\b)|${KEY_FILE}|
 // the command reparses text as code (REPARSER), when every form is tested.
 // Rules that need only a name (secret paths, the agent dir, `.git`, mounts,
 // key files) are never tagged: quoting cannot make a named path harmless.
-export const VERB_RULES = new Set();
-const verb = (re) => (VERB_RULES.add(re), re);
+// Each rule has two forms. The one in DENY_BASH is tested on every form of a
+// command that reparses text; the other on the literal form of one that does
+// not, and is the same regex unless the rule names a program (`program`).
+export const VERB_RULES = new Map();
+const verb = (re) => (VERB_RULES.set(re, re), re);
+
+// Start of a simple command for the program rules: COMMAND_START plus the
+// shell keywords a command follows (`if x; then y`), a `case` arm, the
+// options of `env`/`xargs` and what `find -exec` runs. `command -v name`
+// only asks whether a program exists.
+const PROGRAM_START =
+  "(?:^|[;|&(`\\n{)]\\s*|\\s-(?:exec|execdir|ok|okdir)\\s)\\s*(?:(?:(?:env|xargs|time|exec)(?:\\s+-\\S+)*|command(?:\\s+-p)?|nohup|if|then|else|elif|do|while|until|!|(?:ba|z|da)?sh\\s+-c|[A-Za-z_]\\w*=\\S*)\\s+)*";
+
+// A rule about running one of `names` (a regex alternation). Where nothing
+// reparses text, only a command the shell starts counts: `grep -rn shutdown
+// src/`, `cat src/shutdown.ts` and `--grep=nsenter` name a word. Where
+// something does (`ssh host '…'`, `watch`, `python -c`), the program's name
+// as a word of its own counts in any form: not a flag (`--shutdown-timeout`),
+// a file (`shutdown.ts`) or a function call (`shutdown()`).
+const program = (names) => {
+  const loose = new RegExp(`(?<![\\w.\\/-])(?:[\\w.-]*\\/)*(?:${names})(?![\\w.-])(?!\\s*\\()`);
+  const anchored = new RegExp(
+    `${PROGRAM_START}${ENV_WRAPPERS}(?:[\\w.-]*\\/)*(?:${names})(?=[\\s;&|)\`]|$)`,
+  );
+  VERB_RULES.set(loose, anchored);
+  return loose;
+};
 
 // DENY_BASH rules where naming the target is the danger (a secret path,
 // another process's environment, the metadata service, the host's root,
@@ -98,28 +145,46 @@ const target = (re) => (TARGET_RULES.add(re), re);
 // editor or database client with shell escapes, `git -c alias.x='!…'`, or a
 // variable used as a command (`"$SHELL" -c`). Tested on literalForm, so a
 // quoted phrase that merely names one (`grep -E '(ssh|sudo)'`) does not count.
-const REPARSER_WORDS =
+// Two kinds. A shell reparser runs its argument as a command line (`sh -c`,
+// `ssh host '…'`, `watch`, `xargs`, tracers and namespace tools that exec
+// what follows). A code reparser runs another language (`python -c`, `node
+// -e`, `awk`, an editor or database client): its quoted text is code, where
+// `o.key` is a property and `d['api_key']` a dictionary key.
+// The privilege tools are not listed: as a command they are refused outright
+// (program rules below), as an argument (`grep -rn doas docs/`) they are a word.
+const SHELL_REPARSER_WORDS =
   "(?:r?ba|da|z|k|mk|tc|c)?sh|fish|nu|pwsh|xonsh|tclsh|eval|source|watch|ssh|" +
-  "xargs|parallel|tmux|screen|script|flock|su|runuser|sudo|doas|busybox|expect|" +
+  "xargs|parallel|tmux|screen|script|flock|runuser|busybox|expect|" +
+  "strace|ltrace|chroot|unshare|ionice|taskset|chrt|setpriv|fakeroot|bwrap|firejail";
+const CODE_REPARSER_WORDS =
   "python[0-9.]*|perl|ruby|node|nodejs|deno|bunx?|php|lua|luajit|[gmn]?awk|" +
   "vim?|nvim|ex|view|emacs|gdb|sqlite3|psql|mysql|osascript";
+const reparserWord = (names) =>
+  `(?:^|[\\s;|&(\`{=!\\x02])(?:[\\w.-]*\\/)*(?:${names})(?=[\\s;|&)<>\\x02]|$)`;
+const REPARSER_SYNTAX =
+  `\\benv\\b[^\\n|;&]*\\s(?:-S|--split-string)\\b` +
+  `|\\bgit\\b[^\\n|;&]*\\s-c\\s` +
+  `|${COMMAND_START}${ENV_WRAPPERS}\\$` +
+  `|\\$\\{?[\\w@*#?$!-][^\\s;|&]*\\s+-[a-zA-Z]*[ce]\\b`;
+export const SHELL_REPARSER = new RegExp(
+  `${reparserWord(SHELL_REPARSER_WORDS)}|${REPARSER_SYNTAX}`,
+);
 export const REPARSER = new RegExp(
-  `(?:^|[\\s;|&(\`{=!\\x02])(?:[\\w.-]*\\/)*(?:${REPARSER_WORDS})(?=[\\s;|&)<>\\x02]|$)` +
-    `|\\benv\\b[^\\n|;&]*\\s(?:-S|--split-string)\\b` +
-    `|\\bgit\\b[^\\n|;&]*\\s-c\\s` +
-    `|${COMMAND_START}${ENV_WRAPPERS}\\$` +
-    `|\\$\\{?[\\w@*#?$!-][^\\s;|&]*\\s+-[a-zA-Z]*[ce]\\b`,
+  `${reparserWord(`${SHELL_REPARSER_WORDS}|${CODE_REPARSER_WORDS}`)}|${REPARSER_SYNTAX}`,
 );
 
 export const DENY_BASH = [
-  verb(/\bsudo\b/),
+  program("sudo"),
   /\brm\s+(-[a-zA-Z]+\s+)*-[a-zA-Z]*[rf][a-zA-Z]*\s+\/(\s|$)/,
-  /\brm\s+.*\s+\/\s*$/,
+  // `/` as the last operand of one rm (`rm -rf build && du -sh /` has none).
+  /\brm\s+[^\n|;&]*\s\/+\s*(?=[;|&\n)]|$)/,
   /\brm\s+[^\n|;&]*\s\/\*([\s;|&]|$)/,
   /\brm\s+[^\n|;&]*\/\.\.(\/|$)/,
-  verb(/\bmkfs(\.\w+)?\b/),
-  /\bdd\b[^|;&]*\bof=\/(dev\/)?[a-z]/,
-  verb(/\b(shutdown|reboot|halt|poweroff)\b/),
+  program("mkfs(?:\\.\\w+)?"),
+  // dd onto a device node: a disk, a partition, a mapper or loop device.
+  // Image files (`of=/tmp/pi/test.img`) and the sinks are ordinary.
+  /\bdd\b[^|;&]*\bof=\/dev\/(?!(?:null|zero|full|stdout|stderr|tty)(?![\w-])|fd\/|shm\/)/,
+  program("shutdown|reboot|halt|poweroff"),
   /\bchmod\s+(-[a-zA-Z]+\s+)*0?777\s+\/(\s|$)/,
   /\bchmod\s+[^\n|;&]*\s\/\*([\s;|&]|$)/,
   /\bchmod\s+[^\n|;&]*\/\.\.(\/|$)/,
@@ -135,26 +200,12 @@ export const DENY_BASH = [
   /\bdocker\b[^\n|;&]*--volume\s+\/:\//,
   /\bdocker\b[^\n|;&]*--mount\b[^\n|;&]*\bsource\s*=\s*\/([\s,]|$)/,
   target(SECRET_PATH_RE),
-  leakOf("\\.pem\\b(?!\\.pub\\b)"),
-  leakOf("\\.key\\b(?!\\.pub\\b)"),
-  // Key-like names, except an all-caps identifier: `grep -rn API_KEY src`
-  // searches for a variable, `OPENAI_API_KEY` is no key file. Case-sensitive
-  // so that exemption stays exact (the verbs are lowercase commands).
-  new RegExp(
-    `\\b(?:${LEAK_VERB})\\b[^\\n|;&]*(?<![\\w.-])(?![A-Z0-9_]+(?![\\w.-]))` +
-      `(?:[\\w.-]*(?:_[kK][eE][yY]|-[kK][eE][yY]|_[pP][rR][iI][vV])|id_(?:rsa|dsa|ecdsa|ed25519|eddsa))` +
-      `(?![A-Za-z0-9])(?!\\.pub\\b)`,
-  ),
-  leakReadOf(BARE_KEY),
+  // Key files, key-like names and `credentials` read by a command that prints
+  // or copies them are judged word by word: see secretNameLeak below.
   /(^|[;&|]\s*)(?:source|\.)\s+[^\s'"|;&<>]*\.(?:pem|key)\b(?!\.pub\b)/i,
   /<\s*[^\s'"|;&]*\.(?:pem|key)\b(?!\.pub\b)/i,
   /\bopenssl\s+(?:rsa|pkey|ec|dsa|pkcs8|pkcs12|asn1parse)\b[^\n|;&]*(?:-inkey\b|-in\b|-text\b)/i,
   new RegExp(`\\bssh-keygen\\b${allOf("-y\\b", "-f\\b")}`),
-  new RegExp(`\\bgit\\b\\s+(?:show|cat-file)\\b[^\\n|;&]*:[^\\s;|&]*${KEY_TOKEN}`),
-  new RegExp(`\\bgit\\b\\s+grep\\b[^\\n|;&]*${KEY_TOKEN}`),
-  new RegExp(`\\bgit\\b\\s+archive\\b[^\\n|;&]*${KEY_TOKEN}`),
-  new RegExp(`\\bgit\\b\\s+log\\b${allOf("(?:-p\\b|--patch\\b)", KEY_TOKEN)}`),
-  new RegExp(`\\bgit\\b\\s+diff\\b(?![^\\n|;&]*--stat\\b)[^\\n|;&]*${KEY_TOKEN}`),
   // Renamed binaries (`./k -y -f key`), in command position (optionally after
   // a wrapper such as `env X=1` or `bash -c`): checking every path-like word
   // made long argument lists quadratic. `(?=(x))\1` makes the path match
@@ -185,8 +236,9 @@ export const DENY_BASH = [
   verb(/\btypeset\s+-p\b/i),
   verb(/\bcompgen\s+-e\b/i),
   verb(/\bcompgen\s+-v\b/i),
-  verb(/\bdeclare\s+-x\b/i),
-  verb(/\btypeset\s+-x\b/i),
+  // `declare -x` alone lists every exported variable with its value;
+  // `declare -x NODE_ENV=test` exports one.
+  verb(/\b(?:declare|typeset)\s+-[a-zA-Z]*x[a-zA-Z]*\s*(?:[;|&\n)`]|$)/i),
   verb(/\bprintenv\b\s+[^\n|;&]*(?:KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIAL|AUTH|API[_-]?KEY)\b/i),
   /\bconsole\s*\.\s*(?:log|dir|debug|info)\s*\(\s*process\s*\.\s*env\s*\)/,
   /\bnode\b[^\n|;&]*-(?:p\b|print\b)[^\n|;&]*\bprocess\s*\.\s*env\b(?!\s*(\.\s*[A-Za-z_$][\w$]*|\[\s*["']))/,
@@ -253,13 +305,13 @@ export const DENY_BASH = [
   // Native installs (toolbox/distrobox under pi-guarded): commands that run on
   // the host outside the container, the host's root filesystem and the
   // session D-Bus (which reaches the host through flatpak-spawn and portals).
-  verb(/\b(?:flatpak-spawn|host-spawn|distrobox-host-exec)\b/),
+  program("flatpak-spawn|host-spawn|distrobox-host-exec"),
   target(/(^|[\s'"=:(<>])\/run\/host(?:\/|[\s'";|&)]|$)/),
   target(/(^|[\s'"=:(<>])\/run\/user\/\d+\/(?:bus|gnupg|keyring|podman|systemd)\b/),
-  verb(/\b(?:dbus-send|dbus-monitor|gdbus|qdbus|busctl)\b/),
+  program("dbus-send|dbus-monitor|gdbus|qdbus|busctl"),
   // The host's logs, core dumps and system sockets a toolbox shares
   // (journald, resolved, the system bus, Kerberos KCM, smart cards).
-  verb(/\b(?:journalctl|coredumpctl)\b/),
+  program("journalctl|coredumpctl"),
   target(/(^|[\s'"=:(<>])\/(?:var\/log\/journal|var\/lib\/systemd\/coredump|run\/(?:dbus|systemd|pcscd|avahi-daemon|\.heim_org[\w.-]*))(?:\/|[\s'";|&)]|$)/),
   /\bDBUS_(?:SESSION|SYSTEM)_BUS_ADDRESS\s*=/,
   // Persistence: start-up files, autostart, user units, authorized_keys and
@@ -267,7 +319,7 @@ export const DENY_BASH = [
   new RegExp(`>{1,2}\\|?\\s*['"]?[^\\s'"|;&<>]*${PERSIST_TARGET}`, "i"),
   new RegExp(`\\b(?:${GIT_WRITE_VERB})\\b[^\\n|;&]*(?:^|[\\s'"=\\/])${PERSIST_TARGET}`, "i"),
   verb(/\bsystemctl\b(?=[^\n|;&]*\s--user\b)[^\n|;&]*\s(?:enable|start|restart|link|edit|revert|preset|daemon-reload|import-environment|set-environment|add-wants|add-requires)\b/),
-  verb(/\bsystemd-run\b/),
+  program("systemd-run"),
   verb(new RegExp(`${COMMAND_START}${ENV_WRAPPERS}(?:[\\w.-]*\\/)*crontab\\b(?![^\\n|;&]*\\s-l\\b)`)),
   // `at` with a time or its options (`at now`, `at 18:00`, `at -f job`);
   // `at least one` is prose. `batch` reads the job from stdin.
@@ -278,14 +330,103 @@ export const DENY_BASH = [
   // Privilege changes besides the always-refused one above.
   verb(new RegExp(`${COMMAND_START}${ENV_WRAPPERS}(?:[\\w.-]*\\/)*(?:pkexec|su|doas|run0)(?=\\s|$|[;&|)])`)),
   // Desktop secret stores.
-  verb(/\b(?:secret-tool|kwallet-query|kwalletcli|gnome-keyring-daemon)\b/),
+  program("secret-tool|kwallet-query|kwalletcli|gnome-keyring-daemon"),
   verb(new RegExp(`${COMMAND_START}${ENV_WRAPPERS}(?:[\\w.-]*\\/)*pass(?=\\s*(?:$|[;|&)])|\\s+(?:show|ls|list|find|search|grep|insert|add|edit|generate|git|cp|copy|mv|rename|rm|remove|delete|init|otp)\\b)`)),
   // The toolbox's own storage, seen from inside it: rewriting a layer rewrites
   // the toolbox's /opt (and the guard installed there).
   target(/(^|[\s'"=:(<>/])\.local\/share\/containers(?:\/|[\s'";|&)]|$)/),
   verb(/\b(?:podman|buildah)\s+unshare\b/),
-  verb(/\bnsenter\b/),
+  program("nsenter"),
 ];
+
+// --- key files, key-like names and `credentials` ----------------------------
+// `cat deploy_key`, `cp id_rsa /tmp/pi/`, `git show HEAD:server.pem` print or
+// copy a secret; `grep -rn primary_key db/`, `sort --key=2`, `cat
+// src/api_key.ts` and `mv api_key.ts apiKey.ts` only share a word with one.
+// So each shell word is judged where it stands: after a command that prints
+// or copies what it names, and not as a grep pattern (words.mjs).
+const verbSet = (list) => new RegExp(`^(?:${list})$`);
+const LEAK_VERB_RE = verbSet(LEAK_VERB);
+const READ_VERB_RE = verbSet(READ_VERB);
+const GIT_LEAK_SUB = new Set(["show", "cat-file", "grep", "archive", "blame", "annotate"]);
+const trimWord = (word) =>
+  word.replace(/^['"]+|['"]+$/g, "").replace(/^[(){}`$<>]+|[(){}`;]+$/g, "");
+const FIND_EXEC = /^-(?:exec|execdir|ok|okdir)$/;
+
+// `find … -exec`/`find … | xargs` runs a command on every name the search
+// matches: its quoted `-name` pattern works like a live glob.
+export const findRuns = (command) =>
+  command
+    .split(/[;&\n]+/)
+    .some(
+      (part) =>
+        /(?:^|[\s|(])find\s/.test(part) &&
+        (/\s-(?:exec|execdir|ok|okdir)\s/.test(part) || /\|\s*(?:xargs|parallel)(?=\s|$)/.test(part)),
+    );
+
+// A fork bomb: a function that pipes itself into itself in the background
+// (`:(){ :|:& };:`). Nothing bounds it: the sandbox has no process limit.
+// Read by hand: one regex with a back-reference is cubic on a long line.
+const FUNCTION_DEF = /(?<![:\w])([:\w]{1,64})\s{0,8}\(\s{0,8}\)\s{0,8}\{/g;
+export function forkBomb(command) {
+  for (const def of command.matchAll(FUNCTION_DEF)) {
+    const from = def.index + def[0].length;
+    const body = command.slice(from, from + 256).split(/[}\n]/)[0].replace(/\s+/g, "");
+    if (body.includes(`${def[1]}|${def[1]}`) && body.includes("&")) return true;
+  }
+  return false;
+}
+
+/**
+ * The secret-file word a (de-obfuscated) command prints or copies, else
+ * undefined. Split at `;`, `&`, `|` and newlines only: `cat "$(echo x_key)"`
+ * keeps its verb. `only(word)` restricts which words are judged.
+ */
+export function secretNameLeak(command, only = () => true) {
+  const lists = command
+    .split(/[;&|\n]+/)
+    .map((segment) => segment.trim().split(/\s+/).filter(Boolean).map(trimWord).filter(Boolean));
+  const leakAfter = (list, from) => list.slice(from + 1).some((word) => LEAK_VERB_RE.test(baseName(word)));
+  // `ls *.pem | xargs cat`, `echo deploy_key | parallel cat`: the names reach
+  // the reader through the pipe, so every word of the command is judged.
+  const fed = lists.some((list) => {
+    const at = list.findIndex((word) => /^(?:xargs|parallel)$/.test(baseName(word)));
+    return at !== -1 && leakAfter(list, at);
+  });
+  for (const list of lists) {
+    const pattern = grepPatternIndex(list);
+    // `find . -name '*.key' -exec cat {} +`: the reader runs on what matches.
+    const exec = list.findIndex((word) => FIND_EXEC.test(word));
+    const finder = exec !== -1 && leakAfter(list, exec);
+    const sub = gitSubcommand(list);
+    const gitLeak =
+      GIT_LEAK_SUB.has(sub) ||
+      (sub === "diff" && !list.includes("--stat")) ||
+      (sub === "log" && list.some((word) => word === "--patch" || /^-[a-zA-Z]*p/.test(word)));
+    let leak = gitLeak || fed || finder;
+    let read = leak;
+    for (const [i, word] of list.entries()) {
+      const name = baseName(word);
+      if (LEAK_VERB_RE.test(name)) leak = true;
+      if (READ_VERB_RE.test(name)) read = true;
+      if (!leak || i === pattern || !only(word)) continue;
+      const kind = secretFileKind(word);
+      if (kind === "pem" || kind === "named" || (kind === "bare" && read)) return word;
+    }
+  }
+  return undefined;
+}
+
+// Inside another language's code only an unmistakable key file counts: a
+// quoted string ending in `.pem`/`.key` (`open('server.key')`). A property
+// (`o.key`) or a dictionary key (`d['api_key']`) is code.
+const QUOTED_KEY_FILE = /(?<![\w.-])[\w\/~.-]*\.(?:pem|key)(?=['"`])/i;
+export const quotedKeyFile = (command) => QUOTED_KEY_FILE.test(command);
+
+// `rm -f .git/index.lock`: a stale lock left by a killed git. Removing lock
+// files is how git itself says to recover, and they are never run.
+export const GIT_LOCK_RM =
+  /(^|[;&|\n]\s*)rm(?:\s+-f)?(?:\s+['"]?(?:[\w.\/-]*\/)?\.git\/(?:[\w.-]+\/)*[\w.-]+\.lock['"]?)+\s*(?=[;&|\n]|$)/g;
 
 // --- git config -------------------------------------------------------------
 // The project's .git/config is read by git on the host, and most keys can make
@@ -675,9 +816,16 @@ export const ANCESTOR_SWEEP = [
 // `.ENV` may well open `.env`. The bare `*key` tail is composed in so it can
 // exempt the SAFE_KEY_WORDS (a path component that IS exactly such a word);
 // `monkey.key` or `hotkey_key` still match through the other branches.
+// A project's own `.npmrc` is configuration: NPMRC_READ is refused only
+// outside the project (policy.mjs, which knows the working directory).
+export const NPMRC_READ = /(^|\/)\.npmrc$/i;
 const DENY_READ_BASE =
-  /^\/proc\/(?:[^/]+\/)+environ$|(^|\/)\.env(\.(?!example$)|$)|\.pem$|\.key$|(^|\/)auth\.json$|(^|\/)mcp-auth\.json$|(^|\/)trust\.json$|(^|\/)id_(rsa|dsa|ecdsa|ed25519|ed25519_sk|ecdsa_sk|eddsa)$|(^|\/)\.ssh(\/|$)|(^|\/)\.npmrc$|(^|\/)\.mcp-auth(\/|$)|(^|\/)credentials(\.|$)|(^|\/)private-keys-v1\.d(\/|$)|(^|\/)\.gitconfig$|(^|\/)\.composio(\/|$)|(^|\/)\.(?:git-credentials|netrc)$|(^|\/)\.(?:aws|kube)(\/|$)|(^|\/)\.docker\/config\.json$|(^|\/)[\w.-]*(?:_key|-key|_priv)$|(^|\/)\.(?:config\/(?:gh|gcloud|google-chrome|chromium|BraveSoftware|pi-guard)|local\/share\/(?:keyrings|containers)|password-store|mozilla|gnupg|keychain)(\/|$)|(^|\/)\.claude(?:\.json|\/\.credentials\.json)$|(^|\/)\.(?:bash|zsh)_history$|^\/run\/host(\/|$)|^\/run\/user\/\d+(\/|$)|^\/run\/(?:dbus|systemd|pcscd|avahi-daemon|\.heim_org[\w.-]*)(\/|$)|^\/var\/log\/journal(\/|$)|^\/var\/lib\/systemd\/coredump(\/|$)/i;
+  /^\/proc\/(?:[^/]+\/)+environ$|\.pem$|\.key$|(^|\/)auth\.json$|(^|\/)mcp-auth\.json$|(^|\/)trust\.json$|(^|\/)id_(rsa|dsa|ecdsa|ed25519|ed25519_sk|ecdsa_sk|eddsa)$|(^|\/)\.ssh(\/|$)|(^|\/)\.mcp-auth(\/|$)|(^|\/)private-keys-v1\.d(\/|$)|(^|\/)\.gitconfig$|(^|\/)\.composio(\/|$)|(^|\/)\.(?:git-credentials|netrc)$|(^|\/)\.(?:aws|kube)(\/|$)|(^|\/)\.docker\/config\.json$|(^|\/)[\w.-]*(?:_key|-key|_priv)$|(^|\/)\.(?:config\/(?:gh|gcloud|google-chrome|chromium|BraveSoftware|pi-guard)|local\/share\/(?:keyrings|containers)|password-store|mozilla|gnupg|keychain)(\/|$)|(^|\/)\.claude(?:\.json|\/\.credentials\.json)$|(^|\/)\.(?:bash|zsh)_history$|^\/run\/host(\/|$)|^\/run\/user\/\d+(\/|$)|^\/run\/(?:dbus|systemd|pcscd|avahi-daemon|\.heim_org[\w.-]*)(\/|$)|^\/var\/log\/journal(\/|$)|^\/var\/lib\/systemd\/coredump(\/|$)/i;
+// Composed in as well: dotenv files except their templates (and `.envrc`),
+// and `credentials` unless it is a source or doc file (`credentials.ts`).
 export const DENY_READ = new RegExp(
-  `${DENY_READ_BASE.source}|(^|\\/)(?!(?:${SAFE_KEY_WORDS})$)[\\w.-]*key$`,
+  `${DENY_READ_BASE.source}|(^|\\/)(?!(?:${SAFE_KEY_WORDS})$)[\\w.-]*key$` +
+    `|(^|\\/)\\.env(\\.(?!(?:${DOTENV_TEMPLATES})$)|$)` +
+    `|(^|\\/)credentials(?!(?:\\.[\\w-]+)*\\.(?:${CODE_EXTENSIONS})$)(\\.|$)`,
   "i",
 );

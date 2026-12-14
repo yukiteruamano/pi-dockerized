@@ -167,6 +167,13 @@ env_name_ok() (
     source "$LAUNCHER"
     ! env_key_forbidden "$1"
 )
+# A directory the launcher accepts as mount.tool.
+tool_home_ok() (
+    # shellcheck source=bin/pi-guarded
+    source "$LAUNCHER"
+    dir=$(canonical "$1")
+    ! protected_source "$dir" && ! persistence_fixed "$dir"
+)
 under_home() { [[ "$1" == "$HOME_REAL/"* ]]; }
 # shellcheck disable=SC2088 # a literal ~ for the config file
 tilde() { if under_home "$1"; then printf '~/%s' "${1#"$HOME_REAL"/}"; else printf '%s' "$1"; fi; }
@@ -223,8 +230,45 @@ install_root() {
 # auto.conf on stdout: settings derived from this shell and this agent dir.
 detect_auto_conf() {
     local d real link target root entry name joined
-    local -a entries=() path_out=() ro=() rw_agent=() names=() skipped=()
+    local -a entries=() path_out=() ro=() rw_agent=() names=() skipped=() tools=()
     local -A seen_ro=() seen_path=() seen_name=()
+
+    # Toolchain homes, as this shell names them: cargo's, go's and bun's (one
+    # that exists, or whose tool is installed and will make it), and pnpm's
+    # store. Read-write in the sandbox, so downloads and build caches stay in
+    # the toolbox. A directory that looks like nothing a toolchain made (a
+    # GOPATH pointed at ~/Documents) is left out.
+    local spec tool gopath="${GOPATH:-}"
+    gopath="${gopath%%:*}"
+    for spec in "cargo:${CARGO_HOME:-$HOME_REAL/.cargo}" "go:${gopath:-$HOME_REAL/go}" \
+        "bun:${BUN_INSTALL:-$HOME_REAL/.bun}" "pnpm:${PNPM_HOME:-$HOME_REAL/.local/share/pnpm}/store"; do
+        tool="${spec%%:*}"
+        d="${spec#*:}"
+        [[ "$d" == /* ]] || continue
+        d=$(readlink -m "$d")
+        under_home "$d" || continue
+        if [ -d "$d" ]; then
+            [ -z "$(ls -A "$d")" ] || [ -d "$d/bin" ] || [ -d "$d/pkg" ] || [ -d "$d/registry" ] ||
+                [ -d "$d/install" ] || [ "$tool" = pnpm ] || {
+                skipped+=("$(tilde "$d") for $tool (does not look like its home)")
+                continue
+            }
+        else
+            [ "$tool" != pnpm ] && command -v "$tool" >/dev/null 2>&1 || continue
+        fi
+        if ! tool_home_ok "$d"; then
+            skipped+=("$(tilde "$d") for $tool (protected location)")
+            continue
+        fi
+        tools+=("$d")
+    done
+    in_tool_home() {
+        local t
+        for t in "${tools[@]}"; do
+            [ "$1" = "$t" ] || [[ "$1" == "$t/"* ]] && return 0
+        done
+        return 1
+    }
 
     # PATH: system directories stay (the root is there read-only), home
     # directories are mounted read-only, anything hidden in the sandbox is
@@ -243,6 +287,8 @@ detect_auto_conf() {
                 continue
             fi
             path_out+=("$(tilde "$real")")
+            # A toolchain home brings its own bin/ (mount.tool below).
+            in_tool_home "$real" && continue
             [ -z "${seen_ro[$real]:-}" ] && ro+=("$real") && seen_ro[$real]=1
             # Links out of the directory: mount the tool roots they need.
             for link in "$real"/*; do
@@ -251,6 +297,7 @@ detect_auto_conf() {
                 [ -e "$target" ] && under_home "$target" || continue
                 [[ "$target" == "$real"/* ]] && continue
                 [[ "$target" == "$AGENT_REAL"/* ]] && continue
+                in_tool_home "$target" && continue
                 root=$(install_root "$target")
                 [ -n "${seen_ro[$root]:-}" ] && continue
                 seen_ro[$root]=1
@@ -312,6 +359,10 @@ detect_auto_conf() {
         kept="$d"
         printf 'mount.ro=%s\n' "$(tilde "$d")"
     done < <(printf '%s\0' "${ro[@]}" | LC_ALL=C sort -z -u)
+    printf '\n# Toolchain homes: read-write, so downloads and build caches stay in the\n'
+    printf '# toolbox. Their program directories (bin) are read-only in every mode:\n'
+    printf '# install tools there yourself, outside the session.\n'
+    for d in "${tools[@]}"; do printf 'mount.tool=%s\n' "$(tilde "$d")"; done
     printf '\n# Variables passed by name from the shell that starts pi-guarded\n'
     printf '# (mcp.json/models.json references and exported *_API_KEY/_TOKEN).\n'
     for name in "${names[@]}"; do
@@ -564,6 +615,16 @@ esac
 if [ "$(settings_plan)" = ok ]; then
     verify_dir=$(mktemp -d "$CACHE_DIR/verify.XXXXXX")
     verify_log="$CACHE_DIR/verify.log"
+    # The preflight plus the end-to-end check: the installed Pi loads this
+    # guard and sends its tool calls through it.
+    if (cd "$verify_dir" && "$BIN_DIR/pi-guarded" --check >"$verify_log" 2>&1 </dev/null); then
+        if grep -q 'end-to-end check passed' "$verify_log"; then
+            info "verified: the installed Pi sends its tool calls through the guard"
+        fi
+    else
+        warn "pi-guarded --check failed:"
+        grep -E 'ERROR|WARNING|FAIL|STOP' "$verify_log" | sed 's/^/    /' >&2 || tail -n 5 "$verify_log" >&2
+    fi
     if version=$(cd "$verify_dir" && "$BIN_DIR/pi-guarded" --version 2>"$verify_log" </dev/null); then
         info "verified: Pi ${version##* } starts in the sandbox with the guard"
     else

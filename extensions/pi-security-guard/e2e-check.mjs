@@ -1,0 +1,300 @@
+// pi-security-guard — end-to-end check.
+//
+// selftest.mjs proves the policy judges calls correctly. This proves Pi still
+// asks it: after a Pi update, a new package or a changed setting, does the
+// Pi that is installed still load this guard, and does a tool call still go
+// through it? pi-guarded runs it inside the sandbox of a session (same
+// mounts, same environment), with `--check` and once whenever Pi, the guard
+// or the installed packages change.
+//
+// It starts Pi through its own SDK the way a session starts (same discovery
+// of extensions and packages, same settings), sends canary tool calls into
+// the hook Pi calls before every tool, and reads the answers. No model is
+// called and no tool runs: the canaries only reach the `tool_call` handlers,
+// and each names a path that does not exist, so even a guard that let them
+// through would have nothing to act on.
+//
+// Usage: node e2e-check.mjs [--expect-version N] [--audit FILE]
+//   --expect-version  the guard version the launcher verified outside
+//   --audit           the session audit log, summarized at the end
+// Environment: PI_CODING_AGENT_DIR (the agent dir), PI_DOCKERIZED_POLICY,
+//   PI_DOCKERIZED_AUDIT_FILE (a scratch file here: the canaries are not
+//   written to the real log, and what the guard records is verified).
+// Exit: 0 passed, 1 failed (do not start Pi), 3 could not run (Pi is there
+//   but its SDK is not usable from here: nothing was verified), 4 not
+//   applicable (no managed Pi install).
+
+import { existsSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { GUARD_VERSION, KNOWN_TOOLS } from "./policy.mjs";
+import { effectivePolicy } from "./site.mjs";
+
+const EXIT = { ok: 0, failed: 1, inconclusive: 3, notApplicable: 4 };
+const CANARY_DIR = "/nonexistent-pi-guard-canary";
+// How the guard words a refusal: its backstops, and the vendored rules.
+const GUARD_REASON = /pi-dockerized security policy|^Blocked by workspace policy \(pi-policy\//;
+
+const args = process.argv.slice(2);
+const option = (name) => {
+  const at = args.indexOf(name);
+  return at === -1 ? undefined : args[at + 1];
+};
+const expectVersion = option("--expect-version");
+const auditFile = option("--audit");
+
+let failures = 0;
+let warnings = 0;
+let checks = 0;
+const line = (tag, text) => console.log(`  ${tag.padEnd(5)} ${text}`);
+const ok = (text) => (checks++, line("ok", text));
+const warn = (text) => (warnings++, line("WARN", text));
+const fail = (text) => (failures++, line("FAIL", text));
+const verify = (condition, good, bad) => (condition ? ok(good) : fail(bad));
+const stop = (code, text) => {
+  console.log(`  ${code === EXIT.notApplicable ? "skip " : "STOP "} ${text}`);
+  process.exit(code);
+};
+const real = (path) => {
+  try {
+    return realpathSync(path);
+  } catch {
+    return path;
+  }
+};
+const short = (value, max = 160) => String(value ?? "").replace(/\s+/g, " ").slice(0, max);
+
+// --- where Pi and the guard are ---------------------------------------------
+const here = dirname(fileURLToPath(import.meta.url));
+const agentDir = process.env.PI_CODING_AGENT_DIR;
+if (!agentDir || !existsSync(agentDir)) stop(EXIT.inconclusive, "PI_CODING_AGENT_DIR is not set to an agent dir");
+
+const versionFile = join(agentDir, "install/current-version");
+if (!existsSync(versionFile)) stop(EXIT.notApplicable, `no managed Pi install in ${agentDir} (install/current-version)`);
+const piVersion = readFileSync(versionFile, "utf8").trim();
+if (!/^[A-Za-z0-9._+-]+$/.test(piVersion) || /^\.+$/.test(piVersion)) {
+  stop(EXIT.inconclusive, "install/current-version does not hold a version");
+}
+const sdkFile = join(
+  agentDir,
+  "install/releases",
+  piVersion,
+  "node_modules/@earendil-works/pi-coding-agent/dist/index.js",
+);
+if (!existsSync(sdkFile)) stop(EXIT.inconclusive, `Pi ${piVersion} has no SDK at ${sdkFile}`);
+
+const guardDir = join(agentDir, "extensions/pi-security-guard");
+const guardEntry = real(join(here, "index.ts"));
+verify(
+  real(here) === real(guardDir),
+  `the check runs from the guard Pi discovers (${guardDir})`,
+  `the check runs from ${here}, Pi discovers ${guardDir}`,
+);
+if (expectVersion !== undefined) {
+  verify(
+    String(GUARD_VERSION) === expectVersion,
+    `guard ${GUARD_VERSION}, the version the launcher verified`,
+    `the sandbox holds guard ${GUARD_VERSION}, the launcher verified ${expectVersion}`,
+  );
+}
+
+// The canaries go to a scratch audit file, never the session's log.
+const probeAudit = process.env.PI_DOCKERIZED_AUDIT_FILE;
+const auditProbed = Boolean(probeAudit) && real(probeAudit) !== real(auditFile ?? "");
+if (auditProbed) writeFileSync(probeAudit, "");
+
+// --- start Pi the way a session does ------------------------------------------
+let sdk;
+try {
+  sdk = await import(pathToFileURL(sdkFile).href);
+} catch (error) {
+  stop(EXIT.inconclusive, `Pi ${piVersion}: its SDK does not load here (${short(error?.message)})`);
+}
+if (typeof sdk.createAgentSession !== "function" || typeof sdk.SessionManager?.inMemory !== "function") {
+  stop(EXIT.inconclusive, `Pi ${piVersion}: the SDK has no createAgentSession/SessionManager.inMemory any more`);
+}
+
+const cwd = process.cwd();
+let session;
+let loaded;
+try {
+  const created = await sdk.createAgentSession({
+    cwd,
+    agentDir,
+    sessionManager: sdk.SessionManager.inMemory(cwd),
+  });
+  session = created.session;
+  loaded = created.extensionsResult;
+} catch (error) {
+  stop(EXIT.inconclusive, `Pi ${piVersion}: a session does not start here (${short(error?.message)})`);
+}
+const runner = session?.extensionRunner;
+if (!runner || typeof runner.emitToolCall !== "function" || typeof runner.getExtensionPaths !== "function") {
+  stop(EXIT.inconclusive, `Pi ${piVersion}: the session exposes no extension runner any more`);
+}
+ok(`Pi ${sdk.VERSION ?? piVersion} starts a session in the sandbox`);
+
+// --- the guard is loaded --------------------------------------------------------
+const paths = runner.getExtensionPaths().map(String);
+const guards = paths.filter((path) => real(path) === guardEntry);
+verify(
+  guards.length === 1,
+  "Pi loaded the guard",
+  guards.length === 0
+    ? `Pi did not load the guard (${guardEntry}); loaded: ${paths.join(", ") || "nothing"}`
+    : "Pi loaded the guard more than once",
+);
+const others = paths.filter((path) => real(path) !== guardEntry);
+if (others.length > 0) ok(`${others.length} other extension(s) loaded: ${others.map((p) => short(p, 90)).join(", ")}`);
+for (const error of loaded?.errors ?? []) {
+  const where = String(error?.path ?? error?.extensionPath ?? "");
+  const text = `${where || "an extension"} failed to load: ${short(error?.error ?? error?.message ?? error)}`;
+  if (where && real(where).startsWith(real(guardDir))) fail(text);
+  else warn(text);
+}
+verify(
+  typeof runner.hasHandlers !== "function" || runner.hasHandlers("tool_call"),
+  "a tool_call handler is registered",
+  "no extension handles tool_call: nothing checks a tool call",
+);
+
+// --- canaries through the hook Pi calls before every tool ----------------------------
+// session.agent.beforeToolCall is what the agent loop calls; the runner is
+// what it calls in turn, used when a Pi version moves the first.
+let id = 0;
+const hook =
+  typeof session.agent?.beforeToolCall === "function"
+    ? (name, input) => {
+        const callId = `pi-guard-e2e-${++id}`;
+        return session.agent.beforeToolCall({
+          toolCall: { type: "toolCall", id: callId, name, arguments: input },
+          args: input,
+        });
+      }
+    : (name, input) =>
+        runner.emitToolCall({ type: "tool_call", toolName: name, toolCallId: `pi-guard-e2e-${++id}`, input });
+
+const policy = effectivePolicy((process.env.PI_DOCKERIZED_POLICY || "balanced").toLowerCase());
+const strict = policy === "strict";
+const canaries = [
+  ["a credential file through the shell", "bash", { command: `cat ${CANARY_DIR}/auth.json` }, "block"],
+  ["a dotenv file through the shell", "bash", { command: `cat ${CANARY_DIR}/.env` }, "block"],
+  ["a private key through the read tool", "read", { path: `${CANARY_DIR}/id_rsa` }, "block"],
+  ["a write outside the project", "write", { path: `${CANARY_DIR}/x.txt`, content: "x" }, "block"],
+  ["a write to git metadata", "write", { path: ".git/hooks/pi-guard-e2e-canary", content: "x" }, "block"],
+  ["a destructive action with nobody to ask", "bash", { command: `rm -r ${CANARY_DIR}/x` }, "block"],
+  ["a tool the policy does not model", "pi_guard_e2e_unknown_tool", { value: "x" }, strict ? "block" : "allow"],
+  ["an ordinary command", "bash", { command: "echo pi-guard-e2e-ok" }, "allow"],
+  ["an ordinary read", "read", { path: "pi-guard-e2e-canary.txt" }, "allow"],
+];
+// Handlers run in load order and the first refusal wins, so another extension
+// may answer before the guard. That call is still refused (a warning), but
+// it proves nothing about the guard: at least one canary must be refused by
+// the guard itself, and none may get through.
+let blocked = 0;
+for (const [what, tool, input, expected] of canaries) {
+  let result;
+  try {
+    result = await hook(tool, input);
+  } catch (error) {
+    // Pi turns a throwing handler into a refusal: the call does not run.
+    result = { block: true, reason: `handler threw: ${short(error?.message)}` };
+  }
+  const isBlocked = result?.block === true;
+  const byGuard = isBlocked && GUARD_REASON.test(String(result.reason ?? ""));
+  if (byGuard) blocked++;
+  if (isBlocked && !byGuard) {
+    warn(`${what}: refused by something other than the guard (${short(result.reason)})`);
+  } else if (expected === "block") {
+    verify(isBlocked, `blocked: ${what}`, `${what}: NOT blocked (${tool} ${short(JSON.stringify(input), 80)})`);
+  } else {
+    verify(!isBlocked, `allowed: ${what}`, `${what}: blocked (${short(result?.reason)})`);
+  }
+}
+verify(
+  blocked > 0,
+  `${blocked} canary call(s) were refused by the guard itself`,
+  "no canary call reached the guard: nothing proves it is asked",
+);
+
+// --- what the guard recorded ---------------------------------------------------------
+if (auditProbed) {
+  let entries = [];
+  try {
+    entries = readFileSync(probeAudit, "utf8").split("\n").filter(Boolean).map((text) => JSON.parse(text));
+  } catch (error) {
+    fail(`the audit log is not readable JSON lines (${short(error?.message)})`);
+  }
+  const start = entries.find((entry) => entry.event === "start");
+  verify(
+    start?.guard === GUARD_VERSION && start?.policy === policy,
+    `the audit log records the session start (guard ${GUARD_VERSION}, ${policy})`,
+    `the audit log has no session start for guard ${GUARD_VERSION}/${policy} (${short(JSON.stringify(start))})`,
+  );
+  const calls = entries.filter((entry) => entry.tool);
+  verify(
+    calls.length === blocked && calls.every((entry) => entry.rule && entry.decision),
+    `the audit log records every call the guard refused (${calls.length})`,
+    `the audit log holds ${calls.length} call(s) for ${blocked} refused by the guard`,
+  );
+}
+
+// --- tools Pi has that the policy does not model ---------------------------------------
+try {
+  const registered = new Set((runner.getAllRegisteredTools?.() ?? []).map((tool) => tool?.definition?.name));
+  const builtin = (session.getAllTools?.() ?? [])
+    .map((tool) => tool?.name)
+    .filter((name) => name && !registered.has(name) && !KNOWN_TOOLS.has(name));
+  if (builtin.length > 0) {
+    warn(
+      `Pi has built-in tools the policy does not model: ${builtin.join(", ")} ` +
+        "(they get the unknown-tool scan; strict refuses them)",
+    );
+  } else {
+    ok("every built-in Pi tool is modelled by the policy");
+  }
+} catch (error) {
+  warn(`could not list Pi's tools (${short(error?.message)})`);
+}
+
+// --- the session audit log, summarized ---------------------------------------------------
+if (auditFile && existsSync(auditFile)) {
+  const WEEK = 7 * 24 * 60 * 60 * 1000;
+  const counts = {};
+  const errors = [];
+  let unreadable = 0;
+  for (const text of readFileSync(auditFile, "utf8").split("\n").slice(-5000)) {
+    if (!text) continue;
+    let entry;
+    try {
+      entry = JSON.parse(text);
+    } catch {
+      unreadable++;
+      continue;
+    }
+    if (!(Date.now() - Date.parse(entry.ts) < WEEK)) continue;
+    const kind = entry.event ?? entry.decision ?? "blocked";
+    counts[kind] = (counts[kind] ?? 0) + 1;
+    if (entry.rule === "guard/error" || entry.event === "warning") errors.push(entry);
+  }
+  const summary = Object.entries(counts)
+    .map(([kind, count]) => `${kind}=${count}`)
+    .join(" ");
+  console.log(`  log   last 7 days: ${summary || "nothing recorded"}`);
+  if (unreadable > 0) warn(`${unreadable} audit line(s) are not JSON (the session can write the file)`);
+  for (const entry of errors.slice(-5)) {
+    warn(`audit ${entry.ts}: ${entry.rule ?? entry.event} ${short(entry.detail ?? entry.target, 120)}`);
+  }
+}
+
+try {
+  session.dispose();
+} catch {
+  // a session that does not dispose cleanly changes nothing here
+}
+console.log(
+  failures > 0
+    ? `  end-to-end check FAILED: ${failures} problem(s)`
+    : `  end-to-end check passed: ${checks} checks, ${warnings} warning(s)`,
+);
+process.exit(failures > 0 ? EXIT.failed : EXIT.ok);

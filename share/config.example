@@ -6,12 +6,15 @@
 # the host's). The sandbox never sees this directory.
 #
 # Read in three layers: the launcher's defaults, then auto.conf (what
-# install.sh detected: PATH tools, variables, package state dirs;
-# rewritten by every install), then this file. Single settings here win;
+# install.sh detected: PATH tools, toolchain homes, variables, package state
+# dirs; rewritten by every install), then this file. Single settings here win;
 # repeatable keys add to the earlier layers.
 
 # Guard policy: strict | balanced | off (the built-in backstops stay on in
 # every mode). Per run: `pi-guarded --policy strict`.
+# Destructive actions (a recursive delete of the project or the home,
+# `git checkout -- .`, ...): balanced and off ask you before each one; strict
+# refuses them.
 setting.security_policy=balanced
 
 # strict mode only: tools the policy does not model (MCP, extensions) that are
@@ -21,7 +24,9 @@ setting.allowed_tools=
 # Mount the project's .git/.gitmodules (and nested ones) read-only. With false,
 # git add/commit/stash work inside the session; the guard still refuses direct
 # writes to .git, unsafe `git config` keys and, with git_hardening, `clean -f`,
-# `reset --hard` and forced pushes.
+# `reset --hard` and forced pushes (in every policy mode; with
+# git_hardening=false they become destructive actions: asked about, or
+# refused in strict).
 setting.git_readonly=true
 setting.git_hardening=true
 
@@ -41,22 +46,40 @@ setting.ssh_agent=false
 # setting.autodetect=false
 
 # Secrets for the session: KEY=VALUE lines, passed as environment. Only these,
-# the env.pass names and the terminal/locale variables reach the session.
+# the env.pass names, the terminal/locale/editor variables and the variables
+# that locate a mounted toolchain or cache directory reach the session
+# (`pi-guarded --check` lists the names).
 # setting.env_file=~/.config/pi-guard/env
 
 # PATH inside the sandbox (replaces the detected one).
 # setting.path=~/.local/bin:/usr/local/bin:/usr/bin:/bin
 
-# More host variables passed through by name (repeatable). Defaults: TERM,
-# COLORTERM, LANG, LC_ALL, LC_CTYPE, TZ, NO_COLOR.
+# More host variables passed through by name (repeatable). Passed already:
+# the terminal's (TERM, COLORTERM, TERM_PROGRAM, COLORFGBG, ...), the locale
+# (LANG, LC_ALL, LC_CTYPE), TZ (the toolbox's zone when unset), NO_COLOR and
+# FORCE_COLOR, EDITOR/VISUAL/PAGER, and, when they name a mounted directory,
+# GOPATH, GOBIN, GOCACHE, GOMODCACHE, CARGO_HOME, RUSTUP_HOME, BUN_INSTALL,
+# PNPM_HOME, UV_CACHE_DIR and XDG_{CACHE,CONFIG,DATA,STATE}_HOME.
 # env.pass=OPENROUTER_API_KEY
 
 # The home is an empty tmpfs inside the sandbox. Always there: ~/.local/bin,
-# ~/.gitconfig (read-only), ~/.npm and ~/.pi-lens (read-write).
+# ~/.gitconfig (read-only), ~/.npm, ~/.pi-lens and ~/.cache (read-write;
+# pi-guard's, Claude's, Emacs's and the browsers' cache dirs stay hidden).
 # Read-only (repeatable):
-# mount.ro=~/.cargo/bin
+# mount.ro=~/.local/share/uv
 # Read-write, kept after the session (repeatable):
-# mount.rw=~/.cache/uv
+# mount.rw=~/.m2
+
+# Toolchain homes (repeatable; install.sh detects Cargo's, Go's, Bun's and the
+# pnpm store): read-write, so downloads and builds persist in the toolbox
+# home. Their program directories (DIR/bin and PATH dirs inside) run outside
+# the sandbox too, so they are read-only in every policy mode: `go install`,
+# `cargo install` and `bun add -g` are done outside the session (inside, use
+# the project: GOBIN=$PWD/bin, cargo install --root .tools, pnpm add -D).
+# Token files (credentials, credentials.toml) are masked.
+# Not accepted: ~/.local, ~/.config/..., ~/.ssh and other protected places.
+# mount.tool=~/.cargo
+# mount.tool=~/go
 
 # Agent-dir entries the session may write besides sessions/, auth.json,
 # mcp-auth.json, mcp.log, audit.log, models-store.json and the detected
@@ -70,7 +93,8 @@ setting.ssh_agent=false
 # agents, skills, prompts and themes are accepted (data, never code).
 # agent.tmp=skills
 
-# Extra paths hidden behind an empty tmpfs (repeatable). Always hidden: the
+# Extra paths hidden behind an empty tmpfs (repeatable), also inside a mount
+# (hide=~/.cache/private). Always hidden: the
 # host home, /run/host, /run/user, /run/dbus, /run/media, /var/mnt and /tmp
 # (the session gets a private /tmp with /tmp/pi as its scratch dir).
 # hide=/var/log

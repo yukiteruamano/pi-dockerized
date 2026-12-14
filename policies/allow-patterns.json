@@ -1,8 +1,8 @@
 [
   {
     "id": "dotenv-example",
-    "pattern": "(^|[\\s'\"=:(/])\\.env\\.example(?![.\\w])",
-    "reason": "Allow reading/creating .env.example templates (boundary-anchored; never applies to chained commands)"
+    "pattern": "(^|[\\s'\"=:(/])\\.env\\.(?:example|sample|template|dist|defaults)(?![.\\w])",
+    "reason": "Allow reading/creating dotenv templates (.env.example, .env.sample, .env.template, .env.dist, .env.defaults; boundary-anchored; never applies to chained commands)"
   },
   {
     "id": "public-key-pub",

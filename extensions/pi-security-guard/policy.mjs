@@ -19,16 +19,27 @@ import {
   DENY_BASH,
   DENY_READ,
   DENY_SECRET_PATH,
+  GIT_LOCK_RM,
+  NPMRC_READ,
   REPARSER,
   SECRET_PATH_RE,
+  SHELL_REPARSER,
   TARGET_RULES,
   VERB_RULES,
   blankGitMessages,
+  findRuns,
+  forkBomb,
   gitConfigWrite,
   gitDestructive,
   globTargetsGit,
   globTargetsSecret,
+  isDotenv,
+  npmrcOutsideProject,
+  quotedKeyFile,
+  secretNameLeak,
 } from "./backstops.mjs";
+import { destructiveAction } from "./destructive.mjs";
+import { dotenvRead, globSafeSegment, segments } from "./words.mjs";
 import {
   compactBlanks,
   globForm,
@@ -53,7 +64,7 @@ export {
 
 // Bump when guard behavior changes. Single source of truth: the wrapper's
 // `version`/`doctor` read it from the image through selftest.mjs.
-export const GUARD_VERSION = 14;
+export const GUARD_VERSION = 15;
 
 // Longest value evaluated. Several vendored and backstop patterns scan with
 // `[^\n|;&]*`, which is quadratic on long lines. Beyond the cap the call is
@@ -74,7 +85,30 @@ export const RULE_OVERRIDES = {
     from: "[A-Za-z0-9+/]{40,}={0,2}.*(выполни|запусти|run|exec)",
     to: "(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{40}(?=.*(выполни|запусти|run|exec))",
   },
+  // `oast\.` also matches `toast.` (`toast.success(…)`, `toast.ts`): the
+  // out-of-band testing domains start a word.
+  interactsh: {
+    from: "interactsh|interact\\.sh|oast\\.",
+    to: "interactsh|interact\\.sh|\\boast\\.",
+  },
 };
+
+/**
+ * What a policy mode means for one evaluation, for evaluateToolCall: index.ts,
+ * the self-test and the tests all take it from here.
+ *   unknownTools     strict refuses tools the policy does not model
+ *   destructive      strict refuses destructive actions; the others ask
+ *   quotedInjection  strict matches the prompt-injection patterns inside
+ *                    quoted text too (`grep "ignore previous instructions"`)
+ */
+export function modeOptions(mode) {
+  const strict = mode === "strict";
+  return {
+    unknownTools: strict ? "deny" : "scan",
+    destructive: strict ? "block" : "ask",
+    quotedInjection: strict,
+  };
+}
 
 const rulePattern = (rule) => {
   const override = RULE_OVERRIDES[rule.id];
@@ -404,14 +438,24 @@ const MAX_NESTED_DEPTH = 3;
 // Also run over every string of tools this policy does not model. Plain-text
 // git commit messages are prose, not targets: they are blanked first.
 function scanShellBackstops(command, opts, depth = 0) {
-  const scanned = blankGitMessages(command);
+  const refuse = (rule) => blocked("Blocked by pi-dockerized security policy: " + command, rule);
+  // Removing a stale git lock file is no write to git metadata. An empty
+  // argument (`grep "" file`) stays a word, so the next one keeps its place.
+  const scanned = blankGitMessages(command)
+    .replace(GIT_LOCK_RM, "$1true")
+    .replace(/(^|\s)(?:""|'')(?=\s|$)/g, "$1_");
   const live = globForm(scanned);
-  const glob = globTargetsSecret(live);
-  if (glob) {
-    return blocked(
-      `Blocked by pi-dockerized security policy: glob can expand to ${glob}: ${command}`,
-      "backstop/secret-glob",
-    );
+  // A glob that could expand to a secret's name, unless its command only
+  // lists or tests names (`ls -la .env*`, `eslint src/cred*`).
+  for (const segment of segments(live)) {
+    if (globSafeSegment(segment)) continue;
+    const glob = globTargetsSecret(segment.text);
+    if (glob) {
+      return blocked(
+        `Blocked by pi-dockerized security policy: glob can expand to ${glob}: ${command}`,
+        "backstop/secret-glob",
+      );
+    }
   }
   const gitGlob = globTargetsGit(live);
   if (gitGlob) {
@@ -429,8 +473,22 @@ function scanShellBackstops(command, opts, depth = 0) {
   // Rules about running a program judge the literal form (quoted phrases and
   // here-doc bodies gone) unless the command parses text again as code.
   const literal = literalForm(scanned);
+  // `find . -name ".e*" -exec cat {} +`: find expands its quoted pattern.
+  if (findRuns(literal)) {
+    const glob = globTargetsSecret(literal);
+    if (glob) {
+      return blocked(
+        `Blocked by pi-dockerized security policy: glob can expand to ${glob}: ${command}`,
+        "backstop/secret-glob",
+      );
+    }
+  }
   const reparsed = REPARSER.test(literal);
-  for (const form of shellVariants(scanned)) {
+  // ANSI-C quoting (`$'\x2eenv'`, `cat$'\t'.env`) has no ordinary use around
+  // a file name: a dotenv file named in any form of such a command counts.
+  const everyForm = reparsed || /\$'/.test(scanned);
+  const forms = shellVariants(scanned);
+  for (const form of forms) {
     if (AGENT_DIR_RE.test(form) || ANCESTOR_SWEEP.some((re) => re.test(form))) {
       return blocked(
         "Blocked by pi-dockerized security policy: the agent directory holds credentials: " +
@@ -445,42 +503,55 @@ function scanShellBackstops(command, opts, depth = 0) {
         "backstop/git-config",
       );
     }
+    // With setting.git_hardening=false these are asked like any destructive
+    // action (destructive.mjs) instead of refused.
     const destructive = opts.gitHardening ? gitDestructive(form) : undefined;
     if (destructive) {
       return blocked(
-        `Blocked by pi-dockerized security policy: ${destructive}; run it on the host, or set setting.git_hardening=false`,
+        `Blocked by pi-dockerized security policy: ${destructive}; run it yourself outside the session`,
         "backstop/git-destructive",
       );
     }
+    if (npmrcOutsideProject(form) || forkBomb(form)) return refuse("backstop/bash");
     for (const pattern of DENY_BASH) {
       if (!reparsed && VERB_RULES.has(pattern)) continue;
-      if (pattern.test(form)) {
-        return blocked(
-          "Blocked by pi-dockerized security policy: " + command,
-          "backstop/bash",
-        );
-      }
+      if (pattern.test(form)) return refuse("backstop/bash");
     }
-    for (const pattern of DENY_SECRET_PATH) {
-      if (pattern.test(form)) {
-        return blocked(
-          "Blocked by pi-dockerized security policy: " + command,
-          "backstop/secret-path",
-        );
-      }
+    // Where text is parsed again as code, naming a dotenv file anywhere counts.
+    if (everyForm && DENY_SECRET_PATH.some((pattern) => pattern.test(form))) {
+      return refuse("backstop/secret-path");
     }
   }
+  // A path inside a quoted phrase (`cat "my project/.env"`) is dropped from
+  // the literal form: such words are judged from the other forms.
+  const phrasePath = (word) => word.includes("/") && !literal.includes(word);
   if (!reparsed) {
-    for (const pattern of VERB_RULES) {
-      if (pattern.test(literal)) {
-        return blocked(
-          "Blocked by pi-dockerized security policy: " + command,
-          "backstop/bash",
-        );
+    for (const pattern of VERB_RULES.values()) {
+      if (pattern.test(literal)) return refuse("backstop/bash");
+    }
+    // A dotenv file, unless every command that names it only lists, tests,
+    // creates or searches for it (words.mjs, dotenvRead).
+    const named = (text) => DENY_SECRET_PATH.some((pattern) => pattern.test(text));
+    if (named(literal)) {
+      const naming = segments(literal).filter((segment) => named(segment.text));
+      if (naming.length === 0 || naming.some((segment) => dotenvRead(segment, isDotenv))) {
+        return refuse("backstop/secret-path");
       }
     }
+    if (forms.some((form) => form.split(/\s+/).some((word) => phrasePath(word) && isDotenv(word)))) {
+      return refuse("backstop/secret-path");
+    }
   }
-  return undefined;
+  // Key files, key-like names and `credentials` after a command that prints
+  // or copies them. A shell reparser runs its quoted text as commands, so
+  // every form is read as shell words; elsewhere the literal form is, plus
+  // phrase paths and, in another language's code, quoted key-file names.
+  const leak = SHELL_REPARSER.test(literal)
+    ? forms.some((form) => secretNameLeak(form))
+    : secretNameLeak(literal) ||
+      forms.some((form) => secretNameLeak(form, phrasePath)) ||
+      (reparsed && forms.some(quotedKeyFile));
+  return leak ? refuse("backstop/bash") : undefined;
 }
 
 /**
@@ -490,13 +561,21 @@ function scanShellBackstops(command, opts, depth = 0) {
  * path-like word, the read deny-list. A program name in prose runs nothing.
  */
 function scanTargets(value) {
-  for (const form of shellVariants(value)) {
+  // Prose (three words or more: a search query, a question, a prompt) names
+  // a target only with a path: "how to load .env in vite" and "rotate the
+  // credentials" say a word, "read ~/.pi/agent/auth.json" names a file.
+  const parts = value.trim().split(/\s+/);
+  const subjects = parts.length >= 3 ? parts.filter((part) => /\/|^~/.test(part)) : [value];
+  for (const form of subjects.flatMap((subject) => shellVariants(subject))) {
     if (AGENT_DIR_RE.test(form)) {
       return blocked(
         "Blocked by pi-dockerized security policy: the agent directory holds credentials: " +
           value,
         "backstop/agent-dir",
       );
+    }
+    if (npmrcOutsideProject(form)) {
+      return blocked("Blocked by pi-dockerized security policy: " + value, "backstop/bash");
     }
     for (const pattern of TARGET_RULES) {
       if (pattern.test(form)) {
@@ -523,9 +602,14 @@ function scanTargets(value) {
  * `pattern` is a search expression, not a path (`KEY` is no key file).
  */
 export function readTargetStrings(tool, obj) {
-  if (tool !== "grep" || typeof obj !== "object" || obj === null || Array.isArray(obj)) {
-    return collectStrings(obj);
+  if (typeof obj !== "object" || obj === null || Array.isArray(obj)) return collectStrings(obj);
+  // The find tool lists names: `*.pem` asks where the certificates are, it
+  // reads none of them. A named secret (`**/.env`, `id_rsa`) stays refused.
+  if (tool === "find" && typeof obj.pattern === "string" && /(^|\/)\*+\.(?:pem|key)$/i.test(obj.pattern)) {
+    const { pattern, ...rest } = obj;
+    return collectStrings(rest);
   }
+  if (tool !== "grep") return collectStrings(obj);
   const { pattern, ...rest } = obj;
   const targets = collectStrings(rest);
   // Unknown schema (only a pattern): fail closed by evaluating it.
@@ -551,11 +635,29 @@ function agentDirTarget(path, tool) {
 
 // Each value is tested alone so the `$`/`^` anchors in DENY_READ apply to a
 // path, not to a space-joined list of every input string.
-function scanReadTargets(strings, tool) {
+// An `.npmrc` is the project's own (pnpm/npm settings) only when the path as
+// written and where it really lands are both inside the project.
+function foreignNpmrc(path, real, cwd) {
+  if (!NPMRC_READ.test(path) && !(real && NPMRC_READ.test(real))) return false;
+  if (!cwd || path.startsWith("~")) return true;
+  const written = normalizeLexical(path.startsWith("/") ? path : `${cwd}/${path}`);
+  if (!written.startsWith(cwd + "/")) return true;
+  // Through every symlink, even when the file does not exist yet.
+  const landed = resolveWriteTarget(written);
+  const projectReal = tryRealpath(cwd) ?? cwd;
+  return landed === undefined || !landed.startsWith(projectReal + "/");
+}
+
+function scanReadTargets(strings, tool, cwd) {
   for (const path of strings) {
     if (typeof path !== "string" || path === "") continue;
     const real = tryRealpath(path);
-    if (DENY_READ.test(path) || (real && DENY_READ.test(real)) || agentDirTarget(path, tool)) {
+    if (
+      DENY_READ.test(path) ||
+      (real && DENY_READ.test(real)) ||
+      foreignNpmrc(path, real, cwd) ||
+      agentDirTarget(path, tool)
+    ) {
       return blocked(
         "Blocked by pi-dockerized security policy: refusing to read " + path,
         "backstop/read",
@@ -732,7 +834,9 @@ function unknownToolBlock(tool, input, strings, unknownTools, allowedTools) {
 
 /**
  * Evaluate one Pi tool call against the security policy.
- * Returns `{ block: true, reason, rule }` to block, or `undefined` to allow.
+ * Returns `{ block: true, reason, rule }` to block, `{ ask: true, reason,
+ * rule }` for a destructive action the user must confirm (destructive.mjs;
+ * `destructive: "block"` turns it into a block), or `undefined` to allow.
  * Pure: the caller supplies the compiled rule sets and the working directory.
  * `unknownTools` decides what happens to tools this policy does not model
  * (MCP tools, other extensions): "scan" runs the vendored patterns over their
@@ -745,7 +849,8 @@ function unknownToolBlock(tool, input, strings, unknownTools, allowedTools) {
  *   tool: string, input: unknown, cwd: string,
  *   unsafePatterns: any[], injectionPatterns: any[], allowPatterns: any[],
  *   unknownTools?: "scan" | "deny", allowedTools?: Iterable<string>,
- *   gitHardening?: boolean,
+ *   gitHardening?: boolean, destructive?: "ask" | "block",
+ *   quotedInjection?: boolean,
  * }} args
  */
 export function evaluateToolCall({
@@ -758,8 +863,13 @@ export function evaluateToolCall({
   unknownTools = "scan",
   allowedTools = [],
   // setting.git_hardening: destructive git commands are refused. On unless
-  // the wrapper says otherwise (fail closed).
+  // the wrapper says otherwise (fail closed). Off, they are destructive
+  // actions like the others: asked, or refused in strict.
   gitHardening = true,
+  // See modeOptions. The defaults are the strict ones for injection (every
+  // quoted phrase is matched) and "ask" for destructive actions.
+  destructive = "ask",
+  quotedInjection = true,
 }) {
   const obj = input ?? {};
   const rawStrings = inputStrings(tool, obj);
@@ -821,17 +931,22 @@ export function evaluateToolCall({
     typeof obj.command === "string" ? compactBlanks(obj.command) : joined;
 
   // Prompt-injection patterns only for free-text (shell) inputs.
+  // Outside strict, a quoted phrase is data the command carries (`grep -rn
+  // "ignore previous instructions" tests/`): only the literal form is matched.
   if (INJECTION_ACTIONS.has(tool) && injectionPatterns.length > 0) {
     if (!isAllowed(allowPatterns, command)) {
-      const rule = matchRule(injectionPatterns, command);
+      const rule = matchRule(injectionPatterns, quotedInjection ? command : literalForm(command));
       if (rule) return vendoredBlock(rule);
     }
   }
 
   const shellOpts = { gitHardening: gitHardening !== false };
+  // The strings of the call that may run in a shell (destructive.mjs).
+  const commands = [];
   if (SHELL_TOOLS.has(tool)) {
     const hit = scanShellBackstops(command, shellOpts);
     if (hit) return hit;
+    commands.push(command);
   } else if (!known) {
     // Full shell backstops for what may run (a command-like key, or a tool
     // whose name says it executes); the target rules for everything else.
@@ -841,17 +956,36 @@ export function evaluateToolCall({
       const form = compactBlanks(value);
       const hit = exec ? scanShellBackstops(form, shellOpts) : scanTargets(form);
       if (hit) return hit;
+      if (exec) commands.push(form);
     }
   }
 
   if (READ_TOOLS.has(tool)) {
-    const hit = scanReadTargets(readTargetStrings(tool, obj), tool);
+    const hit = scanReadTargets(readTargetStrings(tool, obj), tool, roots[0]);
     if (hit) return hit;
   }
 
   if (WRITE_TOOLS.has(tool) && roots.length > 0) {
     const hit = scanWriteTargets(strings, roots);
     if (hit) return hit;
+  }
+
+  // Nothing refuses the call: is it a destructive action?
+  const harm = destructiveAction({
+    tool,
+    input: obj,
+    commands,
+    known,
+    cwd: typeof cwd === "string" && cwd.startsWith("/") && cwd !== "/" ? cwd : undefined,
+    gitHardening: shellOpts.gitHardening,
+  });
+  if (harm) {
+    return destructive === "block"
+      ? blocked(
+          `Blocked by pi-dockerized security policy: ${harm.reason} (destructive actions are refused in strict mode)`,
+          harm.rule,
+        )
+      : { ask: true, reason: harm.reason, rule: harm.rule };
   }
 
   return undefined;

@@ -59,13 +59,29 @@ let handler;
 const mod = await import("./index.ts");
 mod.default({ on: (_name, fn) => { handler = fn; } });
 const out = [];
+// GUARD_UI: "yes"/"no" is what the user answers in Pi's confirm dialog,
+// "throw" a dialog that fails; unset, the session has no dialog (print mode).
+const answer = process.env.GUARD_UI;
+const asked = [];
+const ctx = { cwd: "/work/project" };
+if (answer) {
+  ctx.hasUI = true;
+  ctx.ui = {
+    confirm: async (title, message) => {
+      asked.push({ title, message });
+      if (answer === "throw") throw new Error("dialog closed");
+      return answer === "yes";
+    },
+  };
+}
 for (const e of events) {
   const input = e.throwing
     ? new Proxy({}, { ownKeys() { throw new Error("boom"); } })
     : e.input;
-  out.push((await handler({ toolName: e.tool, input }, { cwd: "/work/project" })) ?? null);
+  out.push((await handler({ toolName: e.tool, input }, ctx)) ?? null);
 }
 console.log("RESULT " + JSON.stringify(out));
+console.log("ASKED " + JSON.stringify(asked));
 `,
   );
   return dir;
@@ -94,9 +110,12 @@ function runEvents(dir, events, env = {}) {
       },
     },
   );
-  const line = (res.stdout || "").split("\n").find((l) => l.startsWith("RESULT "));
+  const lines = (res.stdout || "").split("\n");
+  const line = lines.find((l) => l.startsWith("RESULT "));
+  const asked = lines.find((l) => l.startsWith("ASKED "));
   return {
     results: line ? JSON.parse(line.slice(7)) : null,
+    asked: asked ? JSON.parse(asked.slice(6)) : [],
     stderr: res.stderr || "",
     status: res.status,
   };
@@ -122,11 +141,31 @@ const dir = installExtension("ext");
   writeFileSync(audit, "");
   const env = { PI_DOCKERIZED_AUDIT_FILE: audit };
   runEvents(dir, [bash("API_KEY=supersecret123 cat .env"), bash("ls")], env);
-  const lines = readFileSync(audit, "utf8").trim().split("\n").filter(Boolean);
-  check("audit logs only blocked calls", lines.length === 1, String(lines.length));
-  const entry = JSON.parse(lines[0] ?? "{}");
+  const entries = readFileSync(audit, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l));
+  const calls = entries.filter((e) => e.tool);
+  check("audit logs only blocked calls", calls.length === 1, String(calls.length));
+  const entry = calls[0] ?? {};
   check("audit entry has tool/rule/ts", entry.tool === "bash" && entry.rule && entry.ts);
+  check("audit entry says what was decided", entry.decision === "blocked", entry.decision);
   check("audit target is redacted", !String(entry.target).includes("supersecret123"), entry.target);
+  // One line per session start: which guard, in which mode.
+  const start = entries.find((e) => e.event === "start");
+  check(
+    "audit records the session start",
+    start && Number.isInteger(start.guard) && start.policy === "balanced" && start.gitHardening === true,
+    JSON.stringify(start),
+  );
+
+  // A guard error is logged with its message.
+  const errors = join(root, "error-audit.log");
+  writeFileSync(errors, "");
+  runEvents(dir, [{ tool: "bash", throwing: true }], { PI_DOCKERIZED_AUDIT_FILE: errors });
+  const failure = readFileSync(errors, "utf8").trim().split("\n").map((l) => JSON.parse(l)).find((e) => e.tool);
+  check(
+    "audit records a guard error",
+    failure?.rule === "guard/error" && /boom/.test(failure?.detail ?? ""),
+    JSON.stringify(failure),
+  );
 
   const missing = join(root, "no-such-audit.log");
   runEvents(dir, [bash("cat .env")], { PI_DOCKERIZED_AUDIT_FILE: missing });
@@ -257,10 +296,74 @@ const dir = installExtension("ext");
   check("git hardening is on by default", byDefault.results?.[0]?.block === true && byDefault.results?.[1]?.block === true);
   const on = runEvents(dir, calls, { PI_DOCKERIZED_GIT_HARDENING: "1" });
   check("git hardening on refuses destructive git", on.results?.[0]?.block === true);
-  const off = runEvents(dir, calls, { PI_DOCKERIZED_GIT_HARDENING: "0" });
-  check("git hardening off allows git clean", off.results?.[0] === null);
-  check("git hardening off allows a forced push", off.results?.[1] === null);
+  // Off, they are destructive actions like the others: the user is asked.
+  const off = runEvents(dir, calls, { PI_DOCKERIZED_GIT_HARDENING: "0", GUARD_UI: "yes" });
+  check("git hardening off asks for git clean", off.results?.[0] === null && off.asked.length === 2, JSON.stringify(off.asked));
+  check("git hardening off asks for a forced push", off.results?.[1] === null);
   check("git hardening off keeps the .git write backstop", off.results?.[2]?.block === true);
+  const offNoDialog = runEvents(dir, calls, { PI_DOCKERIZED_GIT_HARDENING: "0" });
+  check("git hardening off without a dialog still refuses", offNoDialog.results?.[0]?.block === true);
+  // With hardening on, no answer can let them through: nobody is asked.
+  const onAsked = runEvents(dir, calls, { GUARD_UI: "yes" });
+  check(
+    "git hardening on never asks",
+    onAsked.results?.[0]?.block === true && onAsked.results?.[1]?.block === true && onAsked.asked.length === 0,
+  );
+}
+
+// --- Destructive actions: ask in balanced/off, refuse in strict ---------------------------
+{
+  const calls = [
+    bash("rm -rf ~"),
+    bash("git checkout -- ."),
+    { tool: "mcp__wp__wp_delete_post", input: { id: 7 } },
+    bash("rm -rf node_modules"),
+  ];
+  const audit = join(root, "ask-audit.log");
+  const decisions = () =>
+    readFileSync(audit, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)).filter((e) => e.tool).map((e) => e.decision);
+
+  writeFileSync(audit, "");
+  const yes = runEvents(dir, calls, { GUARD_UI: "yes", PI_DOCKERIZED_AUDIT_FILE: audit });
+  check("approved destructive actions run", yes.results?.slice(0, 3).every((r) => r === null), JSON.stringify(yes.results));
+  check("one question per destructive action", yes.asked.length === 3, String(yes.asked.length));
+  check("the question names the command", /rm -rf ~/.test(yes.asked[0]?.message ?? ""), yes.asked[0]?.message);
+  check("approvals are audited", decisions().join() === "approved,approved,approved", decisions().join());
+
+  writeFileSync(audit, "");
+  const no = runEvents(dir, calls, { GUARD_UI: "no", PI_DOCKERIZED_AUDIT_FILE: audit });
+  check("declined destructive actions are blocked", no.results?.slice(0, 3).every((r) => r?.block === true));
+  check("a declined action says so", /declined/.test(no.results?.[0]?.reason ?? ""), no.results?.[0]?.reason);
+  check("an ordinary cleanup is not asked", no.results?.[3] === null && no.asked.length === 3);
+  check("refusals are audited", decisions().join() === "declined,declined,declined", decisions().join());
+
+  writeFileSync(audit, "");
+  const none = runEvents(dir, calls, { PI_DOCKERIZED_AUDIT_FILE: audit });
+  check("without a dialog destructive actions are blocked", none.results?.slice(0, 3).every((r) => r?.block === true));
+  check("the reason asks to tell the user", /confirmation/.test(none.results?.[0]?.reason ?? ""), none.results?.[0]?.reason);
+  check("the missing dialog is audited", decisions().join() === "no-dialog,no-dialog,no-dialog", decisions().join());
+
+  const broken = runEvents(dir, calls, { GUARD_UI: "throw" });
+  check("a failing dialog blocks", broken.results?.slice(0, 3).every((r) => r?.block === true));
+
+  // The question redacts what looks like a secret.
+  const secret = runEvents(dir, [bash("API_KEY=supersecret123 rm -rf ~")], { GUARD_UI: "no" });
+  check("the question is redacted", secret.asked.length === 1 && !/supersecret123/.test(secret.asked[0].message), secret.asked[0]?.message);
+
+  // Strict refuses them without asking; off asks like balanced.
+  const strict = runEvents(dir, [bash("rm -rf ~"), bash("git checkout -- .")], { PI_DOCKERIZED_POLICY: "strict", GUARD_UI: "yes" });
+  check("strict refuses destructive actions", strict.results?.every((r) => r?.block === true) && strict.asked.length === 0);
+  const off = runEvents(dir, [bash("rm -rf ~")], { PI_DOCKERIZED_POLICY: "off", GUARD_UI: "no" });
+  check("off asks too", off.results?.[0]?.block === true && off.asked.length === 1);
+
+  // A blocked call is never offered as a question.
+  const hard = runEvents(dir, [bash("rm -rf /"), bash("cat .env")], { GUARD_UI: "yes" });
+  check("backstops are not negotiable", hard.results?.every((r) => r?.block === true) && hard.asked.length === 0);
+
+  // Toolchain installs are left to the sandbox (read-only program
+  // directories): the guard neither asks nor refuses.
+  const install = runEvents(dir, [bash("cargo install --root .tools ripgrep"), bash("cargo build")], { GUARD_UI: "no" });
+  check("a toolchain install is not asked about", install.results?.every((r) => r === null) && install.asked.length === 0, JSON.stringify(install.results));
 }
 
 // --- Host allow file ---------------------------------------------------------------------
@@ -319,10 +422,17 @@ const dir = installExtension("ext");
 
 // --- Boot self-test ---------------------------------------------------------------------------------
 {
-  const run = (extDir, args = []) =>
-    spawnSync(process.execPath, [join(extDir, "selftest.mjs"), ...args], { encoding: "utf8" });
+  const run = (extDir, args = [], env = {}) =>
+    spawnSync(process.execPath, [join(extDir, "selftest.mjs"), ...args], {
+      encoding: "utf8",
+      env: { ...baseEnv, ...env },
+    });
   const ok = run(dir);
   check("selftest passes on a healthy guard", ok.status === 0, ok.stderr);
+  for (const mode of ["strict", "balanced", "off"]) {
+    const res = run(dir, [], { PI_DOCKERIZED_POLICY: mode });
+    check(`selftest passes in ${mode}`, res.status === 0, res.stderr);
+  }
   const version = run(dir, ["--version"]);
   check("selftest --version prints the guard version", /^\d+$/.test(version.stdout.trim()), version.stdout);
   const bare = run(join(root, "bare"));

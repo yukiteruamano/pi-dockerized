@@ -19,9 +19,10 @@ step.
   `~/.pi/agent/AGENTS.md` when absent). Without it everything is user-owned
   under `$HOME` (guard in the agent dir, manifest and support files in
   `~/.local/share/pi-guard`, launcher in `~/.local/bin`). Both modes detect
-  `~/.config/pi-guard/auto.conf` (PATH, mounts, `env.pass`, `agent.rw`), write
-  the guard's `site.json`, seed/enforce `settings.json` and verify by starting
-  Pi in the sandbox. `--dry-run` writes nothing; `--uninstall` removes it.
+  `~/.config/pi-guard/auto.conf` (PATH, mounts, toolchain homes as
+  `mount.tool`, `env.pass`, `agent.rw`), write the guard's `site.json`,
+  seed/enforce `settings.json` and verify with `pi-guarded --check` and by
+  starting Pi in the sandbox. `--dry-run` writes nothing; `--uninstall` removes it.
 - `install-system.sh` — the only root step: checks a stage holds only regular
   files in the expected layout, copies it to `/opt/pi-guard`, `root:root`,
   `0644`/`0755`, writes `manifest.sha256`, swaps it in. Runs no repo code.
@@ -29,25 +30,37 @@ step.
   refusal lists; `main` runs only when executed). Loads config layers
   (`auto.conf` → `config`) and the `system.conf` floors, checks root ownership
   (system mode), the manifest, the self-test and the settings, then builds the
-  `bwrap` command (tmpfs homes and `/run/*`, agent dir as tmpfs with per-entry
-  binds, read-only Git metadata, rebuilt environment) and reports Git changes
-  after the session. Exit 2 config errors, exit 5 guard/preflight failures.
+  `bwrap` command (tmpfs homes and `/run/*`, home mounts through `MOUNT_MODE`
+  in `add_home_mounts` — `~/.cache` and toolchain homes read-write, their
+  `bin` read-only in every mode —, agent dir as tmpfs with per-entry binds,
+  read-only Git metadata, rebuilt environment with the time zone and the
+  variables of `collect_env_pass`), runs the guard's end-to-end check in that
+  sandbox (`--check` always; a session when `e2e_key` changed) and reports
+  Git changes after the session. Exit 2 config errors, exit 5 guard/preflight
+  failures.
 - `share/` — what the installer copies: `AGENTS.md` (sandbox rules for the
   model), `settings.base.json` (the settings' security keys), `ext-agent.mjs`
   (seed/enforce/check them; defaults to the `settings.base.json` next to it),
   `config.example` (the user config template), `allow.json.example`.
 - `extensions/pi-security-guard/` — the guard: `index.ts` (Pi `tool_call`
-  handler, audit, allow file), `policy.mjs` (evaluation, `GUARD_VERSION`),
-  `backstops.mjs` (mode-independent deny-lists), `shell.mjs`
-  (de-obfuscation), `scope.mjs` (`allowed_tools` scopes), `site.mjs`
-  (`site.json`: agent home + aliases, scratch dir, `minPolicy`/`gitHardening`
-  floors), `selftest.mjs` (fail-closed boot check; `--site`, `--version`),
-  `balanced-excluded.json`.
+  handler, the destructive-action dialog, audit, allow file), `policy.mjs`
+  (evaluation, `modeOptions`, `GUARD_VERSION`; verdicts: allow, block, or
+  `{ask}`), `backstops.mjs` (mode-independent deny-lists), `words.mjs`
+  (word-level reading of a command), `destructive.mjs` (actions asked about
+  in `balanced`/`off`, refused in `strict`), `shell.mjs` (de-obfuscation),
+  `scope.mjs` (`allowed_tools` scopes), `site.mjs` (`site.json`: agent home +
+  aliases, scratch dir, `minPolicy`/`gitHardening` floors), `selftest.mjs`
+  (fail-closed boot check; `--site`, `--version`), `e2e-check.mjs` (run in
+  the sandbox: the installed Pi loads the guard and its pre-tool hook reaches
+  it; canaries must be harmless if let through), `balanced-excluded.json`.
 - `policies/` — vendored opencode-policy pattern sets;
   `scripts/refresh-policies.sh` refreshes them.
-- `tests/` — `security-guard.test.mjs` (policy), `guard-extension.test.mjs`
-  (wiring), `ext-agent.test.mjs` (settings), `pi-guarded.test.sh` (installer
-  and sandbox, user and system mode; skips without usable bwrap).
+- `tests/` — `security-guard.test.mjs` (policy, and the corpus),
+  `guard-extension.test.mjs` (wiring), `ext-agent.test.mjs` (settings),
+  `pi-guarded.test.sh` (installer, sandbox and end-to-end check, user and
+  system mode; skips without usable bwrap), `corpus/benign.json` (calls that
+  must pass, and the few kept refused with their reason) and
+  `corpus/hostile.json` (must be refused, asked about, and known gaps).
 - `README.md`, `SECURITY.md`, `CONTRIBUTING.md`, `CHANGELOG.md`.
 
 ## Secrets: gitleaks
@@ -129,7 +142,7 @@ in `config`) → `~/.config/pi-guard/config` (the user's, never rewritten) →
 `setting.network` (`host|none`), `setting.ssh_agent`, `setting.gpg_agent`
 (opt-in agent sockets), `setting.env_file`, `setting.path`,
 `setting.autodetect`, and the repeatable `env.pass`, `mount.ro`, `mount.rw`,
-`agent.rw`, `hide`. `system.conf` accepts only `security_policy`,
+`mount.tool` (toolchain homes), `agent.rw`, `agent.tmp`, `hide`. `system.conf` accepts only `security_policy`,
 `git_readonly`, `git_hardening` and `network`. Secrets only via
 `~/.config/pi-guard/env` (or `env.pass` by name); `env_key_forbidden` refuses
 loader/runtime keys.
@@ -141,11 +154,16 @@ loader/runtime keys.
   `policies/` (CI enforces it). The guard keeps its historical
   `PI_DOCKERIZED_*` environment names.
 - Fail closed: a guard that differs from its manifest, is not root-owned
-  (system mode), fails its self-test, or settings that loosen the sandbox stop
-  the launch.
+  (system mode), fails its self-test or its end-to-end check, or settings
+  that loosen the sandbox stop the launch. A destructive action nobody can be
+  asked about is refused.
+- A false positive is fixed in the guard with a corpus entry
+  (`tests/corpus/benign.json`) and a hostile neighbour that still fails;
+  backstops are never turned into questions.
 - `protected_source` (launcher) is the only gate for mounts and the project,
-  and `persistence_target` for read-write ones: extend their lists rather
-  than special-casing callers. `HIDDEN_ALWAYS` lists what a toolbox shares
+  and `persistence_target` for read-write ones (`persistence_fixed` for
+  toolchain homes, whose PATH directories are handled as `TOOL_BINS`): extend
+  their lists rather than special-casing callers. `HIDDEN_ALWAYS` lists what a toolbox shares
   with the host and the sandbox never shows (all of `/run`, `/tmp`, the
   host's journal and core dumps). The launcher and installer write scratch
   files only to `~/.cache/pi-guard`, never the shared `/tmp`. Never mount the home,

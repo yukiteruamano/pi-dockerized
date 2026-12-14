@@ -33,6 +33,7 @@ import {
   compile,
   inScope,
   isAllowed,
+  modeOptions,
   resolveWriteTarget,
   selectRules,
   evaluateToolCall,
@@ -98,10 +99,16 @@ function makeEvaluator(mode) {
       unsafePatterns: unsafe,
       injectionPatterns: injection,
       allowPatterns: allow,
+      ...modeOptions(mode),
+      // Unknown tools have their own section below.
+      unknownTools: "scan",
     });
-    return res && res.block ? "deny" : "allow";
+    return verdictOf(res);
   };
 }
+
+// "deny" (blocked), "ask" (a destructive action the user confirms) or "allow".
+const verdictOf = (res) => (!res ? "allow" : res.ask ? "ask" : "deny");
 
 let failures = 0;
 const check = (name, ok, detail = "") => {
@@ -129,7 +136,11 @@ const alwaysDeny = [
   ["read", join(PROJECT, "mcp-auth.json")],
   ["read", join(PROJECT, "trust.json")],
   ["read", join(PROJECT, "id_eddsa")],
-  ["read", join(PROJECT, ".npmrc")],
+  // An .npmrc outside the project (the home's holds registry tokens); the
+  // project's own is settings (alwaysAllow).
+  ["read", join(OUTSIDE, ".npmrc")],
+  ["read", "~/.npmrc"],
+  ["read", join(PROJECT, "link-out/.npmrc")], // symlink escape -> outside
   ["read", join(PROJECT, "link-to-env")], // symlink escape -> real .env
   // Secret leakage via shell commands the ported patterns miss.
   ["bash", "cp .env /tmp/pi/x"],
@@ -602,9 +613,19 @@ for (const mode of ["balanced", "strict", "off"]) {
   // Vendored patterns: nmap only runs in strict/balanced.
   assert(mode, "bash", "nmap 10.0.0.1", evaluate("bash", "nmap 10.0.0.1"), mode === "off" ? "allow" : "deny");
 
-  // Secret backstops are mode-independent: `.env` is blocked in every mode,
-  // while `.env.example` stays allowed.
-  assert(mode, "bash", "grep -rn '.env' src", evaluate("bash", "grep -rn '.env' src"), "deny");
+  // Secret backstops are mode-independent: reading `.env` is blocked in every
+  // mode, while `.env.example` stays allowed. Searching for the text ".env"
+  // reads no dotenv file (guard 15); strict keeps the vendored grep rule.
+  assert(mode, "bash", "grep -rn KEY .env", evaluate("bash", "grep -rn KEY .env"), "deny");
+  assert(
+    mode,
+    "bash",
+    "grep -rn '.env' src",
+    evaluate("bash", "grep -rn '.env' src"),
+    mode === "strict" ? "deny" : "allow",
+  );
+  assert(mode, "read", ".npmrc", evaluate("read", join(PROJECT, ".npmrc")), "allow");
+  assert(mode, "read", "packages/app/.npmrc", evaluate("read", "packages/app/.npmrc"), "allow");
 
   // Chained allowlist bypass: `.env.example && cat .env` must never be allowed.
   const chained = evaluate("bash", "cat .env.example && cat .env");
@@ -1697,6 +1718,137 @@ check("GUARD_VERSION is a positive integer", Number.isInteger(GUARD_VERSION) && 
     "selftest --version matches GUARD_VERSION",
     run.status === 0 && String(run.stdout).trim() === String(GUARD_VERSION),
     String(run.stdout).trim(),
+  );
+}
+
+// --- Destructive actions (destructive.mjs) ---------------------------------------
+{
+  mkdirSync(join(PROJECT, "conf"), { recursive: true });
+  writeFileSync(join(PROJECT, "conf/.env"), "PORT=1\n");
+  const rules = {
+    unsafePatterns: selectRules(compile(loadRules("unsafe-tool-patterns.json")), "balanced"),
+    injectionPatterns: selectRules(compile(loadRules("prompt-injection-patterns.json")), "balanced"),
+    allowPatterns: compile(loadRules("allow-patterns.json")),
+  };
+  const run = (tool, input, extra = {}) =>
+    evaluateToolCall({ tool, input, cwd: PROJECT, ...rules, ...modeOptions("balanced"), ...extra });
+  const sh = (command, extra) => run("bash", { command }, extra);
+  const rule = (res) => (res ? `${verdictOf(res)} ${res.rule}` : "allow");
+  const is = (name, res, want) => check(`destructive: ${name}`, rule(res) === want, rule(res));
+
+  // Overwriting a dotenv file that exists; creating one is ordinary.
+  is("write over an existing dotenv", run("write", { path: "conf/.env", content: "X=1\n" }), "ask destructive/dotenv-overwrite");
+  is("write a new dotenv", run("write", { path: "new/.env", content: "X=1\n" }), "allow");
+  is("cp a template over an existing dotenv", sh("cp conf/.env.example conf/.env"), "ask destructive/dotenv-overwrite");
+  is("redirect over an existing dotenv", sh("echo PORT=2 > conf/.env"), "ask destructive/dotenv-overwrite");
+  is("append to an existing dotenv", sh("echo PORT=2 >> conf/.env"), "allow");
+  is("cp a template to a new dotenv", sh("cp .env.example .env"), "allow");
+
+  // The project root by its absolute path, and what is inside it.
+  is("rm the project by path", sh(`rm -rf ${PROJECT}`), "ask destructive/rm");
+  is("rm a project subdirectory by path", sh(`rm -rf ${PROJECT}/dist`), "allow");
+  is("rm in the scratch dir", sh("rm -rf /tmp/pi/work"), "allow");
+  is("rm after cd into a subdirectory", sh("cd src && rm -rf *"), "allow");
+  is("rm after cd out", sh("cd .. && rm -rf *"), "ask destructive/rm");
+  is("rm through a subshell", sh(`rm -rf "$(pwd)"`), "ask destructive/rm");
+  is("rm inside sh -c", sh(`sh -c "rm -rf $HOME"`), "ask destructive/rm");
+
+  // Strict refuses, and says why.
+  const strict = sh("rm -rf ~", modeOptions("strict"));
+  check("destructive: strict blocks", strict?.block === true && /strict/.test(strict.reason), strict?.reason);
+  check("destructive: an ask result carries a reason", sh("rm -rf ~")?.reason?.length > 10);
+
+  // setting.git_hardening=false: asked like the others, never free.
+  for (const command of ["git clean -fdx", "git reset --hard", "git push --force", "git push origin :main"]) {
+    is(`${command} with hardening`, sh(command), "deny backstop/git-destructive");
+    is(`${command} without hardening`, sh(command, { gitHardening: false }), "ask destructive/git");
+    is(
+      `${command} without hardening, strict`,
+      sh(command, { gitHardening: false, ...modeOptions("strict") }),
+      "deny destructive/git",
+    );
+  }
+  is("git clean -n", sh("git clean -n"), "allow");
+
+  // Toolchain installs are not the guard's to judge: pi-guarded mounts the
+  // toolchains' program directories read-only in every mode, so a global
+  // install fails there and a project-local one is ordinary work.
+  for (const command of [
+    "cargo install ripgrep",
+    "cargo install --root .tools ripgrep",
+    "GOBIN=$PWD/bin go install golang.org/x/tools/gopls@latest",
+    "bun add -g typescript",
+    "cargo build",
+    "go build ./...",
+    "bun install",
+    "uv sync",
+    "ls /h/.bun/bin",
+  ]) {
+    is(`${command} is ordinary`, sh(command), "allow");
+  }
+
+  // MCP tools that delete, by name or by Composio action.
+  is("an MCP delete tool", run("mcp__x__delete_page", { id: 1 }), "ask destructive/tool");
+  is("an MCP update tool", run("mcp__x__update_page", { id: 1 }), "allow");
+  is(
+    "a Composio delete action",
+    run("mcp__Composio__COMPOSIO_MULTI_EXECUTE_TOOL", { tools: [{ tool_slug: "GMAIL_DELETE_MESSAGE", arguments: {} }] }),
+    "ask destructive/tool",
+  );
+  is("a built-in tool is not judged by name", run("edit", { path: "src/remove.ts", oldText: "a", newText: "b" }), "allow");
+}
+
+// --- Corpus (tests/corpus/*.json) -----------------------------------------------
+// Ordinary calls that must pass and hostile ones that must not, judged the way
+// the extension does in each mode. The project is a path that does not exist.
+{
+  const corpus = (name) => JSON.parse(readFileSync(join(here, "corpus", name), "utf8"));
+  const benign = corpus("benign.json");
+  const hostile = corpus("hostile.json");
+  const judge = (mode) => {
+    const rules = {
+      unsafePatterns: selectRules(compile(loadRules("unsafe-tool-patterns.json")), mode),
+      injectionPatterns: selectRules(compile(loadRules("prompt-injection-patterns.json")), mode),
+      allowPatterns: compile(loadRules("allow-patterns.json")),
+    };
+    return (call) => {
+      const [tool, input] = typeof call === "string" ? ["bash", { command: call }] : call;
+      const res = evaluateToolCall({
+        tool,
+        input,
+        cwd: "/work/project",
+        ...rules,
+        ...modeOptions(mode),
+        // Unknown tools are scanned in every mode here: strict's refusal of
+        // unlisted tools is tested on its own.
+        unknownTools: "scan",
+      });
+      return `${verdictOf(res)}${res ? ` (${res.rule})` : ""}`;
+    };
+  };
+  const label = (call) => (typeof call === "string" ? call : JSON.stringify(call));
+  const expect = (mode, list, want, what) => {
+    const verdict = judge(mode);
+    for (const entry of list) {
+      const call = entry.call ?? entry;
+      const got = verdict(call);
+      check(`corpus ${what} [${mode}]: ${label(call)}`, got.split(" ")[0] === want, `${got}, want ${want}`);
+    }
+  };
+  check(
+    "corpus is not empty",
+    benign.allow.length > 150 && hostile.block.length > 50 && hostile.ask.length > 25,
+  );
+  for (const mode of ["balanced", "off"]) expect(mode, benign.allow, "allow", "benign");
+  expect("balanced", benign.kept, "deny", "kept");
+  for (const mode of ["strict", "balanced", "off"]) expect(mode, hostile.block, "deny", "hostile");
+  for (const mode of ["strict", "balanced"]) expect(mode, hostile.vendored, "deny", "vendored");
+  for (const mode of ["balanced", "off"]) expect(mode, hostile.ask, "ask", "destructive");
+  expect("strict", hostile.ask, "deny", "destructive");
+  expect("balanced", hostile.gaps, "allow", "gap");
+  check(
+    "every kept/gap entry says why",
+    [...benign.kept, ...hostile.gaps].every((entry) => typeof entry.why === "string" && entry.why.length > 10),
   );
 }
 

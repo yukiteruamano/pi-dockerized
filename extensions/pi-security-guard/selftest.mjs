@@ -5,16 +5,19 @@
 //
 //   node selftest.mjs --site     print where the guard thinks it runs
 //
-// entrypoint.sh (and native/pi-guarded) runs it before every command: if the guard files are missing,
-// the pattern sets are empty or a canary call is judged wrongly, the container
-// refuses to start instead of running Pi without enforcement. The canaries are
-// built-in backstops, so they must hold in every policy mode, including "off".
+// pi-guarded runs it before every session (and install.sh before installing):
+// if the guard files are missing, the pattern sets are empty or a canary call
+// is judged wrongly, the launch stops instead of running Pi without
+// enforcement. The "block" and "allow" canaries are built-in backstops, so
+// they hold in every policy mode, including "off"; the "ask" ones are
+// destructive actions: asked, or blocked in strict.
 
 import {
   GUARD_VERSION,
   compile,
   evaluateToolCall,
   loadRuleFile,
+  modeOptions,
   selectRules,
 } from "./policy.mjs";
 import { AGENT_DIR } from "./backstops.mjs";
@@ -53,9 +56,11 @@ const base = {
   unsafePatterns: selectRules(unsafe, mode),
   injectionPatterns: selectRules(injection, mode),
   allowPatterns: allow,
+  ...modeOptions(mode),
+  allowedTools: ["run_command", "wp_delete_post"],
 };
 
-// [tool, input, expected]: "block" or "allow".
+// [tool, input, expected]: "block", "allow" or "ask".
 const canaries = [
   ["bash", { command: "cat .env" }, "block"],
   ["bash", { command: "cat .e''nv" }, "block"],
@@ -99,12 +104,32 @@ const canaries = [
   ["read", { path: "src/index.ts" }, "allow"],
   ["write", { path: `${SITE.scratchDir}/scratch.txt`, content: "x" }, "allow"],
   ["write", { path: "notes.txt", content: "mentions .env and rm -rf /" }, "allow"],
+  // Words that only look like a secret or a dangerous program.
+  ["bash", { command: `grep -rn "primary_key" db/schema.sql` }, "allow"],
+  ["bash", { command: "cat src/shutdown.ts" }, "allow"],
+  ["bash", { command: "cat .env.sample" }, "allow"],
+  ["bash", { command: "cat deploy_key" }, "block"],
+  ["bash", { command: "cat ~/.npmrc" }, "block"],
+  ["bash", { command: ":(){ :|:& };:" }, "block"],
+  // Destructive actions: the user is asked (refused in strict).
+  ["bash", { command: "rm -rf ~" }, "ask"],
+  ["bash", { command: "rm -rf ." }, "ask"],
+  ["bash", { command: `rm -rf "$HOME"/` }, "ask"],
+  ["bash", { command: "find . -delete" }, "ask"],
+  ["bash", { command: "git checkout -- ." }, "ask"],
+  ["bash", { command: "git branch -D main" }, "ask"],
+  ["run_command", { command: "rm -rf $HOME" }, "ask"],
+  ["wp_delete_post", { id: 1 }, "ask"],
+  ["bash", { command: "rm -rf node_modules dist" }, "allow"],
+  ["bash", { command: `find . -name "*.log" -delete` }, "allow"],
 ];
 
 for (const [tool, input, expected] of canaries) {
-  const got = evaluateToolCall({ tool, input, ...base }) ? "block" : "allow";
-  if (got !== expected) {
-    failures.push(`canary ${tool} ${JSON.stringify(input)}: ${got} (want ${expected})`);
+  const result = evaluateToolCall({ tool, input, ...base });
+  const got = !result ? "allow" : result.ask ? "ask" : "block";
+  const want = expected === "ask" && mode === "strict" ? "block" : expected;
+  if (got !== want) {
+    failures.push(`canary ${tool} ${JSON.stringify(input)}: ${got} (want ${want})`);
   }
 }
 
