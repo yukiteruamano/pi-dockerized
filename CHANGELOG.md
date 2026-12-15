@@ -5,10 +5,24 @@ Notable changes per release. The guard version is `GUARD_VERSION` in
 Releases up to 0.18.1 were `pi-dockerized`, a Docker wrapper around the same
 guard; their entries are kept below for history.
 
-## Unreleased — guard 18
+## Unreleased — guard 19
 
 Reinstall after pulling (`./install.sh --system`, or without `--system`):
 `auto.conf` is detected again and gains the `mount.tool=` lines.
+
+### Changed (guard 19)
+
+- Guard, uploads: an unmodelled tool's payload keys (`content_base64`,
+  `base64`, `data`, `blob`, `sha256`, ...; `PAYLOAD_KEYS`) and the prose under
+  data keys are no longer fed to the vendored or target scans. They are bounded
+  by size instead, `MAX_PAYLOAD_LENGTH` = 8 MiB, so an MCP media upload of a
+  4 MiB image (~5.6 MiB of base64) passes instead of tripping the 32 KiB
+  evaluation cap. A payload key inside an exec context (an `EXEC_KEYS` key or
+  an exec-named tool) is still evaluated and capped at 32 KiB.
+- Guard, `balanced`: `curl -T`/`--upload-file` are allowed again (`curl-upload-1`,
+  `curl-upload-2`); the POST/PUT `--data-binary` and `-F` forms of the same
+  upload already passed, and the secret-path backstops still refuse credential
+  files. `strict` keeps the block.
 
 ### Fixes (guard 18)
 

@@ -28,6 +28,7 @@ import {
   EXTRA_WRITE_ROOTS,
   GUARD_VERSION,
   MAX_EVAL_LENGTH,
+  MAX_PAYLOAD_LENGTH,
   RULE_OVERRIDES,
   allowRemainder,
   allowedScope,
@@ -783,6 +784,64 @@ check("shellVariants keeps the original", shellVariants("ls")[0] === "ls" && she
     "huge unknown-schema value is refused",
     bigBlob?.block === true && bigBlob.rule === "backstop/too-long",
   );
+
+  // ...but payload keys (an MCP upload's base64, a data URI) and prose under
+  // data keys are data, not scanned: bounded by MAX_PAYLOAD_LENGTH instead, so
+  // a 4 MiB image (~5.6 MiB of base64) is no refusal in any mode.
+  for (const mode of ["strict", "balanced", "off"]) {
+    const rules = () =>
+      selectRules(compile(loadRules("unsafe-tool-patterns.json")), mode);
+    const upload = (input) =>
+      evaluateToolCall({
+        tool: "mcp__Obs__wp_upload_media",
+        input,
+        cwd: PROJECT,
+        unsafePatterns: rules(),
+        injectionPatterns: [],
+        allowPatterns: [],
+        unknownTools: "scan",
+      });
+    const image = "A".repeat(Math.round(4 * 1024 * 1024 * 4 / 3));
+    check(
+      `[${mode}] 4 MiB image payload passes`,
+      upload({ filename: "photo.jpg", content_base64: image }) === undefined,
+      upload({ filename: "photo.jpg", content_base64: image })?.rule,
+    );
+    check(
+      `[${mode}] payload over MAX_PAYLOAD_LENGTH is refused`,
+      upload({ filename: "photo.jpg", content_base64: "A".repeat(MAX_PAYLOAD_LENGTH + 1) })?.rule ===
+        "backstop/payload-too-long",
+    );
+    check(
+      `[${mode}] prose over MAX_PAYLOAD_LENGTH is refused`,
+      upload({ content: "x".repeat(MAX_PAYLOAD_LENGTH + 1) })?.rule === "backstop/payload-too-long",
+    );
+    check(
+      `[${mode}] digest and data URI upload pass`,
+      upload({ filename: "photo.jpg", size: 1, sha256: "a".repeat(64) }) === undefined &&
+        upload({ filename: "photo.jpg", content_base64: "data:image/jpeg;base64,/9j/4AAQ" }) === undefined,
+    );
+    // The exemption stops at an exec context: a payload key there is evaluated.
+    const execTool = (input) =>
+      evaluateToolCall({
+        tool: "mcp_exec",
+        input,
+        cwd: PROJECT,
+        unsafePatterns: rules(),
+        injectionPatterns: [],
+        allowPatterns: [],
+        unknownTools: "scan",
+      });
+    check(
+      `[${mode}] payload key inside an exec tool is still scanned`,
+      execTool({ data: "rm -rf /" })?.block === true &&
+        execTool({ args: { data: "rm -rf /" } })?.block === true,
+    );
+    check(
+      `[${mode}] huge payload key inside an exec tool stays too-long`,
+      execTool({ data: "A".repeat(MAX_EVAL_LENGTH + 1) })?.rule === "backstop/too-long",
+    );
+  }
 
   // The joined total stays capped: many individually-small values cannot
   // smuggle an unbounded scan past the per-value check.

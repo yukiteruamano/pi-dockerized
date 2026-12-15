@@ -67,7 +67,7 @@ export {
 
 // Bump when guard behavior changes. Single source of truth: the wrapper's
 // `version`/`doctor` read it from the image through selftest.mjs.
-export const GUARD_VERSION = 18;
+export const GUARD_VERSION = 19;
 
 // Longest value evaluated. Several vendored and backstop patterns scan with
 // `[^\n|;&]*`, which is quadratic on long lines. Beyond the cap the call is
@@ -75,6 +75,12 @@ export const GUARD_VERSION = 18;
 // timed at the cap by the test suite (tests/security-guard.test.mjs), and
 // super-linear vendored rules are replaced through RULE_OVERRIDES.
 export const MAX_EVAL_LENGTH = 32 * 1024;
+
+// Longest value a data or payload key may carry (an MCP upload sends base64,
+// ~4/3 of the file: 4 MiB of image is ~5.6 MiB of text). Those values are
+// never fed to a pattern (see PAYLOAD_KEYS), so this bound is a plain length
+// check, not a scan budget.
+export const MAX_PAYLOAD_LENGTH = 8 * 1024 * 1024;
 
 // Vendored rules whose upstream regex backtracks super-linearly, by id, with
 // an equivalent pattern that does not. The vendored JSON stays untouched (it is
@@ -233,7 +239,7 @@ const globalRe = new WeakMap();
 const asGlobal = (re) => {
   let out = globalRe.get(re);
   if (!out) {
-    out = new RegExp(re.source, re.flags.replace(/[gy]/g, "") + "g");
+    out = new RegExp(re.source, `${re.flags.replace(/[gy]/g, "")}g`);
     globalRe.set(re, out);
   }
   return out;
@@ -339,6 +345,28 @@ export const DATA_KEYS = new Set([
   "alttext",
 ]);
 
+// Keys whose string value is an upload payload or its digest (`content_base64`,
+// `data`, `blob`, ...): binary content a tool carries to a server, never
+// evaluated. Exempt from the vendored and target scans, so the value only has
+// to pass MAX_PAYLOAD_LENGTH. Only outside an exec context: under an EXEC_KEYS
+// key or an exec-named tool a payload key is evaluated like any other value.
+export const PAYLOAD_KEYS = new Set([
+  "contentbase64",
+  "filebase64",
+  "imagebase64",
+  "base64",
+  "data",
+  "dataurl",
+  "blob",
+  "bytes",
+  "filedata",
+  "filecontent",
+  "imagedata",
+  "binary",
+  "encoded",
+  "sha256",
+]);
+
 // Keys whose value an unknown tool may run or hand to something that runs it
 // (`command: ["sh", "-c", "…"]`, `code`, `stdin`, terminal `keys`): every
 // string at or under them gets the full shell backstops. Same normalization.
@@ -376,13 +404,16 @@ export const EXEC_TOOL_RE =
 
 const normalizeKey = (key) => key.toLowerCase().replace(/[_-]/g, "");
 const isDataKey = (key) => DATA_KEYS.has(normalizeKey(key));
+const isPayloadKey = (key) => PAYLOAD_KEYS.has(normalizeKey(key));
 
 /**
- * The strings of an unknown tool's input that are evaluated, each with
- * whether it may run (`exec`): everything but the strings (or arrays of
- * strings) under a DATA_KEYS key, which are data. An object under such a key
- * is walked like any other value. A value is `exec` under an EXEC_KEYS key
- * or when the tool's name says it executes.
+ * The strings of an unknown tool's input, each with whether it may run
+ * (`exec`): everything but the strings (or arrays of strings) under a
+ * DATA_KEYS or PAYLOAD_KEYS key, which are data and come back flagged
+ * (`data`/`payload`, `exec: false`) only so the size caps can check them. An
+ * object under such a key is walked like any other value. A value is `exec`
+ * under an EXEC_KEYS key or when the tool's name says it executes; a payload
+ * key is exempt only while `exec` is false.
  */
 // A tool whose name says it executes runs its own top-level values
 // (`write_to_terminal {text}`, `run_command {body}`): a data key there is no
@@ -398,7 +429,15 @@ export function unknownToolValues(obj, exec = false, out = [], depth = 0) {
     for (const [key, v] of Object.entries(obj)) {
       const prose =
         typeof v === "string" || (Array.isArray(v) && v.every((s) => typeof s === "string"));
-      if (prose && isDataKey(key) && !(exec && depth === 0)) continue;
+      const payload = prose && isPayloadKey(key) && !exec;
+      if (payload || (prose && isDataKey(key) && !(exec && depth === 0))) {
+        // Not evaluated (see DATA_KEYS / PAYLOAD_KEYS): collected only so
+        // evaluateToolCall can bound their size.
+        for (const value of Array.isArray(v) ? v : [v]) {
+          out.push({ value, exec: false, data: !payload, payload });
+        }
+        continue;
+      }
       unknownToolValues(v, exec || EXEC_KEYS.has(normalizeKey(key)), out, depth + 1);
     }
   }
@@ -407,7 +446,16 @@ export function unknownToolValues(obj, exec = false, out = [], depth = 0) {
 
 /** The evaluated strings of an unknown tool's input (see unknownToolValues). */
 export function unknownToolStrings(obj, exec = false) {
-  return unknownToolValues(obj, exec).map(({ value }) => value);
+  return unknownToolValues(obj, exec)
+    .filter(({ data, payload }) => !data && !payload)
+    .map(({ value }) => value);
+}
+
+/** The data and payload strings of an unknown tool's input (size-bounded). */
+export function unknownToolPayloads(obj, exec = false) {
+  return unknownToolValues(obj, exec)
+    .filter(({ data, payload }) => data || payload)
+    .map(({ value, payload }) => ({ value, payload }));
 }
 
 /** Strings the policy should evaluate for a tool call. */
@@ -421,7 +469,7 @@ export function inputStrings(tool, obj) {
 
 /** True when an absolute path is inside one of the writable roots. */
 export function withinRoots(path, roots) {
-  return roots.some((r) => path === r || path.startsWith(r + "/"));
+  return roots.some((r) => path === r || path.startsWith(`${r}/`));
 }
 
 /** Mask credential-looking values and truncate, for the audit log. */
@@ -434,7 +482,7 @@ export function redact(value, max = 200) {
       "$1[redacted]",
     )
     .replace(/\bsk-[A-Za-z0-9_-]{8,}/g, "sk-[redacted]");
-  return masked.length > max ? masked.slice(0, max) + "…" : masked;
+  return masked.length > max ? `${masked.slice(0, max)}…` : masked;
 }
 
 const blocked = (reason, rule) => ({ block: true, reason, rule });
@@ -480,7 +528,8 @@ function namesAgentDir(form) {
 // Also run over every string of tools this policy does not model. Plain-text
 // git commit messages are prose, not targets: they are blanked first.
 function scanShellBackstops(command, opts, depth = 0) {
-  const refuse = (rule) => blocked("Blocked by pi-dockerized security policy: " + command, rule);
+  const refuse = (rule) =>
+    blocked(`Blocked by pi-dockerized security policy: ${command}`, rule);
   // Removing a stale git lock file is no write to git metadata. An empty
   // argument (`grep "" file`) stays a word, so the next one keeps its place.
   const scanned = blankGitMessages(command)
@@ -533,8 +582,7 @@ function scanShellBackstops(command, opts, depth = 0) {
   for (const form of forms) {
     if (namesAgentDir(form)) {
       return blocked(
-        "Blocked by pi-dockerized security policy: the agent directory holds credentials: " +
-          command,
+        `Blocked by pi-dockerized security policy: the agent directory holds credentials: ${command}`,
         "backstop/agent-dir",
       );
     }
@@ -611,22 +659,21 @@ function scanTargets(value) {
   for (const form of subjects.flatMap((subject) => shellVariants(subject))) {
     if (AGENT_DIR_RE.test(form) || AGENT_DIR_RE.test(normalizePathWords(form))) {
       return blocked(
-        "Blocked by pi-dockerized security policy: the agent directory holds credentials: " +
-          value,
+        `Blocked by pi-dockerized security policy: the agent directory holds credentials: ${value}`,
         "backstop/agent-dir",
       );
     }
     if (npmrcOutsideProject(form)) {
-      return blocked("Blocked by pi-dockerized security policy: " + value, "backstop/bash");
+      return blocked(`Blocked by pi-dockerized security policy: ${value}`, "backstop/bash");
     }
     for (const pattern of TARGET_RULES) {
       if (pattern.test(form)) {
-        return blocked("Blocked by pi-dockerized security policy: " + value, "backstop/bash");
+        return blocked(`Blocked by pi-dockerized security policy: ${value}`, "backstop/bash");
       }
     }
     for (const pattern of DENY_SECRET_PATH) {
       if (pattern.test(form)) {
-        return blocked("Blocked by pi-dockerized security policy: " + value, "backstop/secret-path");
+        return blocked(`Blocked by pi-dockerized security policy: ${value}`, "backstop/secret-path");
       }
     }
   }
@@ -634,7 +681,7 @@ function scanTargets(value) {
   // ~/.ssh, ...). An all-caps identifier (`API_KEY`) is a name, not a file.
   const word = value.trim();
   if (!/\s/.test(word) && !/^[A-Z0-9_]+$/.test(word) && DENY_READ.test(word)) {
-    return blocked("Blocked by pi-dockerized security policy: refusing to read " + word, "backstop/read");
+    return blocked(`Blocked by pi-dockerized security policy: refusing to read ${word}`, "backstop/read");
   }
   return undefined;
 }
@@ -666,11 +713,11 @@ function agentDirTarget(path, tool) {
     if (!candidate || !candidate.startsWith("/")) continue;
     const p = normalizeLexical(candidate);
     if (p === AGENT_DIR || p === `${AGENT_HOME}/.pi`) return true;
-    if (p.startsWith(AGENT_DIR + "/")) {
+    if (p.startsWith(`${AGENT_DIR}/`)) {
       const entry = p.slice(AGENT_DIR.length + 1).split("/")[0];
       if (!AGENT_SAFE_ENTRIES.includes(entry)) return true;
     }
-    if (tool === "grep" && (AGENT_DIR + "/").startsWith(p === "/" ? "/" : p + "/")) return true;
+    if (tool === "grep" && `${AGENT_DIR}/`.startsWith(p === "/" ? "/" : `${p}/`)) return true;
   }
   return false;
 }
@@ -683,11 +730,11 @@ function foreignNpmrc(path, real, cwd) {
   if (!NPMRC_READ.test(path) && !(real && NPMRC_READ.test(real))) return false;
   if (!cwd || path.startsWith("~")) return true;
   const written = normalizeLexical(path.startsWith("/") ? path : `${cwd}/${path}`);
-  if (!written.startsWith(cwd + "/")) return true;
+  if (!written.startsWith(`${cwd}/`)) return true;
   // Through every symlink, even when the file does not exist yet.
   const landed = resolveWriteTarget(written);
   const projectReal = tryRealpath(cwd) ?? cwd;
-  return landed === undefined || !landed.startsWith(projectReal + "/");
+  return landed === undefined || !landed.startsWith(`${projectReal}/`);
 }
 
 // The spaces Pi's normalizePath turns into a plain one.
@@ -727,7 +774,7 @@ function scanReadTargets(strings, tool, cwd) {
     const landed = piToolPath(written, cwd);
     if (agentDirTarget(landed, tool)) {
       return blocked(
-        "Blocked by pi-dockerized security policy: refusing to read " + written,
+        `Blocked by pi-dockerized security policy: refusing to read ${written}`,
         "backstop/read",
       );
     }
@@ -740,7 +787,7 @@ function scanReadTargets(strings, tool, cwd) {
         agentDirTarget(path, tool)
       ) {
         return blocked(
-          "Blocked by pi-dockerized security policy: refusing to read " + written,
+          `Blocked by pi-dockerized security policy: refusing to read ${written}`,
           "backstop/read",
         );
       }
@@ -770,7 +817,7 @@ export function resolveWriteTarget(p, hops = { left: MAX_LINK_HOPS }) {
   const slash = p.lastIndexOf("/");
   const parent = resolveWriteTarget(p.slice(0, slash) || "/", hops);
   if (parent === undefined) return undefined;
-  const full = (parent === "/" ? "" : parent) + "/" + p.slice(slash + 1);
+  const full = `${parent === "/" ? "" : parent}/${p.slice(slash + 1)}`;
   let stat;
   try {
     stat = lstatSync(full);
@@ -785,7 +832,7 @@ export function resolveWriteTarget(p, hops = { left: MAX_LINK_HOPS }) {
   } catch {
     return undefined;
   }
-  const next = link.startsWith("/") ? link : parent + "/" + link;
+  const next = link.startsWith("/") ? link : `${parent}/${link}`;
   return resolveWriteTarget(normalizeLexical(next), hops);
 }
 
@@ -803,40 +850,36 @@ function scanWriteTargets(strings, roots, base) {
     if (path === "") continue;
     if (!path.startsWith("/") && base === undefined) {
       return blocked(
-        "Blocked by pi-dockerized security policy: relative write path with no usable project directory (use an absolute path): " +
-          path,
+        `Blocked by pi-dockerized security policy: relative write path with no usable project directory (use an absolute path): ${path}`,
         "backstop/write-confinement",
       );
     }
     if (path.startsWith("~")) {
       return blocked(
-        "Blocked by pi-dockerized security policy: home-relative write path (use a project path): " +
-          path,
+        `Blocked by pi-dockerized security policy: home-relative write path (use a project path): ${path}`,
         "backstop/write-confinement",
       );
     }
     const absolute = path.startsWith("/")
       ? normalizeLexical(path)
-      : normalizeLexical(base + "/" + path);
+      : normalizeLexical(`${base}/${path}`);
     const target = resolveWriteTarget(absolute);
     if (target === undefined) {
       return blocked(
-        "Blocked by pi-dockerized security policy: cannot resolve the write target: " + path,
+        `Blocked by pi-dockerized security policy: cannot resolve the write target: ${path}`,
         "backstop/write-confinement",
       );
     }
     const candidates = [absolute, target];
     if (candidates.some((c) => PROTECTED_WRITE_RE.test(c))) {
       return blocked(
-        "Blocked by pi-dockerized security policy: git metadata runs on the host: " +
-          path,
+        `Blocked by pi-dockerized security policy: git metadata runs on the host: ${path}`,
         "backstop/protected-write",
       );
     }
     if (candidates.some((c) => !withinRoots(c, roots))) {
       return blocked(
-        "Blocked by pi-dockerized security policy: write outside project directory: " +
-          path,
+        `Blocked by pi-dockerized security policy: write outside project directory: ${path}`,
         "backstop/write-confinement",
       );
     }
@@ -844,8 +887,7 @@ function scanWriteTargets(strings, roots, base) {
     // (`ln .git/config cfg`): writing it writes that file too.
     if (hardLinked(target)) {
       return blocked(
-        "Blocked by pi-dockerized security policy: the file has other hard links (it may alias git metadata): " +
-          path,
+        `Blocked by pi-dockerized security policy: the file has other hard links (it may alias git metadata): ${path}`,
         "backstop/hard-link",
       );
     }
@@ -1000,6 +1042,21 @@ export function evaluateToolCall({
     );
   }
 
+  // Data and payload values of an unknown tool are never scanned: bound them by
+  // size instead, so a multi-megabyte image upload fits without reaching the
+  // regex matchers.
+  if (!known) {
+    const over = unknownToolPayloads(obj, EXEC_TOOL_RE.test(tool)).find(
+      ({ value }) => typeof value === "string" && value.length > MAX_PAYLOAD_LENGTH,
+    );
+    if (over) {
+      return blocked(
+        `Blocked by pi-dockerized security policy: ${over.payload ? "payload" : "text"} value too long (${over.value.length} > ${MAX_PAYLOAD_LENGTH} chars); split it and send it in parts`,
+        "backstop/payload-too-long",
+      );
+    }
+  }
+
   // Writable roots: the session working directory plus the scratch dir. Never
   // treat "/" as a writable root (a session whose directory is "/" must not
   // become a global write allow), and never resolve a relative path against the
@@ -1049,8 +1106,8 @@ export function evaluateToolCall({
     // Full shell backstops for what may run (a command-like key, or a tool
     // whose name says it executes); the target rules for everything else.
     const execTool = EXEC_TOOL_RE.test(tool);
-    for (const { value, exec } of unknownToolValues(obj, execTool)) {
-      if (value === "") continue;
+    for (const { value, exec, data, payload } of unknownToolValues(obj, execTool)) {
+      if (value === "" || data || payload) continue;
       const form = compactBlanks(value);
       const hit = exec ? scanShellBackstops(form, shellOpts) : scanTargets(form);
       if (hit) return hit;

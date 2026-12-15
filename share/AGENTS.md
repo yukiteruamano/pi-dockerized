@@ -70,8 +70,10 @@ file names count wherever they appear:
 
 - Avoid the word `sudo` in commands, commit messages and `grep` patterns:
   strict mode matches it anywhere. Say "privilege escalation".
-- A single command or tool input over 32 KiB is refused: create large files
-  with the `write` tool instead of a shell heredoc.
+- A single command or tool input value over 32 KiB is refused: create large
+  files with the `write` tool instead of a shell heredoc. An upload payload or
+  data key (`content_base64`, `data`, a post's `content`) is the exception: it
+  is not scanned, only bounded at 8 MiB.
 - Quoting tricks around a denied name (`cat .e''nv`) are decoded and blocked
   like the plain form: do not try them.
 - Blocked calls, and every answer to a destructive-action dialog, are

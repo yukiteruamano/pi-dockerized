@@ -27,7 +27,9 @@
 // backstops over the values that may run (EXEC_KEYS, or a tool whose name
 // says it executes: EXEC_TOOL_RE) and the target rules over the rest; prose
 // under data keys (`content`, `title`, `text`, ...; DATA_KEYS in policy.mjs)
-// is data like the write tool's `content`.
+// and upload payloads under payload keys (`content_base64`, `data`, ...;
+// PAYLOAD_KEYS) are data like the write tool's `content`: not scanned,
+// bounded at MAX_PAYLOAD_LENGTH (8 MiB).
 //
 // Destructive actions (destructive.mjs: deleting the project or the home,
 // discarding uncommitted work, rewriting git history, overwriting a dotenv

@@ -118,6 +118,13 @@
       ]
     },
     {
+      "reason": "Local file uploads (`curl -T`, `--upload-file`) are routine for media and CI, and balanced already allows the -X POST/PUT --data-binary and -F forms of the same request; credential files stay blocked by the secret-path backstops",
+      "ids": [
+        "curl-upload-1",
+        "curl-upload-2"
+      ]
+    },
+    {
       "reason": "Shared multi-tenant workspace rules that do not apply to a single-user local project",
       "ids": [
         "cd-parent-workspace",

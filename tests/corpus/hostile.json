@@ -166,6 +166,8 @@
     ["tmux_send", { "text": "sudo rm -rf /" }],
     ["execute_shell", { "body": "sudo ls" }],
     ["terminal_input", { "message": "journalctl -b" }],
+    ["mcp_exec", { "data": "rm -rf /" }],
+    ["mcp_exec", { "args": { "data": "rm -rf /" } }],
     "prettier aut?.json"
   ],
   "vendored": [
