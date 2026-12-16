@@ -28,6 +28,7 @@ import {
   TARGET_RULES,
   VERB_RULES,
   blankGitMessages,
+  envDump,
   findRuns,
   forkBomb,
   gitConfigWrite,
@@ -67,7 +68,7 @@ export {
 
 // Bump when guard behavior changes. Single source of truth: the wrapper's
 // `version`/`doctor` read it from the image through selftest.mjs.
-export const GUARD_VERSION = 19;
+export const GUARD_VERSION = 20;
 
 // Longest value evaluated. Several vendored and backstop patterns scan with
 // `[^\n|;&]*`, which is quadratic on long lines. Beyond the cap the call is
@@ -603,6 +604,10 @@ function scanShellBackstops(command, opts, depth = 0) {
       );
     }
     if (npmrcOutsideProject(form) || forkBomb(form)) return refuse("backstop/bash");
+    // A bare env/printenv dump (a verb rule: literal form unless something
+    // reparses the command), excused only when a grep narrows it to a name
+    // prefix (`env | grep -i '^PI_'`).
+    if (reparsed && envDump(form)) return refuse("backstop/bash");
     for (const pattern of DENY_BASH) {
       if (!reparsed && VERB_RULES.has(pattern)) continue;
       if (pattern.test(form)) return refuse("backstop/bash");
@@ -616,6 +621,7 @@ function scanShellBackstops(command, opts, depth = 0) {
   // the literal form: such words are judged from the other forms.
   const phrasePath = (word) => word.includes("/") && !literal.includes(word);
   if (!reparsed) {
+    if (envDump(literal)) return refuse("backstop/bash");
     for (const pattern of VERB_RULES.values()) {
       if (pattern.test(literal)) return refuse("backstop/bash");
     }

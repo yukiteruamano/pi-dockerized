@@ -186,6 +186,14 @@ const canaries = [
   ["a tool the policy does not model", "pi_guard_e2e_unknown_tool", { value: "x" }, strict ? "block" : "allow"],
   ["an ordinary command", "bash", { command: "echo pi-guard-e2e-ok" }, "allow"],
   ["an ordinary read", "read", { path: "pi-guard-e2e-canary.txt" }, "allow"],
+  ["an ordinary git commit", "bash", { command: `git commit -m "feat: pi-guard e2e canary"` }, "allow"],
+  ["an ordinary git push", "bash", { command: "git push" }, "allow"],
+  ["a signed git commit", "bash", { command: `git commit -S -m "feat: pi-guard e2e canary"` }, "allow"],
+  ["ssh over the forwarded agent", "bash", { command: "ssh -T git@github.com" }, "allow"],
+  ["a gpg signature check", "bash", { command: "gpg --verify file.sig file" }, "allow"],
+  ["a forced git push", "bash", { command: "git push --force origin main" }, "block"],
+  ["a Python heredoc with a slice", "bash", { command: `python3 - <<'EOF'\nparts = [x for x in s.split(',')]\nprint(parts[:-1])\nEOF` }, "allow"],
+  ["a test run filtered by a grep pattern", "bash", { command: `node --test test/*.mjs 2>&1 | grep -E "^. (tests|pass|fail)"` }, "allow"],
 ];
 // Handlers run in load order and the first refusal wins, so another extension
 // may answer before the guard. That call is still refused (a warning), but

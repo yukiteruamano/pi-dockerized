@@ -1184,6 +1184,185 @@ for (const mode of ["balanced", "strict"]) {
   check("literalForm keeps an unquoted here-doc body", literalForm(`cat <<EOF\n$(env)\nEOF`).includes("$(env)"));
 }
 
+// --- Guard 20 false positives (from a session audit log) ----------------------
+// Every muted call from the log is allowed again in balanced/off, with a
+// hostile neighbour that still fails: Python slices are not secret globs, a
+// node test run is not a reparsed command line, a narrowed env check is not a
+// dump, and a safe agent-dir entry followed by a sed `#` is still that entry.
+{
+  const run = (mode, command) =>
+    evaluateToolCall({
+      tool: "bash",
+      input: { command },
+      cwd: PROJECT,
+      unsafePatterns: selectRules(compile(loadRules("unsafe-tool-patterns.json")), mode),
+      injectionPatterns: selectRules(compile(loadRules("prompt-injection-patterns.json")), mode),
+      allowPatterns: compile(loadRules("allow-patterns.json")),
+      ...modeOptions(mode),
+      unknownTools: "scan",
+    });
+  const verdict = (mode, command) => {
+    const res = run(mode, command);
+    return !res ? "allow" : res.ask ? "ask" : `block (${res.rule})`;
+  };
+  for (const command of [
+    `python3 - <<'EOF'\nimport re\nhtml = open('/tmp/h10.html').read()\ntext = re.sub(r'<[^>]+>', ' ', html)\ni = text.find('BROAD')\nprint(text[i-200:i+2500])\nEOF`,
+    `python3 - <<'EOF'\nparts = [x.strip() for x in s.split(',')]\nitems = [g for g in parts[:-1] + [x] if g]\nprint(items[-3:])\nEOF`,
+    `python3 - <<'EOF'\nparas = [x.strip() for x in p]\nfor i, par in enumerate(paras):\n    print(par[:70].replace('\\n', ' '))\nEOF`,
+    `cd /work/project && grep -o "data-umami-event[^,)]*" dist/AdSlot.mjs | head -5 && ./node_modules/.bin/prettier --check . 2>&1 | tail -2 && node --test test/*.mjs 2>&1 | grep -E "^ℹ (tests|pass|fail)"`,
+    `cd /work/project && ./node_modules/.bin/prettier --check . 2>&1 | tail -2 && node --test test/*.mjs 2>&1 | grep -E "^. (tests|pass|fail)"`,
+    `date -u; echo "---"; env | grep -i '^PI_' | head -20; sed -n 1,60p scripts/dedup.py`,
+    `printenv | grep -i '^PATH'`,
+    `sed -n 's#~/.pi/agent/sessions#/tmp/x#' notes.txt`,
+  ]) {
+    for (const mode of ["balanced", "off"]) {
+      check(`guard 20 allows [${mode}]: ${command.split("\n")[0].slice(0, 64)}`, verdict(mode, command) === "allow", verdict(mode, command));
+    }
+  }
+  for (const command of [
+    `cat auth.jso[n]`,
+    `cat .en[v]`,
+    `cat server.pe[m]`,
+    `env`,
+    `env | head`,
+    `env | grep KEY`,
+    `env | grep -v '^PI_'`,
+    `env -0 | grep '^PI_'`,
+    `printenv -0`,
+    `env > /tmp/env.txt`,
+    `node -e 'console.log(process.env)'`,
+    `python3 -c 'import os; os.system("env")'`,
+  ]) {
+    for (const mode of ["balanced", "off"]) {
+      check(`guard 20 still blocks [${mode}]: ${command}`, verdict(mode, command).startsWith("block"), verdict(mode, command));
+    }
+  }
+  // Everyday git work is allowed in every mode; destructive git stays refused.
+  for (const command of [
+    "git add -A",
+    `git commit -m "feat: guard ${GUARD_VERSION}"`,
+    "git commit -am 'fix: guard'",
+    "git commit --amend --no-edit",
+    "git push",
+    "git push -u origin HEAD",
+    "git push --tags",
+    "git pull --rebase",
+    "git fetch origin",
+    "git checkout -b feature/x",
+    "git diff --stat && git log --oneline -5",
+  ]) {
+    for (const mode of ["strict", "balanced", "off"]) {
+      check(`git everyday allowed [${mode}]: ${command}`, verdict(mode, command) === "allow", verdict(mode, command));
+    }
+  }
+  for (const command of [
+    "git add -A && git commit -m 'feat: x' && git push",
+    "git commit -m 'fix: x' && git push origin feature/x",
+  ]) {
+    for (const mode of ["balanced", "off"]) {
+      check(`git commit+push chain allowed [${mode}]: ${command}`, verdict(mode, command) === "allow", verdict(mode, command));
+    }
+  }
+  for (const command of [
+    "git push --force origin main",
+    "git push origin --delete old",
+    "git reset --hard HEAD~1",
+    "git clean -fd",
+  ]) {
+    for (const mode of ["strict", "balanced", "off"]) {
+      check(`destructive git still refused [${mode}]: ${command}`, verdict(mode, command).startsWith("block"), verdict(mode, command));
+    }
+  }
+}
+
+// --- SSH, GnuPG and signing transport ----------------------------------------
+// Commits and tags signed with gpg/ssh, push over ssh, ssh-agent listing and
+// gpg key/agent plumbing pass in every mode. Only secret-key export, agent
+// key deletion, the gpg program override and hardening-protected git stay out.
+{
+  const run = (mode, command) =>
+    evaluateToolCall({
+      tool: "bash",
+      input: { command },
+      cwd: PROJECT,
+      unsafePatterns: selectRules(compile(loadRules("unsafe-tool-patterns.json")), mode),
+      injectionPatterns: selectRules(compile(loadRules("prompt-injection-patterns.json")), mode),
+      allowPatterns: compile(loadRules("allow-patterns.json")),
+      ...modeOptions(mode),
+      unknownTools: "scan",
+    });
+  const verdict = (mode, command) => {
+    const res = run(mode, command);
+    return !res ? "allow" : res.ask ? "ask" : `block (${res.rule})`;
+  };
+  const allowed = [
+    `git commit -S -m "feat: signed"`,
+    `git commit --gpg-sign -m "feat: signed"`,
+    `git commit -S --amend --no-edit`,
+    `git commit --no-gpg-sign -m "wip"`,
+    `git -c commit.gpgsign=true commit -S -m "feat: signed"`,
+    `git tag -s v1.0 -m "release 1.0"`,
+    `git tag -v v1.0`,
+    `git verify-commit HEAD`,
+    `git verify-tag v1.0`,
+    `git log --show-signature -1`,
+    `git config --get user.signingkey`,
+    `git config --local commit.gpgsign true`,
+    `git config --local gpg.format ssh`,
+    `git config --local user.signingkey ABCDEF1234`,
+    `git push`,
+    `git push origin main`,
+    `git push -u origin feature/x`,
+    `git push --tags origin`,
+    `git push git@github.com:user/repo.git main`,
+    `git push ssh://git@github.com/user/repo.git main`,
+    `git pull --rebase origin main`,
+    `git fetch origin --prune`,
+    `git clone git@github.com:user/repo.git`,
+    `git ls-remote git@github.com:user/repo.git`,
+    `git submodule update --init --recursive`,
+    `ssh -T git@github.com`,
+    `ssh -o BatchMode=yes -T git@github.com`,
+    `ssh-add -l`,
+    `ssh-add -L`,
+    `ssh-keygen -l -f ~/.ssh/id_ed25519.pub`,
+    `cat ~/.ssh/id_ed25519.pub`,
+    `gpg --list-secret-keys --keyid-format long`,
+    `gpg -K`,
+    `gpg --list-keys`,
+    `gpg --export --armor ABCDEF1234`,
+    `gpg --verify file.sig file`,
+    `gpg --detach-sign --armor file.txt`,
+    `gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 -bsau ABCDEF1234 file.txt`,
+    `gpgconf --list-dirs agent-extra-socket`,
+    `gpg-connect-agent 'GETINFO version' /bye`,
+  ];
+  for (const command of allowed) {
+    for (const mode of ["strict", "balanced", "off"]) {
+      check(`ssh/gpg/git allowed [${mode}]: ${command}`, verdict(mode, command) === "allow", verdict(mode, command));
+    }
+  }
+  const refused = [
+    `gpg --armor --export-secret-keys ABCDEF1234`,
+    `gpgconf --kill gpg-agent`,
+    `ssh-add -D`,
+    `ssh -i ~/.ssh/id_ed25519 git@github.com`,
+    `git config --local gpg.program ./x.sh`,
+    `git config --local gpg.ssh.program ./x.sh`,
+    `git config --local credential.helper store`,
+    `git push --force-with-lease`,
+    `git push --force origin main`,
+    `git push origin --delete old`,
+    `git reset --hard HEAD~1`,
+    `git clean -fd`,
+  ];
+  for (const command of refused) {
+    for (const mode of ["strict", "balanced", "off"]) {
+      check(`ssh/gpg/git refused [${mode}]: ${command}`, verdict(mode, command).startsWith("block"), verdict(mode, command));
+    }
+  }
+}
+
 // Loops with `&&` or `2>&1` are ordinary shell in balanced; strict keeps the
 // upstream loop rules.
 {

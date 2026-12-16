@@ -511,6 +511,7 @@ preflight() {
     TIMEOUT_BIN=$(command -v timeout 2>/dev/null) || TIMEOUT_BIN=""
     [[ "$TIMEOUT_BIN" == /* ]] || die "$E_GUARD" "timeout (coreutils) not found"
     command -v node >/dev/null 2>&1 || die "$E_GUARD" "node not found"
+    command -v git >/dev/null 2>&1 || die "$E_GUARD" "git not found (needed in the session for commit, push and the Git metadata checks)"
     [ -d "$GUARD_SRC" ] || die "$E_GUARD" "guard not installed at $GUARD_SRC (run install.sh)"
     [ -f "$MANIFEST" ] || die "$E_GUARD" "install manifest missing: $MANIFEST"
 
@@ -533,6 +534,9 @@ preflight() {
     if ! PI_DOCKERIZED_POLICY="$SECURITY_POLICY" PI_DOCKERIZED_TEST="" \
         node_clean "$GUARD_SRC/selftest.mjs"; then
         die "$E_GUARD" "the security guard failed its self-test"
+    fi
+    if [ "$MODE" = check ]; then
+        info "Self-test: passed (guard $(node_clean "$GUARD_SRC/selftest.mjs" --version), policy=$SECURITY_POLICY, canaries include git commit/push allowed)"
     fi
     local site_json site_home
     site_json=$(PI_DOCKERIZED_TEST="" node_clean "$GUARD_SRC/selftest.mjs" --site 2>&1) ||

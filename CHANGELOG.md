@@ -5,6 +5,48 @@ Notable changes per release. The guard version is `GUARD_VERSION` in
 Releases up to 0.18.1 were `pi-dockerized`, a Docker wrapper around the same
 guard; their entries are kept below for history.
 
+## Unreleased — guard 20
+
+Reinstall after pulling (`./install.sh --system`, or without `--system`):
+the guard version changes to 20.
+
+### Fixes (guard 20)
+
+- Guard, secret globs: a bracket expression that is not a valid character
+  class (`par[:70]`, `parts[:-1]`, `text[i-200:i+2500]`, Python slices in a
+  heredoc) is now matched literally instead of becoming a regex that matched
+  every secret name (guard 20 false positives in an Observatorio session:
+  three Python analysis scripts were refused as `auth.json` globs).
+- Guard, `env`/`printenv`: a bare environment dump stays refused, but piped
+  straight into a grep that keeps only a literal name prefix
+  (`env | grep -i '^PI_'`) it passes; `env | head`, `env | grep KEY`, `-v`,
+  `-0` and redirects still dump it and stay refused.
+- Guard, reparsing: interpreters count as code reparsers only when given
+  inline code (`node -e`/`-p`, `python -c` or bare `python -` reading stdin,
+  `perl -e`, `ruby -e`, `php -r`, `lua -e`, `bun -e`, `deno eval`,
+  `Rscript -e`). A test run (`node --test test/*.mjs`) no longer turns a
+  quoted grep pattern (`grep -E "^. (tests|pass|fail)"`) into a command line
+  that runs `pass`, and `python manage.py shutdown` is allowed (corpus).
+- Guard, agent dir: a safe entry followed by a pattern delimiter (`sed
+  's#~/.pi/agent/sessions#…#'`) is still that entry, not a sweep.
+- Guard, git: everyday `git add`, `git commit`, `git push` (`-u`, tags),
+  `git pull`, `git fetch` and `git checkout -b` are allowed in every mode
+  (only destructive git stays refused); selftest canaries pin it.
+- Guard, ssh/gpg and signing: commits and tags signed with gpg (`-S`,
+  `--gpg-sign`, `tag -s`), push/fetch/clone over ssh (`git@…`, `ssh://…`),
+  `ssh -T`, `ssh-add -l/-L`, `gpg --list-*`/`--export`/`--verify`/`--detach-sign`,
+  `gpgconf --list-dirs` and local `git config` writes of `commit.gpgsign`,
+  `tag.gpgsign`, `gpg.format` and `user.signingkey` pass in every mode.
+  Exporting secret keys, `gpgconf --kill`, `ssh-add -D`, `ssh -i ~/.ssh/…`,
+  `gpg.program`/`credential.helper` and hardening-protected git (`--force`,
+  `--delete`, `--force-with-lease`, `reset --hard`, `clean -f`) stay refused.
+- Launcher, `--check`: preflight checks `git` is installed and reports the
+  self-test line; the guard self-test and end-to-end canaries now cover the
+  everyday git commands and the false positives above, so `pi-guarded --check`
+  verifies them in the session's mode.
+- Tests: the audit-log false positives and their hostile neighbours are in
+  the suite and corpus.
+
 ## Unreleased — guard 19
 
 Reinstall after pulling (`./install.sh --system`, or without `--system`):

@@ -17,7 +17,10 @@ import {
   commandIndex,
   gitSubcommand,
   grepPatternIndex,
+  piped,
   secretFileKind,
+  segments,
+  words,
 } from "./words.mjs";
 
 // Secret file names/paths referenced from a shell command (any tool).
@@ -161,11 +164,33 @@ const SHELL_REPARSER_WORDS =
   "(?:r?ba|da|z|k|mk|tc|c|a)?sh|ksh93|fish|nu|pwsh|xonsh|tclsh|eval|source|trap|watch|ssh|" +
   "xargs|parallel|tmux|screen|script|flock|runuser|busybox|expect|" +
   "strace|ltrace|chroot|unshare|ionice|taskset|chrt|setpriv|fakeroot|bwrap|firejail";
-const CODE_REPARSER_WORDS =
-  "python[0-9.]*|perl|ruby|irb|node|nodejs|deno|bunx?|php|lua|luajit|[gmn]?awk|" +
-  "Rscript|R|vim?|nvim|ex|view|emacs|gdb|sqlite3|psql|mysql|osascript";
+// Interpreters whose quoted text is code only when they are handed inline
+// code: `node -e`, `python -c`, `python3 - <<EOF` (a bare `-` reads stdin),
+// `perl -e`, `deno eval`. `node --test test/*.mjs` and `python3 scripts/x.py`
+// run files, not the quoted arguments that follow, so their `grep -E
+// '^. (tests|pass|fail)'` stays a grep pattern instead of a command line.
+const INLINE_CODE_REPARSERS = [
+  ["python[0-9.]*", "-[A-Za-z]*c|-"],
+  ["perl", "-[A-Za-z]*[eE]"],
+  ["ruby", "-[A-Za-z]*e"],
+  ["node|nodejs", "-[A-Za-z]*[ep]|--eval(?:=|\\s)\\S|--print(?:=|\\s)\\S"],
+  ["bun", "-[A-Za-z]*e|--eval"],
+  ["deno", "eval"],
+  ["php", "-[A-Za-z]*r"],
+  ["lua|luajit", "-[A-Za-z]*e"],
+  ["Rscript|R", "-[A-Za-z]*e"],
+];
+// Always code: a program quoted as their argument (awk), a REPL or a tool with
+// a shell escape. `irb` reads code from its terminal or stdin.
+const ALWAYS_CODE_REPARSERS =
+  "[gmn]?awk|irb|vim?|nvim|ex|view|emacs|gdb|sqlite3|psql|mysql|osascript";
 const reparserWord = (names) =>
   `(?:^|[\\s;|&(\`{=!\\x02])(?:[\\w.-]*\\/)*(?:${names})(?=[\\s;|&)<>\\x02]|$)`;
+// An interpreter with inline code: the flag must come before the next operator
+// (in the same simple command) and stand as a word of its own.
+const inlineReparser = ([names, flags]) =>
+  `(?:^|[\\s;|&(\`{=!\\x02])(?:[\\w.-]*\\/)*(?:${names})(?=[\\s;|&)<>\\x02])` +
+  `(?=[^\\n;|&]*\\s(?:${flags})(?=[\\s;|&)]|$))`;
 // `. file` (POSIX `source`) in command position only: `cd .` and `grep x .`
 // name the current directory.
 const REPARSER_SYNTAX =
@@ -178,7 +203,8 @@ export const SHELL_REPARSER = new RegExp(
   `${reparserWord(SHELL_REPARSER_WORDS)}|${REPARSER_SYNTAX}`,
 );
 export const REPARSER = new RegExp(
-  `${reparserWord(`${SHELL_REPARSER_WORDS}|${CODE_REPARSER_WORDS}`)}|${REPARSER_SYNTAX}`,
+  `${reparserWord(`${SHELL_REPARSER_WORDS}|${ALWAYS_CODE_REPARSERS}`)}` +
+    `|${INLINE_CODE_REPARSERS.map(inlineReparser).join("|")}|${REPARSER_SYNTAX}`,
 );
 
 export const DENY_BASH = [
@@ -228,12 +254,6 @@ export const DENY_BASH = [
   target(/\bprivate-keys-v1\.d\b/),
   verb(/\bgpg\b[^\n|;&]*--export-secret(-keys|-subkeys)?\b/i),
   verb(/(^|[;|&(`\n])\s*\b(set|export|declare|typeset)\b\s*([;|&\n)`]|$)/i),
-  // env/printenv with only flags or assignments and no command still dumps
-  // the environment: `env -0`, `printenv --null`, `env -u X`, `$(env FOO=1)`,
-  // also by path or behind a wrapper (`/usr/bin/env`, `command env`).
-  verb(new RegExp(
-    `(^|[;|&(\`\\n{])\\s*${ENV_WRAPPERS}(?:[\\w.-]*\\/)*(?:env|printenv)\\b(?:\\s+(?:-u\\s*\\S+|--unset[= ]\\S+|-[-\\w]+|[A-Za-z_]\\w*=\\S*))*\\s*(?:[;|&\\n)\`}]|$)`,
-  )),
   // BSD-style `ps e` (also `eww`, `auxe`) prints every process environment;
   // `ps -e`/`-ef` (all processes) and `-o user` stay allowed.
   verb(/(?:^|[;|&(`\n{])\s*(?:[\w.-]*\/)*ps\s+(?:-(?![oOpPuUgGtCqk]\b)[a-zA-Z]+\s+)*[acfhjlmnrsuvwxSTXZ]*e[acefhjlmnrsuvwxSTXZ]*(?=[\s;|&)`]|$)/),
@@ -498,6 +518,114 @@ export function secretNameLeak(command, only = () => true) {
   return undefined;
 }
 
+// --- environment dumps ------------------------------------------------------
+// `env`/`printenv` with only flags or assignments dumps every variable,
+// provider keys included: `env -0`, `printenv --null`, `env -u X`, `env > f`,
+// `$(env FOO=1)`, also by path or behind a wrapper (`/usr/bin/env`,
+// `command env`). Piped straight into a grep that keeps only a literal name
+// prefix (`env | grep -i '^PI_'`) it prints those variables and no other; a
+// broad pattern (`env | grep KEY`), `-v` or any other reader still dumps.
+const ENV_WRAPPER = new Set([
+  "command", "exec", "nohup", "builtin", "time", "setsid", "busybox", "nice", "timeout", "stdbuf",
+]);
+const ENV_FLAG = /^--?[A-Za-z0-9][\w-]*(?:=.*)?$/;
+const ENV_ARG_FLAG = /^(?:-[A-Za-z]*[uC]|--unset|--chdir)$/;
+const ENV_NARROW = /^\^[A-Za-z_][A-Za-z0-9_]*$/;
+const unquoteWords = (text) => words(text).map((w) => w.replace(/^['"]+|['"]+$/g, ""));
+
+/** Index of the env/printenv word when the command is a bare environment dump. */
+function envDumpIndex(list) {
+  let i = 0;
+  for (; i < list.length; i++) {
+    const word = list[i];
+    const name = baseName(word);
+    if (name === "env" || name === "printenv") break;
+    if (
+      /^[A-Za-z_]\w*=/.test(word) ||
+      ENV_WRAPPER.has(name) ||
+      word.startsWith("-") ||
+      /^[\d.]+[smhd]?$/.test(word)
+    ) {
+      continue;
+    }
+    return -1;
+  }
+  if (i >= list.length) return -1;
+  const rest = list.slice(i + 1);
+  for (let k = 0; k < rest.length; k++) {
+    const w = rest[k];
+    if (/^\d*>>?$|^\d*<$/.test(w)) {
+      k++; // a redirect and its target
+      continue;
+    }
+    if (w === "-S" || w.startsWith("--split-string")) return -1; // runs a command line
+    if (ENV_ARG_FLAG.test(w)) {
+      k++; // -u NAME, -C DIR, --unset NAME
+      continue;
+    }
+    if (w === "--" || ENV_FLAG.test(w) || /^[A-Za-z_]\w*=/.test(w)) continue;
+    return -1; // an operand: `printenv NAME`, `env FOO=1 cmd`
+  }
+  return i;
+}
+
+/** True when the segment is a grep keeping only lines by a literal prefix. */
+function narrowGrep(list) {
+  const ci = commandIndex(list);
+  if (ci < 0) return false;
+  if (!/^(?:[ef]?grep|rg)$/.test(baseName(list[ci]))) return false;
+  const rest = list.slice(ci + 1);
+  if (rest.some((w) => w === "--invert-match" || /^-[A-Za-z]*v/.test(w))) return false;
+  const patterns = [];
+  let positional = false;
+  for (let k = 0; k < rest.length; k++) {
+    const w = rest[k];
+    if (w === "--") {
+      if (!positional && k + 1 < rest.length) patterns.push(rest[k + 1]);
+      break;
+    }
+    if (w === "-e" || w === "--regexp") {
+      patterns.push(rest[k + 1] ?? "");
+      k++;
+      continue;
+    }
+    if (w.startsWith("--regexp=")) {
+      patterns.push(w.slice("--regexp=".length));
+      continue;
+    }
+    if (/^-[A-Za-z]*e$/.test(w)) {
+      patterns.push(rest[k + 1] ?? "");
+      k++;
+      continue;
+    }
+    if (/^-[A-Za-z]+$/.test(w) || /^--[a-z-]+$/.test(w)) continue;
+    if (!positional && !w.startsWith("-")) {
+      patterns.push(w);
+      positional = true;
+    }
+  }
+  return patterns.length === 1 && ENV_NARROW.test(patterns[0]);
+}
+
+/** True when the command has a bare environment dump that is not grep-narrowed. */
+export function envDump(command) {
+  const segs = segments(command);
+  for (let i = 0; i < segs.length; i++) {
+    const seg = segs[i];
+    const list = unquoteWords(seg.text);
+    const at = envDumpIndex(list);
+    if (at < 0) continue;
+    const opts = list.slice(at + 1);
+    // `-0`/`--null` makes one NUL-separated blob a line-wise grep cannot narrow.
+    const blob = opts.some((w) => w === "--null" || /^-[A-Za-z]*0/.test(w));
+    const next = segs[i + 1];
+    const narrowed =
+      !blob && piped(seg) && next !== undefined && narrowGrep(unquoteWords(next.text));
+    if (!narrowed) return true;
+  }
+  return false;
+}
+
 // Inside another language's code only an unmistakable key file counts: a
 // quoted string ending in `.pem`/`.key` (`open('server.key')`). A property
 // (`o.key`) or a dictionary key (`d['api_key']`) is code.
@@ -514,8 +642,11 @@ export const GIT_LOCK_RM =
 // it run a program (include.path, diff.external, filter.*, core.*, alias.*,
 // gpg.*, credential.*, ...). A session may set only identity and cosmetic or
 // line-ending preferences; reads are always fine.
+// `user.signingkey`, `gpg.format`, `commit.gpgsign` and `tag.gpgsign` are
+// signing preferences, not programs: a session may turn signing on (git still
+// runs only gpg/ssh-keygen, and `gpg.program`/`gpg.ssh.program` stay refused).
 const GIT_CONFIG_SAFE_KEY =
-  /^(?:user\.(?:name|email)|init\.defaultbranch|pull\.(?:rebase|ff)|push\.(?:default|autosetupremote)|core\.(?:autocrlf|eol)|color\.[\w.-]+)$/i;
+  /^(?:user\.(?:name|email|signingkey)|init\.defaultbranch|pull\.(?:rebase|ff)|push\.(?:default|autosetupremote)|core\.(?:autocrlf|eol)|color\.[\w.-]+|commit\.gpgsign|tag\.gpgsign|gpg\.format)$/i;
 // git's global options that take a separate argument (`git -C dir config`).
 const GIT_OPT_WITH_ARG = new Set(["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env"]);
 // `git config` options that take a separate argument.
@@ -739,7 +870,11 @@ function globComponentRe(component) {
   try {
     return new RegExp(`^${re}$`, "i");
   } catch {
-    return /^/; // unparsable glob: assume it can match (fail closed)
+    // A bracket that is not a valid character class (`par[:70]`,
+    // `text[i-200:…]`, Python slices) expands to no secret name: match the
+    // text literally. Returning a regex that matched anything turned every
+    // slice into `.env`/`auth.json`.
+    return new RegExp(`^${escapeRe(component)}$`, "i");
   }
 }
 
@@ -870,7 +1005,10 @@ export const AGENT_SAFE_ENTRIES = [
 const HOME_REF = `(?:~|\\$HOME|\\$\\{HOME\\}|${AGENT_HOMES.map(escapeRe).join("|")})`;
 const SEP = "\\/+(?:\\.\\/+)*";
 const WORD_END = "(?=[\\s'\"|;&)<>`]|$)";
-const SAFE_ENTRY = `(?:${AGENT_SAFE_ENTRIES.map(escapeRe).join("|")})(?:\\/|${WORD_END})`;
+// A safe entry may also be followed by a delimiter a pattern uses (`#` in a
+// sed expression, `:`/`,` in a list); the full path is still what is read.
+const ENTRY_END = "(?=[\\s'\"|;&)<>`:,?#]|$)";
+const SAFE_ENTRY = `(?:${AGENT_SAFE_ENTRIES.map(escapeRe).join("|")})(?:\\/|${ENTRY_END})`;
 // A project's own `.pi/` has no `agent/`: a relative `.pi/agent` is the home
 // one reached after `cd ~`.
 const AGENT_REF = `(?:${HOME_REF}${SEP}|(?<![^\\s'"=(])(?:\\.${SEP})?)\\.pi${SEP}agent`;
