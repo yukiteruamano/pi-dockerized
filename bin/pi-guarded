@@ -684,7 +684,15 @@ setup_gpg_agent() {
 add_agent_binds() {
     if [ -n "$SSH_SOCK_SRC" ]; then
         BWRAP+=(--ro-bind "$SSH_SOCK_SRC" "$SSH_SOCK_DEST")
-        [ -n "$KNOWN_HOSTS_SRC" ] && BWRAP+=(--ro-bind "$KNOWN_HOSTS_SRC" "$HOME_REAL/.ssh/known_hosts")
+        if [ -n "$KNOWN_HOSTS_SRC" ]; then
+            BWRAP+=(--ro-bind "$KNOWN_HOSTS_SRC" "$HOME_REAL/.ssh/known_hosts")
+            # OpenSSH expands ~/.ssh/known_hosts with the passwd home, not
+            # $HOME: when the toolbox home differs from it (or sits inside
+            # it), bind the host keys where ssh actually looks too.
+            if [ -n "$HOST_HOME_REAL" ] && [ "$HOST_HOME_REAL" != "$HOME_REAL" ]; then
+                BWRAP+=(--ro-bind "$KNOWN_HOSTS_SRC" "$HOST_HOME_REAL/.ssh/known_hosts")
+            fi
+        fi
     fi
     if [ -n "$GPG_SOCK_SRC" ]; then
         BWRAP+=(--perms 0700 --dir "$RUN_USER/gnupg" --ro-bind "$GPG_SOCK_SRC" "$GPG_SOCK_DEST")

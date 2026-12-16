@@ -40,6 +40,10 @@ the guard version changes to 20.
   Exporting secret keys, `gpgconf --kill`, `ssh-add -D`, `ssh -i ~/.ssh/…`,
   `gpg.program`/`credential.helper` and hardening-protected git (`--force`,
   `--delete`, `--force-with-lease`, `reset --hard`, `clean -f`) stay refused.
+- Launcher, ssh: the read-only `known_hosts` bind also lands under the
+  passwd home (where OpenSSH expands `~`) when `$HOME` is a toolbox home
+  inside it; `git push` over ssh no longer fails with `Host key verification
+  failed` in that setup.
 - Launcher, `--check`: preflight checks `git` is installed and reports the
   self-test line; the guard self-test and end-to-end canaries now cover the
   everyday git commands and the false positives above, so `pi-guarded --check`

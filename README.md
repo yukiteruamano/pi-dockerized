@@ -128,8 +128,10 @@ Only sockets are forwarded, never key files:
   passphrase prompt is the agent's pinentry, outside the sandbox.
 - **SSH:** the socket `SSH_AUTH_SOCK` names (keychain, the systemd
   `ssh-agent.socket`, gpg-agent's) is bound to
-  `/run/user/<uid>/ssh-agent.socket`, plus `~/.ssh/known_hosts` read-only.
-  `~/.ssh/config` is not: a `Host` alias in a remote URL does not resolve.
+  `/run/user/<uid>/ssh-agent.socket`, plus `~/.ssh/known_hosts` read-only
+  (also under the passwd home when `$HOME` is a toolbox home inside it, since
+  OpenSSH expands `~` with the passwd entry). `~/.ssh/config` is not: a
+  `Host` alias in a remote URL does not resolve.
 - The synthesized `~/.gitconfig` then carries `gpg.format`,
   `user.signingkey` (an SSH key path becomes `key::<public key>`) and
   `commit.gpgsign`/`tag.gpgsign`; never `gpg.program` or `gpg.ssh.program`.

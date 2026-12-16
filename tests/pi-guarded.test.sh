@@ -603,6 +603,9 @@ if command -v ssh-agent >/dev/null 2>&1 && command -v ssh-add >/dev/null 2>&1 &&
     printf 'setting.ssh_agent=true\nsetting.git_readonly=false\n' >>"$cfg"
     probe yes 'ssh-add -l | grep -q pi-guarded-test'
     probe yes 'test -r "$HOME/.ssh/known_hosts"'
+    # ssh expands ~/.ssh/known_hosts with the passwd home: the launcher binds
+    # it there too when HOME differs (a toolbox home nested in the host home).
+    probe yes 'ssh-keygen -F example.invalid | grep -q example.invalid'
     probe no 'test -e "$HOME/.ssh/gitconfig"' # only known_hosts from ~/.ssh
     # SSH commit signing: a key path becomes key::<public key>.
     printf '[gpg]\n\tformat = ssh\n[user]\n\tsigningkey = %s\n[commit]\n\tgpgsign = true\n' "$work/sshkey" >>"$gitcfg"
