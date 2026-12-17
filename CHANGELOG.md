@@ -5,7 +5,111 @@ Notable changes per release. The guard version is `GUARD_VERSION` in
 Releases up to 0.18.1 were `pi-dockerized`, a Docker wrapper around the same
 guard; their entries are kept below for history.
 
-## Unreleased — guard 21
+## Unreleased — guard 22
+
+Closes the limits the audit of guard 21 left open. Reinstall after pulling,
+then `pi-guarded --check`: the guard version changes to 22.
+
+### Security
+
+- **`backstop/credential-print`** (new, every mode): a client asked to print
+  the credential it stores is refused (`gh auth token`, `gh auth status
+  --show-token`, `gcloud auth print-access-token`, `aws configure
+  export-credentials`, `aws ecr get-login-password`, `az account
+  get-access-token`, `kubectl config view --raw`, `kubectl create token`,
+  `oc whoami -t`, `heroku auth:token`, `fly auth token`, `npm config get
+  …_authToken`, `git credential fill`, `docker-credential-* get`, `op read`,
+  `vault print token`), also under `echo $(…)` or piped to a reader. The same
+  command used in place passes: as `$(…)` in an argument or an assignment,
+  piped into a login that reads its password from stdin, redirected to a file.
+- **Dotenv files, completely.** The `*.env` spelling (`prod.env`,
+  `deploy/app.dev.env`, a glob such as `*.env`; not `example.env`) is a
+  dotenv file for the guard (shell and file tools) and for the launcher's
+  mask. In the shell the word has to be that path: `config.env` in inline
+  code, `--set app.env=prod` and `{.data.env}` are not files. The mask now covers the
+  whole tree instead of six levels (dependency directories still left out),
+  2048 files, and the project file a link named like a dotenv file points at.
+- **yq's `load("file")`** (`load_str`, `load_props`, …) reads the file its
+  expression names: such a command is judged like inline code, so
+  `yq 'load(".env")' ci.yml` is refused.
+- **`hide=` inside the agent directory is honoured.** The entry binds brought
+  a hidden directory or file of `~/.pi/agent` back; it is now hidden on top
+  of them. Hiding the agent directory itself, `settings.json`, `AGENTS.md` or
+  the guard is a configuration error: a session without them is a looser one.
+- **Toolchain homes are read-only by default, in every policy mode**
+  (`balanced` and `off` as well as `strict`). **Breaking:** a session no
+  longer downloads into `~/.cargo`, `~/go`, `~/.bun`, the pnpm store,
+  `~/.rustup` or uv's data directory; `cargo add`, `go get`, `bun install`
+  of something not cached yet, `rustup toolchain install` fail there with
+  "read-only file system". Building and testing with what is downloaded is
+  unchanged, and so is `~/.cache`. The new `setting.tool_homes=rw` (in
+  `~/.config/pi-guard/config`, honoured in every policy mode) restores the
+  old behaviour; `mount.rw=~/.cargo/registry` opens one directory only.
+  Program directories and start-up files stay read-only either way.
+  `pi-guarded --check` says which mode is in effect.
+
+### Caches
+
+- New **`setting.cache=session|persist`** for `~/.cache` and `~/.npm`.
+  `persist` binds the toolbox's own, as before. `session` gives each
+  session empty ones: made on disk when it starts (in
+  `~/.cache/pi-guard/session-cache/`, which no session sees), deleted when
+  it ends, also after `--check`, an error or Ctrl+C; one a killed launcher
+  left behind is deleted by the next start once its process is gone.
+  **Default: `session` under `strict`** (a repository nobody vouches for
+  leaves nothing in the caches a later build of yours reads), `persist`
+  under `balanced` and `off`. Set in the config, it holds in every policy
+  mode; `pi-guarded --check` shows it (`Cache:`), and
+  `autoinstall.sh --diff` reports the default of the configured policy.
+
+### Install
+
+- New **`autoinstall.sh`**, a guided front end of `install.sh` (which still
+  does the install; `install-system.sh` stays the only root step). Without
+  arguments, in a terminal, it asks the mode, the floors and what to do with
+  `settings.json` and `AGENTS.md`, shows the command and runs it on
+  confirmation; with options (`--system`, `--user`, `--policy`,
+  `--git-writable`, `--network-none`, `--enforce-settings`,
+  `--force-agents`, `--dry-run`, `--uninstall`, `--yes`) it runs straight
+  away. It lists every missing requirement in one go, and shows a change of
+  the installed system floors before it happens. `--help` documents it all.
+- New **`autoinstall.sh --diff`**: a read-only report of `~/.config/pi-guard`
+  against the defaults — keys the template documents and your `config` does
+  not mention, lines the launcher refuses (all of them, with the reason),
+  comments that show an older default, your own choices; what a reinstall
+  would add to or remove from `auto.conf`; the env file by variable name
+  only; `allow.json` through the guard's loader; and the installed guard,
+  launcher and settings against the checkout. Exit 0 when there is nothing
+  to add or update, 1 otherwise.
+- `install.sh --print-auto-conf` prints the detected `auto.conf` and nothing
+  else.
+
+### Works now
+
+- pi-guarded starts again after the host replaced a file the toolbox links
+  `/etc` to. systemd-resolved rewrites its `resolv.conf` after a network
+  change or a resume; the toolbox keeps the old, deleted one, which bwrap
+  cannot bind, so every session failed with "Can't bind mount
+  /run/host/etc/resolv.conf" until the toolbox restarted. Such a file is now
+  bound from a copy in `~/.cache/pi-guard/host-etc` (the content the toolbox
+  itself still reads).
+- `yq '.env' ci.yml`, `yq -r .env.NODE_ENV config.yaml`: a plain field path
+  is yq's filter when the project has no file of that name (yq itself reads
+  the word as a file when one exists; then it is still refused).
+- The GitHub MCP server's search tools (`mcp__github__search_code`,
+  `…_repositories`, `…_issues`, `…_pull_requests`, `…_users`, `…_orgs`,
+  `…_commits`): `filename:.env` is a search qualifier there. Modelled as
+  network tools: free in `balanced`, asked about in `strict`.
+- `gh pr create --title '…' --body 'moved config/.env out of the repo'`: the
+  plain-text title, body and notes of `gh pr|issue|release|discussion` are
+  text for GitHub. `--body-file` and a body built by `$(…)` are still judged.
+- `find . -name '.env*'` (and `'*.env'`): listing dotenv files by name. With
+  `-exec`, `-delete` or a pipe into a reader it is still refused.
+- A project under a toolbox home that itself sits inside a dot-directory of
+  the host home (`~/.local/share/toolbox-homes/dev/src/app`) is accepted: it
+  was refused as "inside ~/.local" of the host.
+
+## Guard 21 (unreleased)
 
 Feature parity with the sibling project claude-guard, adapted to Pi.
 Reinstall after pulling (`./install.sh --system --enforce-settings`, or

@@ -113,6 +113,68 @@ help=$(bash "$REPO_ROOT/install.sh" --help 2>&1) || fail "install.sh --help succ
 grep -q 'install.sh --system' <<<"$help" || fail "install.sh --help shows the usage ($help)"
 grep -q 'REPO_ROOT=' <<<"$help" && fail "install.sh --help prints no code ($help)"
 
+# --- autoinstall.sh: the front end of install.sh ----------------------------------------
+auto_install="$REPO_ROOT/autoinstall.sh"
+help=$(bash "$auto_install" --help 2>&1) || fail "autoinstall.sh --help succeeds"
+grep -q 'REPO_ROOT=' <<<"$help" && fail "autoinstall.sh --help prints no code ($help)"
+# Every option install.sh takes is one autoinstall.sh documents (the one that
+# only prints the detection is for autoinstall.sh itself).
+installer_options=$(sed -n '/^while \[ \$# -gt 0 \]; do/,/^done/p' "$REPO_ROOT/install.sh" |
+    grep -oE '^    (-h \| )?--[a-z-]+\)' | grep -oE -- '--[a-z-]+')
+[ "$(wc -l <<<"$installer_options")" -ge 9 ] || fail "the options of install.sh are found ($installer_options)"
+for opt in $installer_options --user --diff --yes; do
+    [ "$opt" = --print-auto-conf ] && continue
+    grep -qE -- "^  (-[a-z], )?$opt( |\$)" <<<"$help" || fail "autoinstall.sh --help documents $opt"
+done
+expect "autoinstall: an unknown option is a usage error" 2 bash "$auto_install" --frobnicate
+expect "autoinstall: a wrong policy is a usage error" 2 bash "$auto_install" --system --policy fast
+expect "autoinstall: floors need --system" 2 bash "$auto_install" --user --network-none
+expect "autoinstall: --system and --user exclude each other" 2 bash "$auto_install" --system --user
+expect "autoinstall: --diff and --uninstall exclude each other" 2 bash "$auto_install" --diff --uninstall
+status=0
+out=$(bash "$auto_install" </dev/null 2>&1) || status=$?
+[ "$status" = 2 ] || fail "autoinstall: no arguments and no terminal is a usage error ($status: $out)"
+status=0
+out=$(bash "$auto_install" --enforce-settings </dev/null 2>&1) || status=$?
+[ "$status" = 2 ] || fail "autoinstall: nothing installed, no mode and no terminal is a usage error ($status: $out)"
+# A missing requirement: all of them are listed, nothing is installed.
+status=0
+out=$(PI_CODING_AGENT_DIR="$work/no-agent" bash "$auto_install" --user 2>&1) || status=$?
+[ "$status" = 3 ] || fail "autoinstall: a missing requirement exits 3 ($status: $out)"
+grep -q 'missing  *Pi agent dir' <<<"$out" || fail "autoinstall: the missing requirement is named ($out)"
+[ -e "$HOME/.config/pi-guard" ] && fail "autoinstall: nothing is installed when a requirement is missing"
+# Its dry run is the installer's: nothing written.
+out=$(bash "$auto_install" --user --dry-run 2>&1) || fail "autoinstall: dry run succeeds ($out)"
+grep -q 'What the install needs' <<<"$out" || fail "autoinstall: the requirements are listed ($out)"
+grep -q 'mount.ro=~/.local/share/fakelang' <<<"$out" || fail "autoinstall: the dry run shows the detection ($out)"
+[ -e "$HOME/.config/pi-guard" ] && fail "autoinstall: dry run writes no config"
+# --diff before any install: everything is missing, and it says so.
+status=0
+out=$(bash "$auto_install" --diff 2>&1) || status=$?
+[ "$status" = 1 ] || fail "--diff: exit 1 when nothing is installed ($status: $out)"
+grep -q 'pi-guarded is not installed' <<<"$out" || fail "--diff: says nothing is installed ($out)"
+[ -e "$HOME/.config/pi-guard" ] && fail "--diff writes no config"
+# Every key the launcher reads is one --diff knows and the template documents.
+accepted_keys=$(sed -n '/^load_config_file() {/,/^}/p' "$REPO_ROOT/bin/pi-guarded" |
+    grep -oE '^        [a-z][a-z._ |]*\)' | tr -d ' )' | tr '|' '\n' | LC_ALL=C sort -u)
+known_keys=$(
+    # shellcheck source=bin/pi-guarded
+    source "$REPO_ROOT/bin/pi-guarded"
+    {
+        setting_defaults | cut -d= -f1
+        printf '%s\n' "${CONFIG_LIST_KEYS[@]}"
+    } | LC_ALL=C sort -u
+)
+[ -n "$accepted_keys" ] && [ "$accepted_keys" = "$known_keys" ] ||
+    fail "setting_defaults and CONFIG_LIST_KEYS name the keys load_config_file accepts ($(diff <(echo "$accepted_keys") <(echo "$known_keys") | tr '\n' ' '))"
+for key in $known_keys; do
+    grep -qE "^(# )?${key//./\\.}=" "$REPO_ROOT/share/config.example" || fail "share/config.example documents $key"
+done
+grep -q '^setting.tool_homes=ro$' <(
+    # shellcheck source=bin/pi-guarded
+    source "$REPO_ROOT/bin/pi-guarded" && setting_defaults
+) || fail "toolchain homes are read-only by default"
+
 # --- install ----------------------------------------------------------------------
 expect "install succeeds" 0 bash "$REPO_ROOT/install.sh"
 auto="$HOME/.config/pi-guard/auto.conf"
@@ -162,11 +224,80 @@ expect "preflight passes" 0 run_guarded --check
 grep -q shellPath "$agent/settings.json" && fail "shellPath dropped"
 [ -f "$agent/settings.json.bak" ] || fail "settings backup kept"
 
+# --- autoinstall.sh --diff: the configuration report --------------------------------
+# install.sh --print-auto-conf is the detection an install writes (the order
+# of the entries follows what the agent dir holds by then).
+printed=$(bash "$REPO_ROOT/install.sh" --print-auto-conf 2>/dev/null) || fail "--print-auto-conf succeeds ($printed)"
+[ "$(grep -v '^#' <<<"$printed" | LC_ALL=C sort -u)" = "$(grep -v '^#' "$auto" | LC_ALL=C sort -u)" ] ||
+    fail "--print-auto-conf prints what the install wrote"
+grep -q '^\[install\]' <<<"$printed" && fail "--print-auto-conf prints the detection and nothing else ($printed)"
+out=$(bash "$auto_install" --diff 2>&1) || fail "--diff: a fresh install has nothing to add or update ($out)"
+grep -q 'Nothing to add or update' <<<"$out" || fail "--diff: says there is nothing to do ($out)"
+grep -q 'user install in' <<<"$out" || fail "--diff: names the install mode ($out)"
+# A configuration that fell behind: a key the template documents is gone,
+# lines the launcher refuses, a choice, a comment with an older default, an
+# auto.conf that no longer matches, an env file and an allow file with faults.
+pg="$HOME/.config/pi-guard"
+mkdir "$work/pg.keep"
+cp -p "$pg/config" "$pg/auto.conf" "$pg/env" "$work/pg.keep/"
+grep -v 'tool_homes\|setting.cache' "$work/pg.keep/config" >"$pg/config"
+sed -i 's/^# setting.dotenv=mask$/# setting.dotenv=visible/' "$pg/config"
+printf '%s\n' 'setting.turbo=on' 'setting.network=lan' 'setting.git_readonly=false' 'mount.rw=~/.m2' >>"$pg/config"
+printf 'env.pass=GONE_TOKEN\n' >>"$pg/auto.conf"
+sed -i '/^mount.tool=~\/.cargo$/d' "$pg/auto.conf"
+printf '%s\n' 'FAKE_NAME=value-never-shown' 'NODE_OPTIONS=--value-never-shown' 'not a pair value-never-shown' >>"$pg/env"
+chmod 644 "$pg/env"
+printf '%s\n' '[{"id":"ok-rule","pattern":"^make lint$"},{"id":"bad-regex","pattern":"("},{"id":"no-pattern"}]' >"$pg/allow.json"
+touch "$work/diff.marker"
+sleep 1
+status=0
+out=$(bash "$auto_install" --diff 2>&1) || status=$?
+[ "$status" = 1 ] || fail "--diff: exit 1 when something is missing or refused ($status: $out)"
+grep -qE 'setting\.tool_homes +default: ro +config\.example:[0-9]+' <<<"$out" || fail "--diff: a key missing from the config, with its default ($out)"
+grep -qE 'setting\.cache +default: persist \(balanced\)' <<<"$out" || fail "--diff: the cache default of the configured policy ($out)"
+grep -q "unknown key 'setting.turbo'" <<<"$out" || fail "--diff: an unknown key is not accepted ($out)"
+grep -q 'network must be host or none' <<<"$out" || fail "--diff: every refused line is reported, not only the first ($out)"
+grep -qE 'setting\.git_readonly +false +default: true' <<<"$out" || fail "--diff: a choice that differs from the default ($out)"
+grep -qE 'setting\.network +lan +default' <<<"$out" && fail "--diff: a refused value is not listed as a choice ($out)"
+grep -qE 'setting\.dotenv +your comment: visible +now: mask' <<<"$out" || fail "--diff: a comment with an older default ($out)"
+grep -qF '+ mount.tool=~/.cargo' <<<"$out" || fail "--diff: what a reinstall adds to auto.conf ($out)"
+grep -qF -- '- env.pass=GONE_TOKEN' <<<"$out" || fail "--diff: what a reinstall removes from auto.conf ($out)"
+grep -q 'variable(s): .*FAKE_NAME' <<<"$out" || fail "--diff: the env file's names ($out)"
+grep -q 'NODE_OPTIONS: they steer the sandbox' <<<"$out" || fail "--diff: a name the launcher refuses ($out)"
+grep -q 'line(s) [0-9]*: not KEY=VALUE' <<<"$out" || fail "--diff: a line of the env file that is no pair ($out)"
+grep -q 'mode 644' <<<"$out" || fail "--diff: an env file others can read ($out)"
+grep -q 'value-never-shown' <<<"$out" && fail "--diff never shows a value of the env file"
+grep -q '1 rule(s) the guard loads' <<<"$out" || fail "--diff: the allow rules the guard loads ($out)"
+grep -q 'skips.*bad-regex no-pattern' <<<"$out" || fail "--diff: the allow rules the guard skips ($out)"
+grep -qE 'config +2 missing, 2 not accepted, 1 outdated, 1 custom' <<<"$out" || fail "--diff: the summary counts ($out)"
+written=$(find "$HOME" -newer "$work/diff.marker" \( -type f -o -type d \) 2>/dev/null)
+[ -z "$written" ] || fail "--diff writes nothing ($written)"
+# Under strict the cache default is session.
+printf 'setting.security_policy=strict\n' >>"$pg/config"
+out=$(bash "$auto_install" --diff 2>&1) || true
+grep -qE 'setting\.cache +default: session \(strict\)' <<<"$out" || fail "--diff: the cache default follows the policy ($out)"
+sed -i '/^setting.security_policy=strict$/d' "$pg/config"
+# With autodetect off the detection is not compared at all.
+printf 'setting.autodetect=false\n' >>"$pg/config"
+out=$(bash "$auto_install" --diff 2>&1) || true
+grep -q 'setting.autodetect=false in your config: this file is ignored' <<<"$out" || fail "--diff: auto.conf is ignored with autodetect off ($out)"
+cp -p "$work/pg.keep/config" "$work/pg.keep/auto.conf" "$work/pg.keep/env" "$pg/"
+rm -f "$pg/allow.json"
+out=$(bash "$auto_install" --diff --no-color 2>&1) || fail "--diff: the restored configuration has nothing to do ($out)"
+
 guard="$agent/extensions/pi-security-guard"
 chmod u+w "$guard" "$guard/index.ts"
 printf '// tampered\n' >>"$guard/index.ts"
 expect "a modified guard is refused" 5 run_guarded --check
-bash "$REPO_ROOT/install.sh" >/dev/null 2>&1
+# --diff sees it, and autoinstall.sh reinstalls in the mode that is installed.
+status=0
+out=$(bash "$auto_install" --diff 2>&1) || status=$?
+[ "$status" = 1 ] || fail "--diff: exit 1 when the installed guard differs ($status)"
+grep -q '1 file(s) differ from this checkout: reinstall' <<<"$out" || fail "--diff: an installed guard that differs ($out)"
+out=$(bash "$auto_install" --yes 2>&1) || fail "autoinstall.sh reinstalls ($out)"
+grep -q '^\[autoinstall\] mode: user$' <<<"$out" || fail "autoinstall.sh keeps the installed mode ($out)"
+grep -q '^Installed\. Next:' <<<"$out" || fail "autoinstall.sh says what to do next ($out)"
+expect "the reinstalled guard is accepted" 0 run_guarded --check
 chmod u+w "$guard"
 : >"$guard/extra.ts"
 expect "an extra guard file is refused" 5 run_guarded --check
@@ -330,12 +461,45 @@ probe yes 'test -e "$HOME/.cache/private/data"'
 printf 'hide=~/.cache/private\n' >>"$HOME/.config/pi-guard/config"
 probe no 'test -e "$HOME/.cache/private/data"'
 sed -i '/^hide=/d' "$HOME/.config/pi-guard/config"
-# A toolchain home is writable (module and registry caches persist), a
-# registry token is masked. Its programs run but are read-only in every mode:
-# nothing there can be replaced, added or removed, and a bin/ that does not
-# exist yet cannot be created.
+# A toolchain home is read-only by default: what is installed runs, nothing
+# is written. One directory of it can be opened on its own (mount.rw), and
+# setting.tool_homes=rw opens the home (module and registry caches persist).
+probe no 'touch "$HOME/.gopath/pkg/x"'
+probe no 'touch "$HOME/.cargo/registry/x"'
+probe yes 'test -d "$HOME/.gopath/pkg/sealed" && test "$(fakego)" = fakego'
+out=$(run_guarded --check 2>&1) || fail "--check passes with read-only toolchain homes ($out)"
+grep -q 'read-only; setting.tool_homes=rw lets a session download into them' <<<"$out" ||
+    fail "the summary says the toolchain homes are read-only and how to change it ($out)"
+printf 'mount.rw=~/.cargo/registry\n' >>"$HOME/.config/pi-guard/config"
+probe yes 'touch "$HOME/.cargo/registry/cache-only"'
+probe no 'touch "$HOME/.cargo/outside-the-registry"'
+[ -e "$HOME/.cargo/registry/cache-only" ] || fail "a read-write directory inside a read-only toolchain home persists"
+sed -i '/^mount.rw=~\/.cargo/d' "$HOME/.config/pi-guard/config"
+# Both values are accepted in every policy mode, and switching back works.
+for policy in strict balanced off; do
+    for value in ro rw; do
+        printf 'setting.tool_homes=%s\n' "$value" >>"$HOME/.config/pi-guard/config"
+        expect "setting.tool_homes=$value starts under $policy" 0 run_guarded --policy "$policy" --check
+        want=no
+        [ "$value" = rw ] && want=yes
+        got=no
+        if printf '%s\n' "touch \"\$HOME/.gopath/pkg/$policy-$value\"" |
+            (cd "$work/project" && "$launcher" --policy "$policy" --shell) >/dev/null 2>&1; then
+            got=yes
+        fi
+        [ "$got" = "$want" ] || fail "setting.tool_homes=$value under $policy: a write to the toolchain home -> $got (want $want)"
+        sed -i '/^setting.tool_homes=/d' "$HOME/.config/pi-guard/config"
+    done
+done
+# The last line wins, like every setting: the user's config over auto.conf.
+printf 'setting.tool_homes=ro\nsetting.tool_homes=rw\n' >>"$HOME/.config/pi-guard/config"
 probe yes 'touch "$HOME/.gopath/pkg/x" && touch "$HOME/.cargo/registry/x"'
 [ -e "$HOME/.gopath/pkg/x" ] || fail "toolchain home writes persist"
+out=$(run_guarded --check 2>&1) || fail "--check passes with read-write toolchain homes ($out)"
+grep -q 'read-write: setting.tool_homes=rw' <<<"$out" || fail "the summary says the toolchain homes are read-write ($out)"
+# With setting.tool_homes=rw the programs still run but stay read-only:
+# nothing there can be replaced, added or removed, and a bin/ that does not
+# exist yet cannot be created. A registry token is masked.
 probe yes 'test "$(fakego)" = fakego'
 probe no 'touch "$HOME/.gopath/bin/new"'
 probe no 'echo x >"$HOME/.gopath/bin/fakego"'
@@ -361,7 +525,9 @@ printf 'mount.ro=~/.gopath/pkg/sealed\n' >>"$HOME/.config/pi-guard/config"
 probe no 'touch "$HOME/.gopath/pkg/sealed/x"'
 probe yes 'touch "$HOME/.gopath/pkg/y"'
 sed -i '/^mount.ro=~\/.gopath/d' "$HOME/.config/pi-guard/config"
-# The same in every policy mode: programs read-only, caches writable.
+sed -i '/^setting.tool_homes=/d' "$HOME/.config/pi-guard/config"
+# Back to the default: programs and the whole toolchain home are read-only
+# in every policy mode (what is installed runs), and ~/.cache stays writable.
 probe_strict() { # probe_strict <want: yes|no> <shell snippet>
     local got=no
     if printf '%s\n' "$2" | (cd "$work/project" && "$launcher" --policy strict --shell) >/dev/null 2>&1; then
@@ -371,10 +537,100 @@ probe_strict() { # probe_strict <want: yes|no> <shell snippet>
 }
 probe_strict no 'touch "$HOME/.gopath/bin/x"'
 probe_strict no 'mkdir -p "$HOME/.cargo/bin" && touch "$HOME/.cargo/bin/x"'
-probe_strict yes 'touch "$HOME/.gopath/pkg/z" && touch "$HOME/.cache/z"'
+probe_strict no 'touch "$HOME/.gopath/pkg/z"'
+probe_strict yes 'test -e "$HOME/.gopath/pkg/x" && touch "$HOME/.cache/z"'
 if printf '%s\n' 'touch "$HOME/.gopath/bin/x"' | (cd "$work/project" && "$launcher" --policy off --shell) >/dev/null 2>&1; then
     fail "policy off: a toolchain bin is writable"
 fi
+
+# --- setting.cache: ~/.cache and ~/.npm kept (persist) or per session ------------------
+sc="$HOME/.cache/pi-guard/session-cache"
+cfgf="$HOME/.config/pi-guard/config"
+session_dirs() { find "$sc" -mindepth 1 -maxdepth 1 2>/dev/null | wc -l; }
+probe_policy() { # probe_policy <policy> <want: yes|no> <shell snippet>
+    local got=no
+    if printf '%s\n' "$3" | (cd "$work/project" && "$launcher" --policy "$1" --shell) >/dev/null 2>&1; then
+        got=yes
+    fi
+    [ "$got" = "$2" ] || fail "$1 sandbox: '$3' -> $got (want $2)"
+}
+printf 'real\n' >"$HOME/.cache/real-entry"
+mkdir -p "$HOME/.npm/_cacache" && printf 'real\n' >"$HOME/.npm/_cacache/real-entry"
+# Defaults: balanced and off keep the toolbox's caches, strict gets empty ones.
+for policy in balanced off; do
+    rm -f "$HOME/.cache/written-$policy"
+    probe_policy "$policy" yes 'test -e "$HOME/.cache/real-entry" && test -e "$HOME/.npm/_cacache/real-entry" && echo x >"$HOME/.cache/written-'"$policy"'"'
+    [ -e "$HOME/.cache/written-$policy" ] || fail "$policy keeps what a session writes to ~/.cache"
+done
+probe_policy strict yes 'test ! -e "$HOME/.cache/real-entry" && test ! -e "$HOME/.npm/_cacache/real-entry" && echo x >"$HOME/.cache/written-strict" && mkdir -p "$HOME/.npm/_cacache" && echo y >"$HOME/.npm/_cacache/n"'
+[ -e "$HOME/.cache/written-strict" ] && fail "strict: a write to the session cache never reaches the toolbox's ~/.cache"
+[ -e "$HOME/.npm/_cacache/n" ] && fail "strict: a write to the session ~/.npm never reaches the toolbox's"
+[ "$(session_dirs)" = 0 ] || fail "strict: the session cache is deleted when the session ends ($(ls -A "$sc"))"
+out=$(run_guarded --check 2>&1) || fail "--check passes with persistent caches ($out)"
+grep -q 'Cache:    persist: .*setting.cache=session gives each session empty ones' <<<"$out" || fail "the summary says the caches are kept ($out)"
+out=$(run_guarded --policy strict --check 2>&1) || fail "--check passes with a session cache ($out)"
+grep -q 'Cache:    session: .*(strict policy; setting.cache=persist keeps them)' <<<"$out" || fail "the summary says the caches are per session ($out)"
+[ "$(session_dirs)" = 0 ] || fail "--check deletes its session cache"
+out=$(run_guarded --policy strict --dry-run 2>&1) || fail "a strict dry run succeeds ($out)"
+grep -q 'session-cache/DRY-RUN/cache' <<<"$out" || fail "the dry run shows the session cache bind ($out)"
+[ "$(session_dirs)" = 0 ] || fail "a dry run makes no session cache"
+# The setting wins over the policy's default, both ways.
+printf 'setting.cache=session\n' >>"$cfgf"
+probe_policy balanced yes 'test ! -e "$HOME/.cache/real-entry" && echo x >"$HOME/.cache/written-set"'
+[ -e "$HOME/.cache/written-set" ] && fail "setting.cache=session: nothing is kept under balanced"
+sed -i '/^setting.cache=/d' "$cfgf"
+printf 'setting.cache=persist\n' >>"$cfgf"
+rm -f "$HOME/.cache/written-set"
+probe_policy strict yes 'test -e "$HOME/.cache/real-entry" && echo x >"$HOME/.cache/written-set"'
+[ -e "$HOME/.cache/written-set" ] || fail "setting.cache=persist: strict keeps the caches"
+sed -i '/^setting.cache=/d' "$cfgf"
+printf 'setting.cache=ram\n' >>"$cfgf"
+expect "an unknown cache value is refused" 2 run_guarded --check
+sed -i '/^setting.cache=/d' "$cfgf"
+# A directory inside a session cache named by a mount still binds the
+# toolbox's own on top (kept), and a variable naming the cache reaches the
+# session.
+mkdir -p "$HOME/.cache/keepme"
+printf 'mount.rw=~/.cache/keepme\n' >>"$cfgf"
+rm -f "$HOME/.cache/keepme/x"
+probe_policy strict yes 'touch "$HOME/.cache/keepme/x" && test ! -e "$HOME/.cache/real-entry"'
+[ -e "$HOME/.cache/keepme/x" ] || fail "a mount.rw inside the session cache is the toolbox's directory"
+sed -i '/^mount.rw=~\/.cache\/keepme/d' "$cfgf"
+UV_CACHE_DIR="$HOME/.cache/uv" probe_policy strict yes 'test "$UV_CACHE_DIR" = "$HOME/.cache/uv"'
+# What a build leaves read-only (Go's module cache) is deleted too, and a
+# link out of the session cache is not followed.
+probe_policy strict yes 'mkdir -p "$HOME/.cache/go-build/d" && echo f >"$HOME/.cache/go-build/d/f" && chmod 0444 "$HOME/.cache/go-build/d/f" && chmod 0555 "$HOME/.cache/go-build/d" "$HOME/.cache/go-build" && ln -s "$HOME" "$HOME/.cache/home-link"'
+[ "$(session_dirs)" = 0 ] || fail "a read-only tree in the session cache is deleted ($(ls -A "$sc"))"
+[ -e "$HOME/.cache/real-entry" ] && [ -e "$agent/settings.json" ] || fail "deleting a session cache follows no link"
+# Two sessions at once each have their own, and neither removes the other's.
+(printf 'sleep 4\n' | (cd "$work/project" && "$launcher" --policy strict --shell) >/dev/null 2>&1) &
+first=$!
+for _ in $(seq 1 60); do [ "$(session_dirs)" -gt 0 ] && break; sleep 0.25; done
+[ "$(session_dirs)" = 1 ] || fail "a running session has its session cache"
+probe_policy strict yes 'test -d "$HOME/.cache"'
+[ "$(session_dirs)" = 1 ] || fail "another session leaves a running session's cache alone"
+wait "$first" || fail "the first session ends normally"
+[ "$(session_dirs)" = 0 ] || fail "both session caches are deleted"
+# A launcher killed during the session (a closed terminal) cannot delete its
+# cache: the next start does, once its process is gone. One whose owner is
+# alive is kept; one without an owner only after a minute.
+(cd "$work/project" && exec "$launcher" --policy strict --shell < <(printf 'sleep 60\n') >/dev/null 2>&1) &
+killed=$!
+for _ in $(seq 1 60); do [ "$(session_dirs)" -gt 0 ] && break; sleep 0.25; done
+[ "$(session_dirs)" = 1 ] || fail "the session to kill has its cache"
+kill -KILL "$killed"
+wait "$killed" 2>/dev/null || true
+[ "$(session_dirs)" = 1 ] || fail "a killed launcher leaves its cache behind"
+mkdir -p "$sc/aliveowner1/cache" "$sc/noowner0001/cache" "$sc/oldnoowner1/cache"
+# shellcheck source=bin/pi-guarded
+printf '%s %s\n' "$(source "$REPO_ROOT/bin/pi-guarded" && process_id $$)" "$(readlink /proc/self/ns/pid)" >"$sc/aliveowner1/owner"
+touch -d '-5 minutes' "$sc/oldnoowner1"
+expect "a start after a killed session succeeds" 0 run_guarded --check
+[ "$(session_dirs)" = 2 ] || fail "the stale session cache is removed, the live and new ones kept ($(ls -A "$sc"))"
+[ -d "$sc/aliveowner1" ] && [ -d "$sc/noowner0001" ] || fail "a cache with a live owner, or one just being made, is kept"
+rm -rf "$sc/aliveowner1" "$sc/noowner0001"
+rm -f "$HOME/.cache/real-entry" "$HOME/.npm/_cacache/real-entry" "$HOME/.cache/written-"* "$HOME/.cache/written-set"
+rm -rf "$HOME/.cache/keepme"
 # mount.tool takes no protected place and nothing the shell or desktop run;
 # mount.rw still refuses a directory that holds a PATH directory.
 # shellcheck disable=SC2088 # literal ~ for the config file
@@ -492,14 +748,28 @@ cfg_add 'mount.tool=~/.zshenv'
 expect "a startup-file name is refused as toolchain home" 2 run_guarded --check
 cfg_reset
 # What a shell sources from a toolchain home, and the tool's own config, stay
-# read-only; the rest of the home is the session's to write.
+# read-only even when the home is opened (setting.tool_homes=rw); a bin/ that
+# does not exist cannot be made either way.
 mkdir -p "$HOME/.toolhome/registry"
 printf 'export PATH\n' >"$HOME/.toolhome/env"
 printf '[build]\n' >"$HOME/.toolhome/config.toml"
-cfg_add 'mount.tool=~/.toolhome'
+cfg_add 'mount.tool=~/.toolhome' 'setting.tool_homes=rw'
 probe yes 'touch "$HOME/.toolhome/registry/pkg" && test -s "$HOME/.toolhome/env"'
 probe no 'echo evil >> "$HOME/.toolhome/env"'
 probe no 'echo evil >> "$HOME/.toolhome/config.toml"'
+probe no 'mkdir "$HOME/.toolhome/bin"'
+cfg_reset
+# The default shows the home as it is: what is installed there runs, nothing
+# is written, whatever the policy mode.
+cfg_add 'mount.tool=~/.toolhome'
+probe no 'touch "$HOME/.toolhome/registry/pkg2"'
+probe yes 'test -s "$HOME/.toolhome/env" && test -e "$HOME/.toolhome/registry/pkg"'
+probe no 'mkdir "$HOME/.toolhome/bin"'
+cfg_add 'setting.security_policy=strict'
+probe no 'touch "$HOME/.toolhome/registry/pkg3"'
+cfg_reset
+cfg_add 'setting.tool_homes=maybe'
+expect "an unknown tool_homes value is refused" 2 run_guarded --check
 cfg_reset
 rm -rf "$HOME/.toolhome"
 # The project's own .git is read-only however many nested entries there are.
@@ -558,6 +828,24 @@ probe no 'test -n "${DB_PASSWORD+set}"'
 out=$(run_guarded --check 2>&1) || fail "--check passes with dotenv files ($out)"
 grep -q 'dotenv: .env reads as empty in the session' <<<"$out" || fail "the masked dotenv files are listed ($out)"
 grep -q 'Dotenv:   mask (3 masked)' <<<"$out" || fail "the summary counts the masked files ($out)"
+# The other spelling (prod.env), at any depth, and a link named like a dotenv
+# file that points at a file of the project. Templates stay, and so does a
+# file outside the project such a link names.
+mkdir -p "$work/project/docker" "$work/project/a/b/c/d/e/f/g/h" "$work/project/shared"
+printf 'X=1\n' >"$work/project/prod.env"
+printf 'X=1\n' >"$work/project/docker/app.dev.env"
+printf 'X=1\n' >"$work/project/a/b/c/d/e/f/g/h/.env"
+printf 'X=\n' >"$work/project/example.env"
+printf 'X=1\n' >"$work/project/shared/values.txt"
+ln -s shared/values.txt "$work/project/.env.shared"
+ln -s /etc/hostname "$work/project/.env.host"
+probe yes 'test -f prod.env && test ! -s prod.env && test ! -s docker/app.dev.env && test ! -s a/b/c/d/e/f/g/h/.env'
+probe yes 'test ! -s shared/values.txt && test ! -s .env.shared'
+probe yes 'test -s example.env && test -s /etc/hostname'
+out=$(run_guarded --check 2>&1) || fail "--check passes with every kind of dotenv file ($out)"
+grep -q 'Dotenv:   mask (7 masked)' <<<"$out" || fail "the summary counts every masked dotenv file ($out)"
+rm -rf "$work/project/prod.env" "$work/project/docker" "$work/project/a" "$work/project/example.env" \
+    "$work/project/shared" "$work/project/.env.shared" "$work/project/.env.host"
 # setting.dotenv=env: its variables join the environment, the file stays empty;
 # a name that controls the sandbox is left out, never an error.
 cfg_add 'setting.dotenv=env'
@@ -621,6 +909,30 @@ probe no 'test -e private/notes.txt'
 probe no 'test -e private/.git/HEAD'
 cfg_reset
 rm -rf "$work/project/private"
+# hide= inside the agent directory: the entry binds do not bring it back. A
+# directory the session writes keeps nothing, any other is empty and
+# read-only, a file reads as empty.
+mkdir -p "$agent/sessions/old" "$agent/archive"
+printf 'x\n' >"$agent/sessions/old/s.jsonl"
+printf 'x\n' >"$agent/archive/data.json"
+printf '{"a":1}\n' >"$agent/notes.json"
+probe yes 'test -s "$HOME/.pi/agent/sessions/old/s.jsonl" && test -s "$HOME/.pi/agent/archive/data.json" && test -s "$HOME/.pi/agent/notes.json"'
+cfg_add 'hide=~/.pi/agent/sessions/old' 'hide=~/.pi/agent/archive' 'hide=~/.pi/agent/notes.json'
+probe no 'test -e "$HOME/.pi/agent/sessions/old/s.jsonl"'
+probe no 'test -e "$HOME/.pi/agent/archive/data.json"'
+probe yes 'test -e "$HOME/.pi/agent/notes.json" && test ! -s "$HOME/.pi/agent/notes.json"'
+probe yes 'touch "$HOME/.pi/agent/sessions/old/new"'
+probe no 'touch "$HOME/.pi/agent/archive/new"'
+[ -e "$agent/sessions/old/new" ] && fail "a hidden directory of the agent dir keeps nothing"
+cfg_reset
+rm -rf "$agent/sessions/old" "$agent/notes.json" "$agent/archive"
+# What the session is configured and judged by cannot be hidden.
+# shellcheck disable=SC2088 # literal ~ for the config file
+for kept in '~/.pi/agent' '~/.pi/agent/settings.json' '~/.pi/agent/extensions'; do
+    cfg_add "hide=$kept"
+    expect "hide=$kept is refused" 2 run_guarded --check
+    cfg_reset
+done
 
 # ~/.config stays hidden; config.ro / config.rw show one directory of it each.
 mkdir -p "$HOME/.config/rpiv-advisor" "$HOME/.config/gh"
@@ -712,6 +1024,18 @@ done
 other_home() { bash -c 'source "$1"; HOME_REAL="$2"; HOST_HOME_REAL="$3"; protected_source "$3/$4"' _ "$REPO_ROOT/bin/pi-guarded" "$HOME" "$work/hosthome" "$1"; }
 expect "the host home's dot-directories are protected from a custom home" 0 other_home .npm
 expect "the host home's caches are protected from a custom home" 0 other_home .cache/x
+# A session home inside a dot-directory of the host home
+# (~/.local/share/toolbox-homes/dev): its own directories and the projects
+# under it are judged as this home's, the host's stay protected.
+nested_home="$work/hosthome/.local/share/toolbox-homes/dev"
+mkdir -p "$nested_home/GIT/app" "$work/hosthome/.local/share/app"
+nested() { bash -c 'source "$1"; HOME_REAL="$2"; HOST_HOME_REAL="$3"; protected_source "$4"' _ "$REPO_ROOT/bin/pi-guarded" "$nested_home" "$work/hosthome" "$1"; }
+expect "the caches of a home nested in a host dot-directory are its own" 1 nested "$nested_home/.npm"
+expect "the credentials of a home nested in a host dot-directory stay protected" 0 nested "$nested_home/.ssh"
+expect "the host's dot-directories stay protected from a home nested in one" 0 nested "$work/hosthome/.mozilla"
+nested_project() { bash -c 'source "$1"; HOME_REAL="$2"; HOST_HOME_REAL="$3"; STATE_DIR="$2/.cache/pi-guard"; cd "$4" && resolve_project' _ "$REPO_ROOT/bin/pi-guarded" "$nested_home" "$work/hosthome" "$1" 2>/dev/null; }
+expect "a project under a home nested in a host dot-directory is accepted" 0 nested_project "$nested_home/GIT/app"
+expect "a project in the host's own dot-directory is still refused" 2 nested_project "$work/hosthome/.local/share/app"
 # The session's passwd entry names $HOME (ssh and getpwuid read it), where
 # the database can be bound over.
 if bwrap --ro-bind / / --ro-bind /etc/hostname /etc/passwd true 2>/dev/null; then
@@ -1094,6 +1418,32 @@ chmod u+w "$sysdir/guard"
 chmod a-w "$sysdir/guard" "$sysdir/guard/extra.mjs"
 expect "an extra system file is refused" 5 run_guarded --check
 expect "reinstall restores the system guard" 0 bash "$REPO_ROOT/install.sh" --system
+
+# autoinstall.sh in system mode: the installed mode is kept, a change of the
+# floors is shown before it happens, the guided answers make the command.
+out=$(bash "$auto_install" --dry-run 2>&1) || fail "autoinstall: system dry run succeeds ($out)"
+grep -q '^\[autoinstall\] mode: system$' <<<"$out" || fail "autoinstall: the installed system mode is kept ($out)"
+grep -q 'The system floors change' <<<"$out" && fail "autoinstall: the same floors are no change ($out)"
+out=$(bash "$auto_install" --system --policy strict --network-none --dry-run 2>&1) || fail "autoinstall: system dry run with floors ($out)"
+grep -q 'The system floors change' <<<"$out" || fail "autoinstall: a floor change is announced ($out)"
+grep -qE 'policy +balanced +-> strict' <<<"$out" || fail "autoinstall: the policy floor change is shown ($out)"
+grep -qE 'network +host +-> none' <<<"$out" || fail "autoinstall: the network floor change is shown ($out)"
+# In a terminal a floor change is confirmed first: "no" installs nothing.
+out=$(printf 'n\n' | PI_GUARD_ASSUME_TTY=1 bash "$auto_install" --system --git-writable 2>&1) || fail "autoinstall: a declined floor change is no error ($out)"
+grep -q 'nothing installed' <<<"$out" || fail "autoinstall: a declined floor change installs nothing ($out)"
+grep -q '^setting.git_readonly=true$' "$sysdir/system.conf" || fail "autoinstall: the floors are untouched after a decline"
+# Guided: mode, policy, read-only .git, network, then the command; declined.
+out=$(printf '%s\n' system strict y n n | PI_GUARD_ASSUME_TTY=1 bash "$auto_install" 2>&1) || fail "autoinstall: the guided run succeeds ($out)"
+grep -qF './install.sh --system --policy strict' <<<"$out" || fail "autoinstall: the guided answers make the command ($out)"
+grep -q 'nothing installed; run the command above' <<<"$out" || fail "autoinstall: a declined guided run installs nothing ($out)"
+grep -q '^setting.security_policy=balanced$' "$sysdir/system.conf" || fail "autoinstall: a declined guided run changes no floor"
+out=$(bash "$auto_install" --diff 2>&1) || true # the config of the tests above is not a fresh one
+grep -q 'system install in' <<<"$out" || fail "--diff: names the system install ($out)"
+grep -q 'system floors: policy=balanced, .git read-only=true, network=host' <<<"$out" || fail "--diff: the system floors ($out)"
+# An uninstall asks first in a terminal.
+out=$(printf 'n\n' | PI_GUARD_ASSUME_TTY=1 bash "$auto_install" --uninstall 2>&1) || fail "autoinstall: a declined uninstall is no error ($out)"
+grep -q 'nothing removed' <<<"$out" || fail "autoinstall: a declined uninstall removes nothing ($out)"
+[ -d "$sysdir/guard" ] || fail "autoinstall: the system install is still there after a decline"
 expect "restored system install passes" 0 run_guarded --check
 
 # install-system.sh takes regular files only, in the expected layout.

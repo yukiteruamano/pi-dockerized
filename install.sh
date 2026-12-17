@@ -10,6 +10,11 @@ set -e # Exit on first error
 #                     [--enforce-settings] [--force-agents]     (recommended)
 #   install.sh [--enforce-settings] [--force-agents]     (no root)
 #   install.sh [--system] --dry-run   detect and check, write nothing
+#   install.sh --print-auto-conf      print the auto.conf an install would
+#                                     write now, and nothing else
+#
+# autoinstall.sh is the guided front end: prerequisite checks, questions,
+# and --diff to compare your ~/.config/pi-guard with the defaults.
 #   install.sh [--system] --uninstall
 #
 # --system puts the guard, its manifest, the launcher, AGENTS.md and
@@ -80,6 +85,7 @@ ENFORCE_SETTINGS=false
 FORCE_AGENTS=false
 UNINSTALL=false
 DRY_RUN=false
+PRINT_AUTO_CONF=false
 SYSTEM=false
 FLOOR_POLICY=balanced
 GIT_FLOOR=true
@@ -90,6 +96,7 @@ while [ $# -gt 0 ]; do
     --force-agents) FORCE_AGENTS=true ;;
     --uninstall) UNINSTALL=true ;;
     --dry-run) DRY_RUN=true ;;
+    --print-auto-conf) PRINT_AUTO_CONF=true ;;
     --system) SYSTEM=true ;;
     --policy)
         case "${2:-}" in strict | balanced | off) FLOOR_POLICY="$2" ;;
@@ -491,8 +498,9 @@ detect_auto_conf() {
         kept="$d"
         printf 'mount.ro=%s\n' "$(tilde "$d")"
     done < <(printf '%s\0' "${ro[@]}" | LC_ALL=C sort -z -u)
-    printf '\n# Toolchain homes: read-write, so downloads and build caches stay in the\n'
-    printf '# toolbox. Their program directories (bin) are read-only in every mode:\n'
+    printf '\n# Toolchain homes: read-only in the session (what is installed runs).\n'
+    printf '# setting.tool_homes=rw in config lets a session download and build into\n'
+    printf '# them; their program directories (bin) stay read-only in every mode:\n'
     printf '# install tools there yourself, outside the session.\n'
     for d in "${tools[@]}"; do printf 'mount.tool=%s\n' "$(tilde "$d")"; done
     if [ "${#rw[@]}" -gt 0 ]; then
@@ -593,6 +601,12 @@ link_to() {
     fi
     return 1
 }
+
+# --- print the detection (autoinstall.sh --diff) ---------------------------------------
+if [ "$PRINT_AUTO_CONF" = true ]; then
+    detect_auto_conf
+    exit 0
+fi
 
 # --- dry run -------------------------------------------------------------------------
 if [ "$DRY_RUN" = true ]; then

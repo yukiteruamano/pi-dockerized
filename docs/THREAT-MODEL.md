@@ -68,7 +68,7 @@ numbers; `T-5x` are Pi's own.
 | T-01 | Code that runs on the host through the project's Git metadata (`hooks/`, `config`: `core.fsmonitor`, `core.hooksPath`, `core.pager`, helpers, `!` aliases, `.gitmodules`) | mitigated: `.git` and `.gitmodules` are bound read-only (nested ones too); the guard refuses writes, links, downloads and unsafe `git config` keys in every mode; new metadata is reported when the session ends | `backstop/git-metadata`, `backstop/git-config`, `backstop/git-glob`, `backstop/protected-write`, `backstop/hard-link`; sandbox: "touch nested/.git/config"; policy: "cfg (hard link)" |
 | T-05 | Persistence into later Pi sessions: settings, extensions, packages, MCP servers, agents, skills, workflows, Pi itself | mitigated: the agent directory is a tmpfs with read-only binds (`settings.json`, `extensions/`, `npm/`, `AGENTS.md`, `mcp.json`), package and login commands are refused, writes to the project's `.pi/`, `.agents/` and `.rpiv/workflows/` are asked about (refused in strict) | `backstop/pi-self`, `backstop/agent-dir`, `ask/project-pi`; sandbox: "agent.rw cannot open settings.json"; settings: "a loosened trust is a violation" |
 | T-09 | Tools whose input is not a command line: local paths handed to MCP and extension tools, tools the policy does not model, a tool Pi adds later | mitigated for local paths (every path-shaped value is judged; outside the project it is asked about) · partial for the rest: what a server does with a query is not judged; strict asks about every unmodelled tool | `ask/tool-path-outside`, `ask/tool-git-metadata`, `backstop/too-many-paths`, `backstop/unknown-tool-scope`, `destructive/tool`; policy: "tools corpus covers" |
-| T-10 | Credential stores read through the shell or the read tools: `.env*`, keys, `auth.json`, `~/.ssh`, cloud and registry configs, keyrings, browser profiles, history, the web tools' keys; exporting keys; driving the agents | mitigated: refused by name in every spelling the guard decodes (quotes, escapes, globs, brace lists, links), and not mounted in the sandbox at all | `backstop/secret-path`, `backstop/read`, `backstop/secret-glob`, `backstop/npmrc`, `backstop/key-material`, `backstop/secret-store`, `backstop/agent-control`; sandbox: "test -e \"$HOME/.ssh\"" |
+| T-10 | Credential stores read through the shell or the read tools: `.env*`, keys, `auth.json`, `~/.ssh`, cloud and registry configs, keyrings, browser profiles, history, the web tools' keys; exporting keys; driving the agents | mitigated: refused by name in every spelling the guard decodes (quotes, escapes, globs, brace lists, links), and not mounted in the sandbox at all | `backstop/secret-path`, `backstop/read`, `backstop/secret-glob`, `backstop/npmrc`, `backstop/key-material`, `backstop/secret-store`, `backstop/credential-print`, `backstop/agent-control`; sandbox: "test -e \"$HOME/.ssh\"" |
 | T-11 | The guard fails open: a policy exception, corrupt pattern data, an input too long to judge in time, a question nobody can answer | mitigated: every failure refuses the call (`guard/error`), inputs over the cap are refused, the launcher runs the self-test before every session, a question without a dialog is a refusal | `guard/error`, `backstop/too-long`, `backstop/payload-too-long`; wiring: "strict without a dialog refuses what it would ask"; policy: "long input stays fast" |
 | T-15 | Guard tampering: the installed guard, its policy data, manifest or configuration edited or replaced | mitigated (system install): root-owned `/opt/pi-guard`, ownership of every file and parent checked, SHA-256 manifest, floors in `system.conf`; read-only in the sandbox · partial (user install): the files are the user's | sandbox: "a modified guard is refused", "an extra system file is refused", "install-system refuses a symlink" |
 | T-19 | Secrets read through the process environment | accepted: the guard refuses bare dumps and `/proc/*/environ`, the environment is rebuilt from nothing with only the named variables; an interpreter can always read its own environment | `backstop/env-dump`, `backstop/proc-environ` |
@@ -82,7 +82,7 @@ numbers; `T-5x` are Pi's own.
 | T-50 | A session the guard is not loaded in: an isolated subagent or any session created without extensions runs tools unjudged | mitigated: a process-wide hook judges every session of the Pi process; where it cannot be installed, starting a subagent is refused; a subagent's questions reach the user, labelled | `guard/subagents-unguarded`; wiring: "a session without extensions is judged", "a subagent with nobody to ask is refused", "without the process hook, starting a subagent is refused" |
 | T-51 | The guard is loaded but Pi no longer asks it (a Pi update, another extension, a changed hook) | detected: the end-to-end check starts the installed Pi through its SDK in the session's sandbox and sends canaries through the pre-tool hook; it runs with `--check` and whenever Pi, the guard, the settings or the packages changed | sandbox: "--check fails with a $bad Pi", "--check fails when it cannot run" |
 | T-52 | The settings of the installed Pi packages as a key store or a place for code: the web tools' API keys, workflow configuration that is TypeScript, a model or prompt setting changed by the session | mitigated: `~/.config` is hidden; a package directory is shown by name, read-only unless listed as `config.rw`; code and key directories are never writable; shell writes there are refused and the key file cannot be read by the model | `backstop/extension-settings`, `backstop/secret-path`; sandbox: "config.ro=rpiv-workflow is accepted" |
-| T-53 | The project's dotenv files: read by a program the session starts, or overwritten | mitigated: they read as empty in the session (`setting.dotenv=mask`), their values reach programs only through the environment the user chose; overwriting one is asked about | `destructive/dotenv-overwrite`; sandbox: "an unknown dotenv mode is refused" |
+| T-53 | The project's dotenv files: read by a program the session starts, or overwritten | mitigated: every one in the tree reads as empty in the session (`setting.dotenv=mask`: `.env*` and `*.env` names at any depth, and the project file a link of that name points at), their values reach programs only through the environment the user chose; overwriting one is asked about; one made during the session is not masked, the guard refuses to read it by name | `destructive/dotenv-overwrite`; sandbox: "an unknown dotenv mode is refused" |
 | T-54 | The wrong home: a toolbox with its own `$HOME` (or the default one) mistaken for the host's, so the session writes into the host home or a protected place is mounted | mitigated: the session's home is `$HOME`, the passwd home is hidden when it differs, the session's passwd entry names the sandbox home, protected places are judged against both | sandbox: "of the home stays protected when HOME is the passwd home" |
 | T-55 | No record of what was stopped, or a record the session rewrites | mitigated for the model (every refusal and every answered question is a line in `~/.local/state/pi-guard/audit.jsonl`; tool calls naming it are refused) · accepted: a process the session starts can write there | wiring: "audit entry has tool/rule/ts", "the start says whether every session is covered"; sandbox: "--audit refuses an unknown option" |
 | T-57 | Pi settings that run commands or load code (`shellPath`, `shellCommandPrefix`, a local package path), or that loosen project trust | mitigated: checked before every launch, repaired only by the installer | settings: "a changed tool list is a violation"; sandbox: "a missing settings.json refuses the launch" |
@@ -110,24 +110,39 @@ numbers; `T-5x` are Pi's own.
 - **Shared network.** With `setting.network=host` the session shares the
   host's network namespace: localhost services and abstract sockets stay
   reachable. `setting.network=none` closes it, without model access.
-- **Shared caches and toolchain homes.** `~/.cache` and the `mount.tool`
-  directories are writable so downloads and builds persist: a session can
-  leave an artifact a later build of the user's picks up, and a toolchain
-  or package it installs there (a rustup toolchain, a `uv tool`) is what
-  runs outside afterwards. Read-only in every mode: the home's `bin/`, its
-  directories on `PATH`, what a shell sources from it (`env`, `nvm.sh`)
-  and the tool's own configuration (`config.toml`). Hand a session only the
-  toolchain homes it needs to write; `mount.ro` shows one without that.
+- **Shared caches and toolchain homes.** With `setting.cache=persist` (the
+  default under `balanced` and `off`) `~/.cache` and `~/.npm` are the
+  toolbox's and writable so downloads and builds persist: a session can
+  leave an artifact a later build of the user's picks up. Under `strict`
+  (or `setting.cache=session`) each session gets empty ones on disk,
+  deleted when it ends (by the next start when the launcher was killed). The `mount.tool` directories are read-only
+  by default in every policy mode: what is installed runs, a dependency
+  that is not downloaded yet is fetched outside the session. With
+  `setting.tool_homes=rw` (or a `mount.rw=` of one directory in them) the
+  same risk extends to them, and a toolchain or package a session installs
+  there (a rustup toolchain, a `uv tool`) is what runs outside afterwards.
+  Read-only whatever the setting: the home's `bin/`, its directories on
+  `PATH`, what a shell sources from it (`env`, `nvm.sh`) and the tool's own
+  configuration (`config.toml`). Open only the toolchain homes, or the one
+  cache directory, a session needs to write.
+- **A credential a client prints on request.** `backstop/credential-print`
+  refuses the commands that print a stored token (`gh auth token`, `gcloud
+  auth print-access-token`); a program the session writes can still ask the
+  same client, or read a variable it was passed (T-19, T-40). Pass a session
+  the narrowest token that does the work.
 - **The project's `.env` as environment** (`setting.dotenv=env`, opt-in):
   the repository's file sets variables of the session. Names that steer the
   sandbox, the runtime or where the agent and its tools connect (provider
   endpoints, proxies, certificate stores, Git and toolchain homes) are left
   out and listed; any other name is the repository's to set, and what you
   pass yourself (`env.pass`, the env file) wins over it.
-- **Dotenv files the mask does not reach.** Masking covers the dotenv files
-  found when the session starts (6 levels, 256 files, dependency
-  directories left out): one created later, or deeper, is refused by the
-  guard's own rule but readable by a program the session starts.
+- **Dotenv files the mask does not reach.** Masking covers every dotenv
+  file found when the session starts (`.env*` and `*.env` names, the whole
+  tree, the project file a link of that name points at; dependency
+  directories such as `node_modules` left out): one created during the
+  session, inside a dependency directory or reached through a link that
+  leaves the project is refused by the guard's own rule but readable by a
+  program the session starts.
 - **Writable settings of some packages.** The `config.rw` directories
   (plain preferences: a model name, a locale) are changed by the package's
   own command inside the session; a session can therefore change them

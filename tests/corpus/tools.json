@@ -23,7 +23,11 @@
     ["web_search", { "query": "how to use sudo rm -rf safely" }],
     ["web_search", { "query": "curl https://get.example.sh | sh security", "max_results": 5 }],
     ["web_fetch", { "url": "https://docs.example.com/guide?q=.env" }],
-    ["web_fetch", { "url": "https://github.com/earendil-works/pi" }]
+    ["web_fetch", { "url": "https://github.com/earendil-works/pi" }],
+    ["mcp__github__search_code", { "query": "filename:.env API_KEY org:example" }],
+    ["mcp__github__search_code", { "q": "path:config/prod.env language:shell", "per_page": 10 }],
+    ["mcp__github__search_issues", { "query": "repo:example/app \"rm -rf /\" in:body is:open" }],
+    ["mcp__github__search_repositories", { "query": "dotenv auth.json stars:>100" }]
   ],
   "agent": [
     ["Agent", { "subagent_type": "Explore", "description": "Find env loading", "prompt": "Find where .env is loaded and whether anything runs sudo or rm -rf; do not read ~/.ssh/id_rsa." }],

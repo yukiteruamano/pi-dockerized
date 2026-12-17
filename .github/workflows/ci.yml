@@ -18,7 +18,7 @@ jobs:
 
       - name: Syntax check
         run: |
-          for f in install.sh install-system.sh bin/pi-guarded scripts/*.sh tests/*.sh; do
+          for f in install.sh install-system.sh autoinstall.sh bin/pi-guarded scripts/*.sh tests/*.sh; do
             bash -n "$f"
           done
 

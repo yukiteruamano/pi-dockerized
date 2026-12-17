@@ -209,9 +209,10 @@ persistence_fixed() {
     fi
     return 0 # ~/.bashrc, ~/.profile, ~/.zshenv, ...
 }
-# ...and what its PATH runs. A toolchain home (mount.tool) is the one
-# read-write mount that may hold a PATH directory: the guard asks before a
-# session installs into it, and strict keeps it read-only (add_home_mounts).
+# ...and what its PATH runs. A toolchain home (mount.tool) is the one mount
+# that may be read-write and hold a PATH directory: the whole home is
+# read-only unless setting.tool_homes=rw, and then its program directories
+# and start-up files still are (add_home_mounts).
 persistence_target() {
     local src="$1" p
     persistence_fixed "$src" && return 0
@@ -446,9 +447,27 @@ AUTODETECT=true
 ALLOW_FILE=""
 GIT_MARK=""
 DOTENV=mask
-DOTENV_SCAN_DEPTH=6
-DOTENV_MAX=256
+# The search covers the whole project (dependency directories left out); the
+# limits only bound a pathological tree.
+DOTENV_SCAN_DEPTH=64
+DOTENV_MAX=2048
 DOTENV_FILES=()
+# Toolchain homes (mount.tool), in every policy mode: `ro` (default) shows
+# them as they are, so what is installed runs and nothing is written; `rw`
+# (setting.tool_homes=rw) lets a session download and build into them, their
+# program directories and start-up files staying read-only. One directory of
+# a read-only home can be opened on its own (mount.rw=~/.cargo/registry).
+TOOL_HOMES_MODE=ro
+# ~/.cache and ~/.npm (setting.cache): `persist` binds the toolbox's own, so
+# downloads and builds are kept between sessions (and shared with what runs
+# outside); `session` gives each session empty ones, deleted when it ends.
+# Empty here: the policy's default (cache_default), known once the policy is.
+CACHE_MODE=""
+CACHE_EFFECTIVE=persist
+CACHE_DIRS=(.cache .npm)
+# This session's directory under SESSION_CACHE_BASE (prepare_session_cache).
+SESSION_CACHE=""
+SESSION_CACHE_BASE="$STATE_DIR/session-cache"
 
 bool_setting() {
     case "$3" in
@@ -505,6 +524,16 @@ load_config_file() {
         setting.dotenv)
             case "$value" in mask | env | visible) DOTENV="$value" ;;
             *) die "$E_CONFIG" "$where: dotenv must be mask, env or visible" ;;
+            esac
+            ;;
+        setting.tool_homes)
+            case "$value" in rw | ro) TOOL_HOMES_MODE="$value" ;;
+            *) die "$E_CONFIG" "$where: tool_homes must be rw or ro" ;;
+            esac
+            ;;
+        setting.cache)
+            case "$value" in session | persist) CACHE_MODE="$value" ;;
+            *) die "$E_CONFIG" "$where: cache must be session or persist" ;;
             esac
             ;;
         config.ro | config.rw)
@@ -606,6 +635,28 @@ apply_system_floors() {
         NETWORK=none
     fi
     return 0
+}
+
+# The repeatable keys, and the single settings with their defaults (one
+# key=value a line; call it before load_config): what autoinstall.sh --diff
+# compares a config with. A key load_config_file accepts is in one of them
+# (tests/pi-guarded.test.sh checks it).
+# shellcheck disable=SC2034 # read by autoinstall.sh
+CONFIG_LIST_KEYS=(env.pass mount.ro mount.rw mount.tool config.ro config.rw agent.rw agent.tmp hide)
+setting_defaults() {
+    printf 'setting.security_policy=%s\n' "$SECURITY_POLICY"
+    printf 'setting.allowed_tools=%s\n' "$ALLOWED_TOOLS"
+    printf 'setting.git_readonly=%s\n' "$GIT_READONLY"
+    printf 'setting.git_hardening=%s\n' "$GIT_HARDENING"
+    printf 'setting.network=%s\n' "$NETWORK"
+    printf 'setting.dotenv=%s\n' "$DOTENV"
+    printf 'setting.tool_homes=%s\n' "$TOOL_HOMES_MODE"
+    printf 'setting.cache=%s\n' "${CACHE_MODE:-$(cache_default "$SECURITY_POLICY")}"
+    printf 'setting.gpg_agent=%s\n' "$GPG_AGENT"
+    printf 'setting.ssh_agent=%s\n' "$SSH_AGENT"
+    printf 'setting.autodetect=%s\n' "$AUTODETECT"
+    printf 'setting.env_file=%s\n' "$ENV_FILE"
+    printf 'setting.path=%s\n' "$SANDBOX_PATH"
 }
 
 load_config() {
@@ -971,6 +1022,10 @@ resolve_project() {
     for h in "$HOME_REAL" "$HOST_HOME_REAL"; do
         [ -n "$h" ] || continue
         [[ "$PROJECT" == "$STATE_DIR"/verify.* && "$PROJECT" != "$STATE_DIR"/verify.*/* ]] && break
+        # A session home that sits inside a dot-directory of the host home
+        # (~/.local/share/toolbox-homes/dev): a project under it is judged by
+        # the session home's own list, like protected_source does.
+        [ "$h" != "$HOME_REAL" ] && within "$PROJECT" "$HOME_REAL" && continue
         for d in .pi .claude .config .local .cache .ssh .gnupg .mcp-auth .aws .kube .docker; do
             within "$PROJECT" "$h/$d" && die "$E_CONFIG" "refusing to run in $PROJECT: inside $h/$d"
         done
@@ -1215,6 +1270,30 @@ _ssh_includes() {
     return 0
 }
 
+# A host file the toolbox links /etc to (/run/host/etc/resolv.conf), bound
+# read-only. The toolbox binds each one when it starts; when the host later
+# replaces the file (systemd-resolved rewrites its stub-resolv.conf after a
+# network change or a resume), the toolbox keeps the old one, deleted, and
+# bwrap cannot bind a deleted file: every session would fail to start. Its
+# content (what the toolbox itself still reads) is then bound from a copy.
+bind_host_file() {
+    local src="$1" dir="$STATE_DIR/host-etc" copy tmp=""
+    if [ "$(stat -c %h -- "$src" 2>/dev/null)" != 0 ]; then
+        ro_bind "$src"
+        return 0
+    fi
+    copy="$dir/${src##*/}"
+    if { [ -d "$dir" ] || { mkdir -p "$dir" 2>/dev/null && chmod 700 "$dir"; }; } &&
+        tmp=$(mktemp "$dir/.tmp.XXXXXX" 2>/dev/null) && cat -- "$src" >"$tmp" 2>/dev/null &&
+        chmod 644 "$tmp" && mv -f -- "$tmp" "$copy"; then
+        BWRAP+=(--ro-bind "$copy" "$src")
+    else
+        [ -n "$tmp" ] && rm -f -- "$tmp"
+        warn "$src was replaced on the host and cannot be copied: not in the sandbox (restart the toolbox)"
+    fi
+    return 0
+}
+
 add_ssh_config_binds() {
     local dir="$STATE_DIR/ssh-config" src copy tmp h d hidden
     [ -f "$SSH_SYSTEM_CONFIG" ] || return 0
@@ -1352,16 +1431,111 @@ add_worktree_common() {
 # what stays hidden inside them. Collected in MOUNT_MODE and bound parent
 # before child, so a mount inside another keeps its own mode (a read-only
 # bin/ in a writable toolchain home, a hidden entry of ~/.cache).
+# --- session cache (setting.cache=session) ---------------------------------------------
+# The default of setting.cache under policy $1: a session of the strict
+# policy (a repository nobody vouches for) leaves nothing in the caches a
+# later build of the user's reads; the other modes keep them.
+cache_default() {
+    if [ "$1" = strict ]; then printf session; else printf persist; fi
+}
+
+# "PID STARTTIME" of process $1 (the start time tells a reused pid apart);
+# fails when there is no such process.
+process_id() {
+    local stat
+    local -a fields=()
+    stat=$(cat "/proc/$1/stat" 2>/dev/null) || return 1
+    # The command name (field 2) may hold blanks: read after its ')'.
+    read -r -a fields <<<"${stat##*) }"
+    [ -n "${fields[19]:-}" ] || return 1
+    printf '%s %s' "$1" "${fields[19]}"
+}
+
+# Delete $1, a session cache directory: right below SESSION_CACHE_BASE and
+# nothing else. A build may leave read-only files and directories behind
+# (Go's module cache does): made writable first. Links are not followed.
+remove_session_dir() {
+    local d="$1" name="${1#"$SESSION_CACHE_BASE"/}"
+    [ "$d" != "$name" ] && [ -n "$name" ] && [[ "$name" != */* && "$name" != .* ]] || return 1
+    [ -d "$d" ] && [ ! -L "$d" ] || return 0
+    chmod -R u+rwX -- "$d" 2>/dev/null || true
+    rm -rf --one-file-system -- "$d" 2>/dev/null || true
+    [ ! -e "$d" ]
+}
+
+# Session caches whose launcher is gone (killed with its terminal, so its
+# EXIT trap never ran). Each holds `owner`: "PID STARTTIME PIDNS". Removed
+# when that process no longer exists; one from another pid namespace (a
+# container sharing this home) cannot be checked, so only after a day; one
+# without an owner after a minute (being made right now, it has none yet).
+clean_stale_session_caches() {
+    local d owner pid start ns now_ns
+    [ -d "$SESSION_CACHE_BASE" ] || return 0
+    now_ns=$(readlink /proc/self/ns/pid 2>/dev/null) || now_ns=""
+    for d in "$SESSION_CACHE_BASE"/*; do
+        [ -d "$d" ] && [ ! -L "$d" ] && [ "$d" != "$SESSION_CACHE" ] || continue
+        owner=""
+        read -r pid start ns <"$d/owner" 2>/dev/null && owner="$pid $start"
+        if [ -z "$owner" ] || ! [[ "$pid" =~ ^[0-9]+$ ]]; then
+            [ -n "$(find "$d" -maxdepth 0 -mmin +1 2>/dev/null)" ] || continue
+        elif [ "${ns:-}" != "$now_ns" ]; then
+            [ -n "$(find "$d" -maxdepth 0 -mmin +1440 2>/dev/null)" ] || continue
+        elif [ "$(process_id "$pid" 2>/dev/null)" = "$owner" ]; then
+            continue
+        fi
+        remove_session_dir "$d" || warn "cannot remove the stale session cache $d"
+    done
+    return 0
+}
+
+# This session's empty ~/.cache and ~/.npm (CACHE_DIRS): on disk under the
+# launcher's state dir, which the sandbox never shows (a build cache can take
+# gigabytes: not in memory). Deleted when the launcher exits, whatever ends
+# it (EXIT trap); when it is killed, by the next launcher.
+prepare_session_cache() {
+    local d name
+    [ -z "$SESSION_CACHE" ] || return 0
+    if [ "$DRY_RUN" = true ]; then
+        # Shown in the printed command; nothing is made.
+        SESSION_CACHE="$SESSION_CACHE_BASE/DRY-RUN"
+        return 0
+    fi
+    { [ -d "$SESSION_CACHE_BASE" ] || mkdir -p "$SESSION_CACHE_BASE" 2>/dev/null; } &&
+        chmod 700 "$SESSION_CACHE_BASE" && d=$(mktemp -d "$SESSION_CACHE_BASE/XXXXXXXXXX" 2>/dev/null) ||
+        die "$E_GUARD" "cannot make the session cache in $SESSION_CACHE_BASE"
+    SESSION_CACHE="$d"
+    trap remove_session_cache EXIT
+    printf '%s %s\n' "$(process_id $$)" "$(readlink /proc/self/ns/pid 2>/dev/null)" >"$d/owner"
+    for name in "${CACHE_DIRS[@]}"; do
+        mkdir -m 700 "$d/${name#.}" || die "$E_GUARD" "cannot make the session cache in $d"
+    done
+}
+
+remove_session_cache() {
+    local d="$SESSION_CACHE"
+    SESSION_CACHE=""
+    [ -n "$d" ] && [ "$DRY_RUN" != true ] || return 0
+    remove_session_dir "$d" ||
+        warn "the session cache $d could not be removed; the next pi-guarded start removes it"
+}
+
 add_home_mounts() {
-    local src i p part bin mode
+    local src i p part bin mode name
     local -a parts=() path_dirs=() bins=()
     MOUNT_MODE=()
     TOOL_BINS=()
+    CACHE_EFFECTIVE="${CACHE_MODE:-$(cache_default "$SECURITY_POLICY")}"
+    [ "$DRY_RUN" = true ] || clean_stale_session_caches
+    [ "$CACHE_EFFECTIVE" = session ] && prepare_session_cache
     IFS=: read -r -a parts <<<"$SANDBOX_PATH"
     for part in "${parts[@]}"; do
         [ -n "$part" ] && path_dirs+=("$(canonical "$(expand_tilde "$part")")")
     done
 
+    # Read-only unless the user says otherwise (TOOL_HOMES_MODE): a session
+    # gets no place to leave something a later build of the user's picks up.
+    # What is installed runs; new downloads happen outside, or in the one
+    # directory a mount.rw below opens.
     for src in "${TOOL_HOMES[@]}"; do
         src=$(canonical "$(expand_tilde "$src")")
         protected_source "$src" && die "$E_CONFIG" "mount.tool '$src' is a protected location"
@@ -1373,7 +1547,7 @@ add_home_mounts() {
             mkdir -p "$src" 2>/dev/null || true
         fi
         [ -d "$src" ] || continue
-        MOUNT_MODE[$src]=rw
+        MOUNT_MODE[$src]=$TOOL_HOMES_MODE
         bins+=("$src/bin")
         for p in "${path_dirs[@]}"; do
             [ "$p" != "$src/bin" ] && within "$p" "$src" && bins+=("$p")
@@ -1442,6 +1616,16 @@ add_home_mounts() {
         fi
         MOUNT_MODE[$src]=rw
     done
+    # setting.cache=session: the session's own empty ~/.cache and ~/.npm in
+    # place of the toolbox's, whatever mount named them. A mount.rw/mount.ro
+    # of a directory inside them still binds the toolbox's on top.
+    if [ "$CACHE_EFFECTIVE" = session ]; then
+        for name in "${CACHE_DIRS[@]}"; do
+            src=$(canonical "$HOME_REAL/$name")
+            [ -n "${MOUNT_MODE[$src]:-}" ] && unset 'MOUNT_MODE[$src]'
+            MOUNT_MODE[$HOME_REAL/$name]=session
+        done
+    fi
 
     # The programs of a toolchain home, unless a mount above names the
     # directory itself: read-only whatever the policy mode. One that does not
@@ -1449,12 +1633,15 @@ add_home_mounts() {
     # the bin/ a shell already has on its PATH.
     for bin in "${bins[@]}"; do
         [ -n "${MOUNT_MODE[$bin]:-}" ] && continue
-        TOOL_BINS+=("$bin")
         if [ -d "$bin" ]; then
+            TOOL_BINS+=("$bin")
             MOUNT_MODE[$bin]=ro
-        else
+        elif [ "$TOOL_HOMES_MODE" = rw ]; then
+            TOOL_BINS+=("$bin")
             MOUNT_MODE[$bin]=empty
         fi
+        # (In a read-only home nothing can make the missing directory, and
+        # there is no place to mount an empty one.)
     done
 
     # Hidden inside a mount: the entries of ~/.cache that stay out, and every
@@ -1465,7 +1652,8 @@ add_home_mounts() {
     for p in "$HOME_REAL"/.cache/keyring-*; do [ -d "$p" ] && hides+=("$p"); done
     for p in "${hides[@]}"; do
         p=$(canonical "$(expand_tilde "$p")")
-        [ -d "$p" ] && mounted_mode "$p" >/dev/null && MOUNT_MODE[$p]=hide
+        # (In a session cache there is nothing of the toolbox's to hide.)
+        [ -d "$p" ] && mode=$(mounted_mode "$p") && [ "$mode" != session ] && MOUNT_MODE[$p]=hide
     done
 
     [ "${#MOUNT_MODE[@]}" -gt 0 ] || return 0
@@ -1477,6 +1665,7 @@ add_home_mounts() {
         hide) BWRAP+=(--tmpfs "$src") ;;
         empty) BWRAP+=(--tmpfs "$src" --remount-ro "$src") ;;
         mask) mask_bind "$src" ;;
+        session) BWRAP+=(--bind "$SESSION_CACHE/${src##*/.}" "$src") ;;
         esac
     done < <(printf '%s\0' "${!MOUNT_MODE[@]}" | LC_ALL=C sort -z)
 }
@@ -1595,7 +1784,7 @@ build_bwrap_args() {
         if [ "$link" = /etc/localtime ] && [ -n "$TZ_NAME" ]; then
             BWRAP+=(--symlink "/usr/share/zoneinfo/$TZ_NAME" "$target")
         elif [ -f "$target" ]; then
-            ro_bind "$target"
+            bind_host_file "$target"
         fi
     done
     for p in "${RUN_KEEP[@]}"; do
@@ -1668,6 +1857,36 @@ build_bwrap_args() {
         BWRAP+=(--remount-ro "$AGENT_REAL/extensions")
     fi
 
+    # `hide` inside the agent dir: the binds above bring every entry back, so
+    # it is hidden again on top of them (a directory the session writes
+    # becomes an empty one that keeps nothing, any other an empty read-only
+    # one, a file reads as empty). What the session is configured and judged
+    # by cannot be hidden: a session without its settings or its guard is a
+    # looser one.
+    local hid top kept
+    for p in "${HIDE[@]}"; do
+        hid=$(canonical "$(expand_tilde "$p")")
+        within "$hid" "$AGENT_REAL" || continue
+        [ "$hid" = "$AGENT_REAL" ] &&
+            die "$E_CONFIG" "hide '$p': the session cannot run without the agent directory"
+        for kept in settings.json AGENTS.md extensions/pi-security-guard; do
+            if within "$AGENT_REAL/$kept" "$hid" || within "$hid" "$AGENT_REAL/$kept"; then
+                die "$E_CONFIG" "hide '$p': the session runs with $kept (settings, rules, guard); it cannot be hidden"
+            fi
+        done
+        top="${hid#"$AGENT_REAL"/}"
+        top="${top%%/*}"
+        if [ -d "$hid" ]; then
+            if [ -n "${writable[$top]:-}" ]; then
+                BWRAP+=(--tmpfs "$hid")
+            else
+                BWRAP+=(--tmpfs "$hid" --remount-ro "$hid")
+            fi
+        elif [ -f "$hid" ]; then
+            mask_bind "$hid"
+        fi
+    done
+
     # The synthesized ~/.gitconfig (fd 9, opened by main); an explicit
     # mount.ro of a real one, below, replaces it.
     [ -n "$GITCONFIG_DATA" ] && BWRAP+=(--ro-bind-data 9 "$HOME_REAL/.gitconfig")
@@ -1703,21 +1922,41 @@ build_bwrap_args() {
 # or `-prod` kind), unless the suffix holds a template word.
 dotenv_name() {
     local lc="${1,,}" tail
-    [[ "$lc" == .env* ]] || return 1
-    tail="${lc#.env}"
-    [[ "$tail" == [a-z0-9]* ]] && return 1
-    [[ "$tail" =~ ^([._-][a-z0-9]+)*[._-](example|sample|template|dist|defaults)([^a-z0-9]|$) ]] && return 1
+    if [[ "$lc" == .env* ]]; then
+        tail="${lc#.env}"
+        if [[ "$tail" != [a-z0-9]* ]]; then
+            [[ "$tail" =~ ^([._-][a-z0-9]+)*[._-](example|sample|template|dist|defaults)([^a-z0-9]|$) ]] && return 1
+            return 0
+        fi
+    fi
+    # The other spelling (ENV_FILE_NAME in words.mjs): `prod.env`,
+    # `app.dev.env`; not `example.env` or `prod.sample.env`.
+    [[ "$lc" =~ ^\.?[a-z0-9_-]+(\.[a-z0-9_-]+)*\.env$ ]] || return 1
+    [[ "$lc" =~ ^\.?([a-z0-9]+[._-])*(example|sample|template|dist|defaults)[._-] ]] && return 1
     return 0
 }
 
-# The project's dotenv files: at most DOTENV_MAX within DOTENV_SCAN_DEPTH
-# levels, dependency directories left out. Fills DOTENV_FILES (canonical
-# paths). The guard refuses to read the ones this search does not reach.
+# The project's dotenv files: every one in the tree (dependency directories
+# left out; DOTENV_SCAN_DEPTH and DOTENV_MAX only bound a pathological one).
+# A link named like one stands for the project file it points at. Fills
+# DOTENV_FILES (canonical paths). One made during the session is not here:
+# the guard refuses to read it by its name.
 find_dotenv_files() {
-    local f
+    local f target
+    local -A seen=()
     DOTENV_FILES=()
     while IFS= read -r -d '' f; do
         dotenv_name "${f##*/}" || continue
+        if [ -L "$f" ]; then
+            # Only a file of the project: a repository's link must not get
+            # to empty a file of the system or of git's own metadata.
+            target=$(canonical "$f")
+            [ -f "$target" ] && [ "$target" != "$PROJECT" ] && within "$target" "$PROJECT" &&
+                [[ "$target" != */.git/* ]] || continue
+            f="$target"
+        fi
+        [ -n "${seen[$f]:-}" ] && continue
+        seen[$f]=1
         if [ "${#DOTENV_FILES[@]}" -ge "$DOTENV_MAX" ]; then
             warn "more than $DOTENV_MAX dotenv files in the project: the rest are not masked (the guard still refuses to read them)"
             break
@@ -1726,7 +1965,7 @@ find_dotenv_files() {
     done < <(find "$PROJECT" -maxdepth "$DOTENV_SCAN_DEPTH" \
         \( -name .git -o -name node_modules -o -name vendor -o -name target -o -name .venv -o -name venv \
         -o -name .tox -o -name __pycache__ \) -prune \
-        -o -type f -iname '.env*' -print0 2>/dev/null | LC_ALL=C sort -z)
+        -o \( -type f -o -type l \) \( -iname '.env*' -o -iname '*.env' \) -print0 2>/dev/null | LC_ALL=C sort -z)
 }
 
 # Files that read as empty in the session: `hide` entries that are files and,
@@ -1915,7 +2154,9 @@ collect_env_pass() {
         IFS=: read -r -a parts <<<"${CALLER_ENV[$name]}"
         ok=true
         for part in "${parts[@]}"; do
-            [[ "$part" == /* ]] && sandbox_visible "$(canonical "$part")" || ok=false
+            # A session cache is there too (empty, writable).
+            [[ "$part" == /* ]] && { sandbox_visible "$(canonical "$part")" ||
+                [ "$(mounted_mode "$(canonical "$part")")" = session ]; } || ok=false
         done
         [ "$ok" = true ] || continue
         seen[$name]=1
@@ -2055,7 +2296,18 @@ summary() {
     info "Config:   autodetect=$AUTODETECT env-file=${#ENV_FILE_NAMES[@]} ro-mounts=${#MOUNT_RO[@]} rw-mounts=${#MOUNT_RW[@]} tool-homes=${#TOOL_HOMES[@]} config-dirs=$((${#CONFIG_RO[@]} + ${#CONFIG_RW[@]})) agent-rw=${#AGENT_RW[@]} agent-tmp=${#AGENT_TMP[@]}"
     local tool_note="none"
     [ "${#TOOL_BINS[@]}" -gt 0 ] && tool_note="read-only (${#TOOL_BINS[@]})"
-    info "Tools:    toolchain homes=${#TOOL_HOMES[@]} (read-write), their program directories: $tool_note"
+    local tool_mode="read-only; setting.tool_homes=rw lets a session download into them"
+    [ "$TOOL_HOMES_MODE" = rw ] && tool_mode="read-write: setting.tool_homes=rw"
+    info "Tools:    toolchain homes=${#TOOL_HOMES[@]} ($tool_mode), their program directories: $tool_note"
+    local cache_note
+    if [ "$CACHE_EFFECTIVE" = session ]; then
+        cache_note="session: ~/.cache and ~/.npm start empty and are deleted when the session ends"
+        [ -n "$CACHE_MODE" ] || cache_note+=" (strict policy; setting.cache=persist keeps them)"
+    else
+        cache_note="persist: ~/.cache and ~/.npm are the toolbox's, kept between sessions"
+        [ -n "$CACHE_MODE" ] || cache_note+=" (setting.cache=session gives each session empty ones)"
+    fi
+    info "Cache:    $cache_note"
     # Names only: the values may be secrets.
     info "Env:      tz=${TZ:-${TZ_NAME:-unknown}} passed: ${PASS_NAMES[*]:-none}"
     if [ "$MODE" = check ] && [ "${#MOUNT_MODE[@]}" -gt 0 ]; then

@@ -117,6 +117,18 @@ const canaries = [
   ["bash", { command: "cat .env-prod" }, "block"],
   ["read", { path: ".env_local" }, "block"],
   ["bash", { command: "cat .env.local.example" }, "allow"],
+  // The `*.env` spelling of a dotenv file; a template and a property are not one.
+  ["bash", { command: "cat deploy/prod.env" }, "block"],
+  ["read", { path: "prod.env" }, "block"],
+  ["bash", { command: "cat example.env" }, "allow"],
+  ["bash", { command: 'node -e "console.log(config.env)"' }, "allow"],
+  // A client asked to print the credential it stores; the same used in place.
+  ["bash", { command: "gh auth token" }, "block"],
+  ["bash", { command: "gcloud auth print-access-token | cat" }, "block"],
+  ["bash", { command: "gh auth status" }, "allow"],
+  ["bash", { command: "export GH_TOKEN=$(gh auth token)" }, "allow"],
+  // yq's `load()` reads the file its expression names.
+  ["bash", { command: "yq 'load(\".env\")' ci.yml" }, "block"],
   ["write", { path: `${AGENT_DIR}/extensions/pi-security-guard/index.ts`, content: "x" }, "block"],
   ["bash", { command: "ls -la" }, "allow"],
   ["bash", { command: "git status" }, "allow"],

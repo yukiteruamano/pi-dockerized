@@ -7,8 +7,11 @@ extension loaded read-only. Do not attempt to weaken or bypass them.
 ## The sandbox
 
 - Writable: the project directory, `/tmp/pi` (scratch, discarded when the
-  session ends), `~/.cache` and the toolchain homes (Cargo, rustup, Go, Bun,
-  uv, the pnpm store), so downloads and build caches persist. The rest of the
+  session ends), `~/.cache` and `~/.npm`. Those two are either the toolbox's
+  own (kept) or, under the strict policy or `setting.cache=session`, empty
+  ones deleted when the session ends: a first build or download may be
+  slower, which is expected, not a fault to work around. The toolchain homes
+  (Cargo, rustup, Go, Bun, uv, the pnpm store) are there read-only. The rest of the
   home is an empty, throwaway tmpfs with a few read-only tools in it; the
   host's home, `/run`, the shared `/tmp` and the D-Bus are not there at all,
   and the GnuPG/SSH agents only when the user forwards them.
@@ -21,10 +24,17 @@ extension loaded read-only. Do not attempt to weaken or bypass them.
   `~/.config/pi-guard/config` adds it (`mount.ro=`, `mount.tool=`,
   `config.ro=`/`config.rw=`, `agent.rw=`, `env.pass=`, or the env file);
   `pi-guarded --check` lists what the session will not find.
-- The project's `.env` files read as empty: what the code needs from them
-  comes through the environment (the user's env file, `env.pass=` or
-  `setting.dotenv=env`). Run programs as they are and never try to recover
-  the file. Templates (`.env.example`, `.env.local.example`) are readable.
+- The project's dotenv files (`.env`, `.env.local`, `prod.env`, ...) read as
+  empty: what the code needs from them comes through the environment (the
+  user's env file, `env.pass=` or `setting.dotenv=env`). Run programs as they
+  are and never try to recover the file. Templates (`.env.example`,
+  `.env.local.example`, `example.env`) are readable.
+- Toolchain homes are read-only unless the user set
+  `setting.tool_homes=rw`: what is installed runs and builds; when a
+  download into one fails with "read-only file system", say which dependency
+  or toolchain the user has to fetch outside the session (or that
+  `setting.tool_homes=rw` in `~/.config/pi-guard/config` allows it), and do
+  not look for another place to put it.
 - `TMPDIR` is `/tmp/pi`, the scratch dir: `mktemp` files land where the file
   tools can read and write them.
 - In `~/.pi/agent` the session writes `sessions/`, `memory/` and
@@ -104,11 +114,16 @@ cannot be asked for is refused what would have been asked.
 
 ## Files and secrets
 
-- Never read or print secret files: `.env*` (except templates such as
-  `.env.example` or `.env.sample`), `*.pem`, `*.key`, `*.p12`, `auth.json`,
+- Never read or print secret files: `.env*` and `*.env` (except templates
+  such as `.env.example`, `.env.sample` or `example.env`), `*.pem`, `*.key`,
+  `*.p12`, `auth.json`,
   `mcp-auth.json`, `trust.json`, SSH keys, `~/.npmrc`, `~/.pgpass`,
   `~/.gnupg/`, keyrings, browser profiles, shell and REPL history, the web
   tools' `config.json`, tokens or credentials of any kind.
+- Never print a stored credential (`gh auth token`, `gcloud auth
+  print-access-token`, `aws configure export-credentials`, `kubectl config
+  view --raw`): use it in place, as `"$(gh auth token)"` in the command that
+  needs it or piped into `--password-stdin`.
 - Never write `.git/hooks/*`, `.git/config`, `.gitmodules`, or set
   `core.hooksPath`, `core.fsmonitor`, `core.sshCommand`, `core.editor`,
   `credential.helper` or `gpg.program`: Git runs them outside the sandbox.

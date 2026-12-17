@@ -45,7 +45,8 @@ import {
   inputStrings,
   redact,
 } from "../extensions/pi-security-guard/policy.mjs";
-import { TOOL_MODELS } from "../extensions/pi-security-guard/tools.mjs";
+import { TOOL_MODELS, TOOL_PATTERNS, toolModel } from "../extensions/pi-security-guard/tools.mjs";
+import { envFileWord } from "../extensions/pi-security-guard/words.mjs";
 import { auditRedact } from "../extensions/pi-security-guard/audit.mjs";
 import {
   AGENT_DIR_RE,
@@ -55,6 +56,7 @@ import {
   DENY_SECRET_PATH,
   blankDataWords,
   blankGitMessages,
+  credentialPrint,
   gitConfigWrite,
   gitDestructive,
   globTargetsGit,
@@ -1983,6 +1985,76 @@ check("AGENT_DIR_RE: out of a package dir", AGENT_DIR_RE.test("cat ~/.pi/agent/g
       over,
     );
   }
+  // gh's title and body are text for GitHub; a file option is not.
+  check(
+    "blankGitMessages: blanks gh's title and body",
+    blankGitMessages("gh pr create --title 'drop .env' --body 'see config/.env'") === "gh pr create --title '' --body ''",
+    blankGitMessages("gh pr create --title 'drop .env' --body 'see config/.env'"),
+  );
+  for (const kept of [
+    "gh pr create --body-file '.env'",
+    "gh api repos/o/r/issues -f body='.env'",
+    "sort '; gh pr create' --body '.env'",
+    'gh issue comment 1 --body "$(cat .env)"',
+    "glab mr create --title '.env'",
+  ]) {
+    check(`blankGitMessages: leaves ${kept}`, blankGitMessages(kept) === kept, blankGitMessages(kept));
+  }
+  // yq reads its first word as a file when one of that name exists: the
+  // filter is blanked only where the caller says none does.
+  {
+    const none = () => false;
+    const all = () => true;
+    check("blankDataWords: a yq filter with no file of that name", blankDataWords("yq '.env' ci.yml", none) === "yq _ ci.yml", blankDataWords("yq '.env' ci.yml", none));
+    check("blankDataWords: a yq filter named like a file that exists", blankDataWords("yq '.env' ci.yml", all) === "yq '.env' ci.yml");
+    check("blankDataWords: a yq filter with no way to tell", blankDataWords("yq '.env' ci.yml") === "yq '.env' ci.yml");
+    check("blankDataWords: a yq filter after a cd", blankDataWords("cd deploy && yq '.env' ci.yml", none) === "cd deploy && yq '.env' ci.yml");
+    check("blankDataWords: only yq's filter, not its files", blankDataWords("yq -r .a.b .env", none) === "yq -r _ .env", blankDataWords("yq -r .a.b .env", none));
+    check("blankDataWords: a yq expression is no plain path", blankDataWords("yq '.a | load(\".env\")' x.yml", none) === "yq '.a | load(\".env\")' x.yml");
+    const yq = (command, exists) =>
+      verdictOf(evaluateToolCall({ tool: "bash", input: { command }, cwd: "/work/project", exists, unsafePatterns: [], injectionPatterns: [], allowPatterns: [], ...modeOptions("balanced") }));
+    check("yq '.env' ci.yml passes when the project has no .env", yq("yq '.env' ci.yml", none) === "allow", yq("yq '.env' ci.yml", none));
+    check("yq '.env' ci.yml is refused when the project has a .env", yq("yq '.env' ci.yml", (p) => p === "/work/project/.env") === "deny");
+    check("yq .env is refused when the project has a .env", yq("yq .env", (p) => p === "/work/project/.env") === "deny");
+  }
+  // The `*.env` spelling: the word is the path.
+  for (const word of ["prod.env", "deploy/app.dev.env", ".prod.env", "--env-file=prod.env", "@prod.env", "host:conf/db.env", "config.env"]) {
+    check(`envFileWord: ${word}`, envFileWord(word) === true);
+  }
+  for (const word of [
+    "example.env", "prod.sample.env", "example-prod.env", "prod.env.example", "process.env", "import.meta.env", "Rails.env",
+    "app.env=production", "{.data.env}", "print(config.env)", "process.env.HOME", "--env", "https://example.com/prod.env", ".env", "env",
+  ]) {
+    check(`envFileWord: not ${word}`, envFileWord(word) === false);
+  }
+  // A client asked to print the credential it stores, and the same in place.
+  for (const [command, want] of [
+    ["gh auth token", "gh"],
+    ["gh --hostname h auth token", "gh"],
+    ["/usr/bin/gcloud auth print-access-token", "gcloud"],
+    ["aws --profile prod configure export-credentials", "aws"],
+    ["aws --no-cli-pager configure export-credentials --format env", "aws"],
+    ["aws --profile prod --region eu-west-1 --debug configure export-credentials --format env", "aws"],
+    ["kubectl --insecure-skip-tls-verify config view --raw", "kubectl"],
+    ["kubectl --context dev -n kube-system create token deployer", "kubectl"],
+    ["gh --hostname h auth status", undefined],
+    ["aws --profile prod configure list", undefined],
+    ["kubectl config view --raw", "kubectl"],
+    ["echo $(gh auth token)", "gh"],
+    ["echo `gh auth token`", "gh"],
+    ["gh auth token | cat", "gh"],
+    ['cat <<< "$(gh auth token)"', "gh"],
+    ["gh auth token | tee /dev/stderr | docker login --password-stdin", "gh"],
+    ["gh auth status", undefined],
+    ["kubectl config view", undefined],
+    ["T=$(gh auth token)", undefined],
+    ["curl -H \"Authorization: Bearer $(gcloud auth print-access-token)\" https://x", undefined],
+    ["gh auth token | docker login ghcr.io -u me --password-stdin", undefined],
+    ["gh auth token > t.txt", undefined],
+    ["man gh auth token", undefined],
+  ]) {
+    check(`credentialPrint: ${command}`, credentialPrint(command) === want, credentialPrint(command));
+  }
   // MAX_PATH_PASSES: `//`, `/./` and `x/..` resolve, and a path nested deeper
   // than the cap keeps its `..` (unnormalized, judged as written).
   check(
@@ -2442,6 +2514,12 @@ check("GUARD_VERSION is a positive integer", Number.isInteger(GUARD_VERSION) && 
   for (const name of TOOL_MODELS.keys()) {
     check(`tools corpus covers ${name}`, covered.has(name) || name === "codemode");
   }
+  for (const [pattern] of TOOL_PATTERNS) {
+    check(`tools corpus covers ${pattern}`, [...covered].some((name) => pattern.test(name)));
+  }
+  // A pattern models one server's tools, never a namesake's.
+  check("another server's search tool is not modelled", toolModel("mcp__localfs__search_code") === undefined);
+  check("another tool of that server is not modelled", toolModel("mcp__github__get_file_contents") === undefined);
 }
 
 if (failures > 0) {

@@ -19,8 +19,8 @@ env -u XDG_CONFIG_HOME -u XDG_DATA_HOME HOME="$(mktemp -d)" ./install.sh --dry-r
 ## Checks (run before opening a PR)
 
 ```bash
-bash -n install.sh install-system.sh bin/pi-guarded tests/*.sh scripts/*.sh
-uvx --from shellcheck-py shellcheck -x -S warning install.sh install-system.sh bin/pi-guarded tests/*.sh scripts/*.sh
+bash -n install.sh install-system.sh autoinstall.sh bin/pi-guarded tests/*.sh scripts/*.sh
+uvx --from shellcheck-py shellcheck -x -S warning install.sh install-system.sh autoinstall.sh bin/pi-guarded tests/*.sh scripts/*.sh
 for f in extensions/pi-security-guard/*.mjs share/*.mjs; do node --check "$f"; done
 node tests/security-guard.test.mjs
 node tests/guard-extension.test.mjs

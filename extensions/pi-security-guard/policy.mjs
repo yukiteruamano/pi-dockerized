@@ -22,6 +22,7 @@ import {
   ruleId,
   DENY_READ,
   DENY_SECRET_PATH,
+  EXPRESSION_LOADER,
   GIT_LOCK_RM,
   METADATA_RULES,
   NPMRC_READ,
@@ -46,13 +47,14 @@ import {
   quotedKeyFile,
   secretNameLeak,
   secretVarPrint,
+  credentialPrint,
   agentDirWrite,
 } from "./backstops.mjs";
 import { auditRedact } from "./audit.mjs";
 import { destructiveAction } from "./destructive.mjs";
 import { shellQuestion, writeQuestion } from "./questions.mjs";
-import { MAX_TOOL_PATHS, TOOL_MODELS, TOOL_SCRATCH_DIRS, localPaths } from "./tools.mjs";
-import { dotenvRead, globSafeSegment, segments } from "./words.mjs";
+import { MAX_TOOL_PATHS, TOOL_SCRATCH_DIRS, localPaths, toolModel } from "./tools.mjs";
+import { ENV_FILE_QUOTED, dotenvRead, envFileWord, globSafeSegment, segments, words } from "./words.mjs";
 import {
   compactBlanks,
   dataHereDoc,
@@ -78,7 +80,7 @@ export {
 
 // Bump when guard behavior changes. Single source of truth: the wrapper's
 // `version`/`doctor` read it from the image through selftest.mjs.
-export const GUARD_VERSION = 21;
+export const GUARD_VERSION = 22;
 
 // Longest value evaluated. Several vendored and backstop patterns scan with
 // `[^\n|;&]*`, which is quadratic on long lines. Beyond the cap the call is
@@ -575,7 +577,7 @@ function scanShellBackstops(command, opts, depth = 0) {
   const messages = blankGitMessages(command);
   // A search pattern and what echo prints are text, unless something in the
   // command parses text again as code.
-  const text = REPARSER.test(literalForm(messages)) ? messages : blankDataWords(messages);
+  const text = REPARSER.test(literalForm(messages)) ? messages : blankDataWords(messages, opts.isFile);
   const settle = (cmd) => cmd.replace(GIT_LOCK_RM, "$1true").replace(/(^|\s)(?:""|'')(?=\s|$)/g, "$1_");
   const scanned = settle(text);
   const live = globForm(scanned);
@@ -617,10 +619,15 @@ function scanShellBackstops(command, opts, depth = 0) {
       );
     }
   }
-  const reparsed = REPARSER.test(literal);
+  // yq's `load("file")` family reads the file its expression names: that
+  // quoted text is code too.
+  const reparsed = REPARSER.test(literal) || EXPRESSION_LOADER.test(scanned);
   // ANSI-C quoting (`$'\x2eenv'`, `cat$'\t'.env`) has no ordinary use around
   // a file name: a dotenv file named in any form of such a command counts.
   const everyForm = reparsed || /\$'/.test(scanned);
+  // The text parsed again is a shell's (`sh -c`, `ssh host`, `xargs`), not
+  // another language's (`node -e`, `awk`).
+  const shellText = SHELL_REPARSER.test(literal) || /\$'/.test(scanned);
   const forms = shellVariants(scanned);
   for (const form of forms) {
     if (namesAgentDir(form, reparsed ? form : literal)) {
@@ -666,12 +673,29 @@ function scanShellBackstops(command, opts, depth = 0) {
     if (everyForm && DENY_SECRET_PATH.some((pattern) => pattern.test(form))) {
       return refuse("backstop/secret-path");
     }
+    // The `*.env` spelling: a word of a shell's text, a string of another
+    // language's code (`config.env` unquoted is a property there).
+    if (everyForm && (shellText ? form.split(/\s+/).some(envFileWord) : ENV_FILE_QUOTED.test(form))) {
+      return refuse("backstop/secret-path");
+    }
   }
   // A path inside a quoted phrase (`cat "my project/.env"`) is dropped from
   // the literal form: such words are judged from the other forms.
   const phrasePath = (word) => word.includes("/") && !literal.includes(word);
   // One variable named like a credential, printed (`echo $GITHUB_TOKEN`).
   if (secretVarPrint(scanned)) return refuse("backstop/env-dump");
+  // A client asked to print the credential it stores (`gh auth token`).
+  // (The literal form drops a here-string's text: it is read as what `echo`
+  // would print, `cat <<< "$(gh auth token)"`.)
+  const printer =
+    credentialPrint(literal) ??
+    scanned.split("<<<").slice(1).map((text) => credentialPrint(literalForm(`echo ${text}`))).find(Boolean);
+  if (printer) {
+    return blocked(
+      `Blocked by pi-dockerized security policy: ${printer} would print a stored credential into the session; use it in place (as "$(...)" in the command that needs it, or piped into --password-stdin): ${command}`,
+      "backstop/credential-print",
+    );
+  }
   if (!reparsed) {
     // With its search patterns: `env | grep '^PI_'` is excused by what it keeps.
     if (envDump(text === messages ? literal : literalForm(settle(messages)))) return refuse("backstop/env-dump");
@@ -691,6 +715,10 @@ function scanShellBackstops(command, opts, depth = 0) {
       return refuse("backstop/secret-path");
     }
   }
+  // The `*.env` spelling as a word of the command itself, whatever the
+  // program does with its quoted text (`awk '{print}' prod.env`).
+  const envFiles = segments(literal).filter((segment) => words(segment.text).some(envFileWord));
+  if (envFiles.some((segment) => dotenvRead(segment, isDotenv))) return refuse("backstop/secret-path");
   // Key files, key-like names and `credentials` after a command that prints
   // or copies them. A shell reparser runs its quoted text as commands, so
   // every form is read as shell words; elsewhere the literal form is, plus
@@ -1044,7 +1072,7 @@ function toolApproval(tool, input, strings, allowedTools) {
 export function auditInput(tool, input) {
   const obj = input ?? {};
   if (SHELL_TOOLS.has(tool) && typeof obj.command === "string") return obj.command;
-  const model = TOOL_MODELS.get(tool);
+  const model = typeof tool === "string" ? toolModel(tool) : undefined;
   if (model) {
     const fields = [...(model.paths ?? []), ...(model.urls ?? [])];
     return fields.map((field) => obj[field]).filter((value) => typeof value === "string").join(" ");
@@ -1225,7 +1253,7 @@ export function evaluateToolCall({
   const base = projectDir === "/" ? undefined : projectDir;
   const roots = [base, ...EXTRA_WRITE_ROOTS].filter((r) => typeof r === "string");
 
-  const model = typeof tool === "string" ? TOOL_MODELS.get(tool) : undefined;
+  const model = typeof tool === "string" ? toolModel(tool) : undefined;
   if (model) {
     const approval = toolApproval(tool, obj, collectStrings(obj), allowedTools);
     if (approval.block) return approval.block;
@@ -1319,7 +1347,19 @@ export function evaluateToolCall({
     }
   }
 
-  const shellOpts = { gitHardening: gitHardening !== false };
+  const shellOpts = {
+    gitHardening: gitHardening !== false,
+    // Whether a word of the command is a file of the project (yq's filter).
+    // Without a project directory nothing can be told: it counts as one.
+    isFile: (word) => {
+      if (base === undefined || word.includes("\0")) return true;
+      try {
+        return exists(normalizeLexical(word.startsWith("/") ? word : `${base}/${word}`));
+      } catch {
+        return true;
+      }
+    },
+  };
   // The strings of the call that may run in a shell (destructive.mjs).
   const commands = [];
   if (SHELL_TOOLS.has(tool)) {

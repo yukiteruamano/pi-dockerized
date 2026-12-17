@@ -13,9 +13,11 @@ import {
   CODE_EXTENSIONS,
   DOTENV_TAIL,
   DOTENV_TEMPLATES,
+  ENV_FILE_NAME,
   SAFE_KEY_WORDS,
   baseName,
   commandIndex,
+  envFileWord,
   gitSubcommand,
   grepPatternIndex,
   piped,
@@ -51,8 +53,12 @@ const READ_VERB =
 export const DENY_SECRET_PATH = [
   new RegExp(`(^|[\\s'"=:(/@,<>\\-])\\.env${DOTENV_TAIL}`, "i"),
 ];
-/** True when a shell word names a dotenv file. */
-export const isDotenv = (word) => DENY_SECRET_PATH[0].test(word);
+/**
+ * True when a shell word names a dotenv file: `.env` and its variants
+ * wherever the word holds them, the `*.env` spelling (`prod.env`) when the
+ * word is that path (words.mjs, envFileWord).
+ */
+export const isDotenv = (word) => DENY_SECRET_PATH[0].test(word) || envFileWord(word);
 
 // The home's `.npmrc` (registry tokens), reached through `~`, `$HOME`, an
 // absolute path or a parent directory; and any `.npmrc` once the command
@@ -208,6 +214,10 @@ const REPARSER_SYNTAX =
 export const SHELL_REPARSER = new RegExp(
   `${reparserWord(SHELL_REPARSER_WORDS)}|${REPARSER_SYNTAX}`,
 );
+// An expression language that opens the file it names: yq's `load("x")`,
+// `load_str`, `load_props`, `load_xml`, `load_base64` (tested on the command
+// as written: the literal form drops the quoted expression).
+export const EXPRESSION_LOADER = /\byq\b[^\n]*\b(?:str)?load(?:_[a-z0-9]+)?\s*\(/;
 export const REPARSER = new RegExp(
   `${reparserWord(`${SHELL_REPARSER_WORDS}|${ALWAYS_CODE_REPARSERS}`)}` +
     `|${INLINE_CODE_REPARSERS.map(inlineReparser).join("|")}|${REPARSER_SYNTAX}`,
@@ -772,6 +782,78 @@ export function secretVarPrint(command) {
   return false;
 }
 
+// `gh auth token`, `gcloud auth print-access-token`, `aws configure
+// export-credentials`: a client asked to print the credential it stores, where
+// the model reads it. The same command used in place shows nothing and stays:
+// inside a substitution that is an argument or an assignment (`curl -H
+// "Authorization: Bearer $(gcloud auth print-access-token)"`, `T=$(gh auth
+// token)`), piped into a login that reads the password from its input, or
+// redirected into a file.
+const CREDENTIAL_PRINTERS = [
+  [/^gh$/, /^auth\s+token\b|^auth\s+status\b.*\s(?:--show-token|-t)\b/],
+  [/^glab$/, /^auth\s+status\b.*\s(?:--show-token|-t)\b|^config\s+get\s+token\b/],
+  [/^gcloud$/, /\bprint-(?:access|identity)-token\b/],
+  [/^aws$/, /^configure\s+export-credentials\b|^configure\s+get\s+\S*(?:secret|token)\S*|\bget-login-password\b|\bget-authorization-token\b/i],
+  [/^az$/, /^account\s+get-access-token\b/],
+  [/^(?:kubectl|oc)$/, /^config\s+view\b.*\s--(?:raw|flatten)\b|^create\s+token\b|^whoami\b.*\s(?:-t|--show-token)\b/],
+  [/^heroku$/, /^auth:token\b/],
+  [/^(?:fly|flyctl)$/, /^auth\s+token\b/],
+  [/^doctl$/, /^auth\s+token\b/],
+  [/^(?:npm|pnpm|yarn)$/, /^config\s+get\s+\S*(?:_authToken|_auth|_password)\b/],
+  [/^git$/, /^credential\s+fill\b|^credential-[\w-]+\s+get\b/],
+  [/^(?:git-credential|docker-credential)-[\w-]+$/, /^get\b/],
+  // (`secret-tool` and `pass` are refused whole: backstop/secret-store.)
+  [/^gopass$/, /^show\b(?!.*\s(?:-c|--clip)\b)/],
+  [/^op$/, /^read\b|^item\s+get\b.*\s--reveal\b/],
+  [/^vault$/, /^print\s+token\b|^token\s+lookup\b/],
+];
+// Options between the program and its subcommand (`gh --repo o/r auth token`,
+// `aws --profile x configure ...`).
+// Which options take a value is each program's own knowledge: every reading
+// is tried (the option alone, the option with the next word as its value).
+const MAX_LEADING_OPTIONS = 6;
+function afterLeadingOptions(list) {
+  const readings = [];
+  const walk = (i, depth) => {
+    if (i >= list.length || !list[i].startsWith("-") || depth >= MAX_LEADING_OPTIONS) {
+      readings.push(list.slice(i).join(" "));
+      return;
+    }
+    walk(i + 1, depth + 1);
+    if (!list[i].includes("=") && i + 1 < list.length && !list[i + 1].startsWith("-")) walk(i + 2, depth + 1);
+  };
+  walk(0, 0);
+  return readings;
+}
+
+/** The program of a command that prints a stored credential to the session, or undefined. */
+export function credentialPrint(command) {
+  const segs = segments(command);
+  for (let i = 0; i < segs.length; i++) {
+    const seg = segs[i];
+    const list = words(seg.text);
+    const ci = commandIndex(list);
+    if (ci < 0) continue;
+    const name = baseName(list[ci]);
+    const args = afterLeadingOptions(list.slice(ci + 1));
+    if (!CREDENTIAL_PRINTERS.some(([program, what]) => program.test(name) && args.some((a) => what.test(a)))) continue;
+    if (FILE_REDIRECT.test(seg.text)) continue;
+    const next = segs[i + 1];
+    if (piped(seg) && next !== undefined && READS_PASSWORD.test(next.text)) continue;
+    // A substitution: shown only when the command it belongs to prints it.
+    const outer = segs[i - 1];
+    if (/[`(]$/.test(seg.before) && outer !== undefined && /\$$|`$/.test(outer.text + (seg.before.includes("`") ? "`" : ""))) {
+      const outerList = words(outer.text);
+      const oi = commandIndex(outerList);
+      // (A here-string hands it to a reader: `cat <<< "$(gh auth token)"`.)
+      const shown = outer.text.includes("<<<") || (oi >= 0 && PRINTS_ONLY.test(baseName(outerList[oi])));
+      if (!shown) continue;
+    }
+    return name;
+  }
+  return undefined;
+}
+
 // Inside another language's code only an unmistakable key file counts: a
 // quoted string ending in `.pem`/`.key` (`open('server.key')`). A property
 // (`o.key`) or a dictionary key (`d['api_key']`) is code.
@@ -991,18 +1073,44 @@ function inGitMessageCommand(command, offset, outside) {
   return GIT_MESSAGE_SUBCOMMANDS.has(words[i]);
 }
 
-/** The command with plain-text git commit/tag messages emptied. */
+// The same for the title and body `gh` sends with a pull request, an issue or
+// a release (`gh pr create --body 'moved config/.env out of the repo'`): text
+// for GitHub, no file of this machine. `--body-file` names one and is judged.
+const GH_TEXT_COMMANDS = new Set(["pr", "issue", "release", "discussion"]);
+const GH_TEXT_RE =
+  /(\s(?:-[tbn]|--title|--body|--notes)(?:=|\s+))(['"])([\p{L}\p{N}\p{M} \t.,:/_+=@%#!?*~^\[\]{}()-]+)\2/gu;
+
+/** True when the command before `offset` is `gh <pr|issue|release|discussion> ...`. */
+function inGhTextCommand(command, offset, outside) {
+  let start = offset;
+  while (start > 0 && !(outside[start - 1] === 1 && COMMAND_SEPARATOR.test(command[start - 1]))) start--;
+  const list = command.slice(start, offset).trim().split(/\s+/).filter(Boolean);
+  let i = commandIndex(list);
+  if (i < 0 || baseName(list[i]) !== "gh") return false;
+  for (i++; i < list.length && list[i].startsWith("-"); i++) {
+    if (list[i] === "-R" || list[i] === "--repo") i++;
+  }
+  return GH_TEXT_COMMANDS.has(list[i]);
+}
+
+/** The command with plain-text git commit/tag messages and gh titles/bodies emptied. */
 export function blankGitMessages(command) {
-  if (!/\s(?:-[A-Za-z]*m|--message)/.test(command)) return command;
+  const git = /\s(?:-[A-Za-z]*m|--message)/.test(command);
+  const gh = /(?:^|[\s;&|(/])gh\s/.test(command) && /\s(?:-[tbn]|--title|--body|--notes)[=\s]/.test(command);
+  if (!git && !gh) return command;
   const outside = unquotedMap(command);
   if (!outside) return command;
   let candidates = 0;
-  return command.replace(GIT_MESSAGE_RE, (match, flag, quote, _text, offset) => {
+  const blank = (source, map, inCommand) => (match, flag, quote, _text, offset) => {
     // The flag itself must stand outside every quote.
-    if (++candidates > MAX_MESSAGE_CANDIDATES || outside[offset] !== 1) return match;
-    if (!inGitMessageCommand(command, offset, outside)) return match;
+    if (++candidates > MAX_MESSAGE_CANDIDATES || map[offset] !== 1) return match;
+    if (!inCommand(source, offset, map)) return match;
     return `${flag}${quote}${quote}`;
-  });
+  };
+  const out = git ? command.replace(GIT_MESSAGE_RE, blank(command, outside, inGitMessageCommand)) : command;
+  if (!gh) return out;
+  const map = out === command ? outside : unquotedMap(out);
+  return map ? out.replace(GH_TEXT_RE, blank(out, map, inGhTextCommand)) : out;
 }
 
 // --- text a command only carries -----------------------------------------------
@@ -1020,7 +1128,7 @@ export function blankGitMessages(command) {
 // A script written with echo and run by a later call is the same gap as one
 // written with the write tool: the sandbox bounds it (docs/THREAT-MODEL.md).
 const DATA_BAIL = /\$\(|`|[<>]\(/;
-const DATA_HINT = /(?:grep|\brg|\bag|\back|\becho|\bprintf|\bjq)\s/;
+const DATA_HINT = /(?:grep|\brg|\bag|\back|\becho|\bprintf|\bjq|\byq)\s/;
 const MAX_DATA_COMMANDS = 32;
 const PLAIN_VALUE = "[\\w@%+:,./^-]*";
 const DATA_PREFIX = new RegExp(
@@ -1051,11 +1159,18 @@ const grepCommand = (names, extra = "") =>
   );
 // The filter of jq when it is a plain path (`.env.NODE_ENV`, `.config.env`): a
 // field of the document, no file. Any other filter stays as written (jq's
-// `import … {search: …}` reads files), and so does yq's, whose first word is
-// a file when one of that name exists.
+// `import … {search: …}` reads files). yq's is blanked on one more condition:
+// its first word is a file when one of that name exists (YQ_COMMAND).
 const FIELD_PATH = "\\.[\\w-]+(?:\\.[\\w-]+|\\[\\d*\\])*";
 const QUERY_COMMAND = new RegExp(
   `(?:[\\w./-]*\\/)?jq(?:[ \\t]+(?:-[rcnesSjaMCR]+|--(?:raw-output|compact-output|null-input|slurp|exit-status|sort-keys|tab|join-output|raw-input)))*` +
+    `[ \\t]+('${FIELD_PATH}'|"${FIELD_PATH}"|${FIELD_PATH})(?=[\\s;&|)]|$)`,
+  "y",
+);
+const YQ_COMMAND = new RegExp(
+  `(?:[\\w./-]*\\/)?yq(?:[ \\t]+(?:e|eval|ea|eval-all))?` +
+    `(?:[ \\t]+(?:-[rPeNnICMj]+|-[op](?:=|[ \\t]+)?[a-z]+|--(?:output-format|input-format)(?:=|[ \\t]+)[a-z]+|` +
+    `--(?:prettyPrint|unwrapScalar|exit-status|null-input|no-colors|colors|no-doc)))*` +
     `[ \\t]+('${FIELD_PATH}'|"${FIELD_PATH}"|${FIELD_PATH})(?=[\\s;&|)]|$)`,
   "y",
 );
@@ -1071,10 +1186,12 @@ const ECHO_TOKEN = new RegExp(
 );
 
 /** The command with the words it only carries as text emptied (see above). */
-export function blankDataWords(command) {
+export function blankDataWords(command, isFile) {
   if (!DATA_HINT.test(command) || DATA_BAIL.test(command)) return command;
   const outside = unquotedMap(command);
   if (!outside) return command;
+  // After a `cd` the names are no longer the project's.
+  const moves = /(?:^|[\s;&|(])(?:cd|pushd|popd)(?=\s|$)/.test(command);
   const live = (re) => [...command.matchAll(re)].some((m) => outside[m.index] === 1);
   // A pipe or an input redirection can hand echoed text to a reader.
   const echoes = !live(/(?<!\|)\|(?!\|)/g) && !live(/</g);
@@ -1095,6 +1212,13 @@ export function blankDataWords(command) {
       const end = re.lastIndex;
       edits.push([end - match[1].length, end, "_"]);
       break;
+    }
+    // yq reads its first word as a file when one of that name exists: its
+    // filter is text only where the caller can tell that none does.
+    YQ_COMMAND.lastIndex = at;
+    const yq = isFile && !moves ? YQ_COMMAND.exec(command) : null;
+    if (yq && !isFile(yq[1].replace(/^['"]|['"]$/g, ""))) {
+      edits.push([YQ_COMMAND.lastIndex - yq[1].length, YQ_COMMAND.lastIndex, "_"]);
     }
     ECHO_COMMAND.lastIndex = at;
     if (!echoes || !ECHO_COMMAND.test(command)) continue;
@@ -1440,6 +1564,7 @@ const DENY_READ_BASE =
 export const DENY_READ = new RegExp(
   `${DENY_READ_BASE.source}|(^|\\/)(?!(?:${SAFE_KEY_WORDS})$)[\\w.-]*key$` +
     `|(^|\\/)\\.env${DOTENV_TAIL}[^/]*$` +
+    `|(^|\\/)${ENV_FILE_NAME}$` +
     `|(^|\\/)credentials(?!(?:\\.[\\w-]+)*\\.(?:${CODE_EXTENSIONS})$)` +
     `(?!(?:\\.[\\w-]+)*\\.(?:${DOTENV_TEMPLATES})(?:\\.[\\w-]+)*$)(\\.|$)`,
   "i",

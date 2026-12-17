@@ -28,13 +28,16 @@ Two layers, both installed by `install.sh`:
 | Dotenv files | the project's `.env*` read as empty in the session; values reach programs only through the environment you chose |
 | Pi settings | security keys checked before every launch (`share/ext-agent.mjs`) |
 | Clean environment | rebuilt from nothing; secrets only from `~/.config/pi-guard/env` or by name |
-| Private filesystem | tmpfs over the host home, the toolbox home, all of `/run`, `/tmp`, the host's journal and core dumps; writable: the project, `/tmp/pi`, `~/.cache` and the toolchain homes' caches (Go, Cargo, Bun, the pnpm store); their program directories read-only |
+| Private filesystem | tmpfs over the host home, the toolbox home, all of `/run`, `/tmp`, the host's journal and core dumps; writable: the project, `/tmp/pi` and `~/.cache`; the toolchain homes (Go, Cargo, Bun, the pnpm store) read-only unless `setting.tool_homes=rw`, their program directories read-only always |
 | Git metadata | `.git`/`.gitmodules` (nested too, worktrees) bound read-only; post-session check of hooks and config |
 | No privileges | `no_new_privs`, all capabilities dropped; `sudo` cannot elevate |
 
 ## Layout
 
 ```
+autoinstall.sh          guided front end of install.sh: checks what an install
+                        needs, asks, runs it; --diff compares your config
+                        with the defaults
 install.sh              installer (user side; --system adds the root step)
 install-system.sh       the only root step: copies a checked stage to /opt/pi-guard
 bin/pi-guarded          the launcher
@@ -55,7 +58,16 @@ installed with its own installer (`~/.pi/agent/bin/pi`).
 ## Install
 
 Run it from the shell you use Pi from (its PATH and exported variables are
-detected):
+detected). The short way is the guided installer, which checks what is
+needed, asks where and how to install and shows the command before running
+it (see "Guided install and config check"):
+
+```bash
+./autoinstall.sh                          # guided: checks, questions, then install.sh
+./autoinstall.sh --diff                   # your ~/.config/pi-guard against the defaults; writes nothing
+```
+
+Or call the installer yourself:
 
 ```bash
 ./install.sh --system --dry-run           # what would be detected and changed; writes nothing
@@ -63,6 +75,46 @@ detected):
 cd ~/GIT/my-project && pi-guarded --check # preflight, what the sandbox will look like, end-to-end check
 pi-guarded                                # Pi, sandboxed
 ```
+
+### Guided install and config check (`autoinstall.sh`)
+
+`autoinstall.sh` installs nothing itself: it runs `install.sh` with the
+options you give or answer, and `install-system.sh` stays the only root
+step. `./autoinstall.sh --help` lists everything.
+
+| Option | What it does |
+|---|---|
+| *(none, in a terminal)* | Guided: asks the mode, the floors and what to do with `settings.json`/`AGENTS.md`, shows the `install.sh` command, runs it when you confirm |
+| `--system` / `--user` | Root-owned install in `/opt/pi-guard` (recommended) / user-owned, no root. Neither: the mode already installed |
+| `--policy M`, `--git-writable`, `--network-none` | The system floors, as in `install.sh --system` |
+| `--enforce-settings`, `--force-agents` | Write the security keys into `settings.json` / replace `AGENTS.md` with the sandbox rules |
+| `--dry-run` | Detect and check, write nothing |
+| `--uninstall` | Remove the guard, the launcher and `auto.conf` (asks first in a terminal; your config and env file are kept) |
+| `--diff` | The configuration report below |
+| `-y`, `--yes` / `--no-color` | No confirmation / plain output |
+
+Before an install it lists every requirement that is missing (Node, a
+working `bwrap`, Pi's agent dir, `sudo` for `--system`) in one go, and when
+a system install would change the floors of the installed `system.conf`
+(a `--policy strict` you chose earlier, say) it shows the change and asks.
+Exit status: 0 done, 2 wrong usage, 3 a requirement is missing, otherwise
+`install.sh`'s own.
+
+**`./autoinstall.sh --diff`** compares what you have with the defaults of
+the checkout, section by section, and writes nothing (you make the changes
+by hand: the files are yours):
+
+| Section | Compared with | Reports |
+|---|---|---|
+| `config` | `share/config.example` and the launcher's defaults | **MISSING** keys the template documents and your file does not mention (added since it was created), **NOT ACCEPTED** lines the launcher stops at (every one, with its reason), **OUTDATED** comments that show an older default, **CUSTOM** values that differ from the default (your choices, nothing to do) |
+| `auto.conf` | what an install would detect now | lines a reinstall would add or remove |
+| `env` | the launcher's rules | the variable names (never a value), names it refuses, lines that are not `KEY=VALUE`, a mode other than 600 |
+| `allow.json` | the guard's own loader | rules it loads and rules it skips |
+| installation | this checkout | guard version and files, the launcher, `settings.json`, `AGENTS.md`, the system floors |
+
+It ends with a summary and the next steps, and exits 0 when there is
+nothing to add or update, 1 otherwise. After pulling a new version it is the
+quick way to see which settings are new (`setting.tool_homes`, for one).
 
 ### System install (`--system`, recommended)
 
@@ -171,9 +223,9 @@ to verify the whole chain. It detects, into `~/.config/pi-guard/auto.conf`
   `RUSTUP_HOME` (`~/.rustup`), the first `GOPATH` entry (`~/go`),
   `BUN_INSTALL` (`~/.bun`), uv's data directory and the pnpm store under
   `PNPM_HOME`, when they are under the home and look like that tool's
-  directory. They are mounted read-write, their program directories
-  read-only, so downloads and builds land in the toolbox home and are still
-  there next session (see "Caches and toolchain homes");
+  directory. They are mounted read-only, so what is installed runs and a
+  session writes nothing there; `setting.tool_homes=rw` lets it download and
+  build into them (see "Caches and toolchain homes");
 - the version managers (pyenv, nvm, volta, mise, asdf, sdkman), mounted
   read-only so the interpreters they installed run;
 - what each installed Pi package needs (see "Pi packages"): the agent-dir
@@ -202,9 +254,10 @@ It installs:
   see `share/config.example`). An optional `~/.config/pi-guard/allow.json`
   (see `share/allow.json.example`) adds allow rules for the guard.
 
-Rerun `./install.sh` (with `--system` if that is how it was installed) after
-pulling a new guard; `--uninstall` removes the
-guard, the launcher and the manifest.
+Rerun `./install.sh` (with `--system` if that is how it was installed; or
+`./autoinstall.sh --system`) after pulling a new guard, and
+`./autoinstall.sh --diff` to see what your config lacks since; `--uninstall`
+removes the guard, the launcher and the manifest.
 
 ## Use
 
@@ -217,8 +270,8 @@ pi-guarded --check            # preflight, mounts and variables, diagnostics, en
 pi-guarded --audit            # what the guard refused or asked about (--since 7d, --rule ID, --json)
 ```
 
-Inside the sandbox the project, `/tmp/pi`, `~/.cache` and the toolchain homes
-are writable, plus the agent dir's runtime state (`sessions/`, `auth.json`,
+Inside the sandbox the project, `/tmp/pi` and `~/.cache` are writable (the
+toolchain homes too with `setting.tool_homes=rw`), plus the agent dir's runtime state (`sessions/`, `auth.json`,
 `mcp-auth.json`, `mcp.log`, `models-store.json` and the `agent.rw=` entries:
 the installer adds `memory`, `agent-memory`, `subagents.json`,
 `powerline-footer` and `vibes` for the packages that use them). The agent dir
@@ -249,9 +302,9 @@ the default toolbox whose home is the host's. Nothing is hard-coded:
 - when `$HOME` *is* the passwd home (a default toolbox), the same protected
   list applies to it (credential stores, browser profiles, start-up files,
   history), and what you mount is judged against it;
-- the session writes only to the project, `/tmp/pi`, `~/.cache`, the
-  toolchain homes and the listed state entries: nothing lands in the host
-  home.
+- the session writes only to the project, `/tmp/pi`, `~/.cache`, the listed
+  state entries and, with `setting.tool_homes=rw`, the toolchain homes:
+  nothing lands in the host home.
 
 ### Dotenv files
 
@@ -269,7 +322,19 @@ is refused. `setting.dotenv` in the config chooses:
 | `env` | read as empty | also the `KEY=VALUE` lines of the project's `.env`, as environment. What you pass yourself wins (`env.pass=`, then the env file). Names that steer the sandbox, the runtime or where the agent and its tools connect (`PATH`, `NODE_*`, `GIT_*`, proxies, a provider's `*_BASE_URL`) are left out and listed at start: put those in the env file if the session needs them |
 | `visible` | as they are | the guard still refuses the model reading them |
 
-`hide=FILE` masks any other file the same way.
+A dotenv file is `.env`, `.env.local`, `.env-prod` and the like, and the
+`*.env` spelling (`prod.env`, `docker/app.dev.env`), anywhere in the project
+tree (dependency directories such as `node_modules` are not searched);
+templates (`.env.example`, `example.env`) stay readable. A link named like
+one masks the project file it points at. A file created during the session
+is not masked: the guard refuses to read it by name. Work that needs the real
+files (running the app against its `.env`) is done outside the session, in
+the toolbox.
+
+`hide=FILE` masks any other file the same way, and `hide=DIR` empties a
+directory, also inside the agent directory (`hide=~/.pi/agent/sessions/old`);
+the agent directory itself, its `settings.json`, `AGENTS.md` and the guard
+cannot be hidden.
 
 ### Pi packages
 
@@ -328,16 +393,48 @@ command it becomes.
 A toolbox with its own home keeps the host's home clean, so what a session
 downloads belongs in that toolbox home, not in a tmpfs lost on exit:
 
-- **`~/.cache`** is mounted read-write (uv, pip, Go's build cache, ccache,
-  Playwright, ...). Hidden inside it: `pi-guard`, Claude's, Emacs's and the
-  browsers' directories, thumbnails and keyring files.
+- **`~/.cache` and `~/.npm`** (uv, pip, Go's build cache, ccache,
+  Playwright, npm's downloads, ...) follow `setting.cache`:
+  - `persist` (default under `balanced` and `off`): the toolbox's own,
+    mounted read-write, so nothing is downloaded or compiled twice. Hidden
+    inside `~/.cache`: `pi-guard`, Claude's, Emacs's and the browsers'
+    directories, thumbnails and keyring files.
+  - `session` (default under `strict`): each session gets empty ones. They
+    are made on disk when it starts (in `~/.cache/pi-guard/session-cache/`,
+    which no session sees; on disk because a build cache can take
+    gigabytes) and deleted when it ends, also after `--check`, an error or
+    Ctrl+C. A launcher that is killed (a closed terminal) cannot delete
+    its own: the next `pi-guarded` start does, once that process is gone.
+    Starting and closing stay quick; what costs is the cold start of every
+    build tool, each session (uv, pip, Go, Playwright, ccache download and
+    compile again).
+
+  `setting.cache=session` or `=persist` in `~/.config/pi-guard/config`
+  overrides the default in every policy mode, and `pi-guarded --check` says
+  which one is in effect (`Cache:`). With `session`, one directory can stay
+  the toolbox's: `mount.rw=~/.cache/pypoetry`. Caches inside the project
+  (`target/`, `node_modules/`, `.cache/`) are the project's files and stay
+  either way.
 - **Toolchain homes** (`mount.tool=DIR`: detected by the installer, or yours
-  in the config) are mounted read-write: Go's module cache, Cargo's registry
-  and Git checkouts, Bun's install cache, the pnpm store. Their token files
-  (`credentials`, `credentials.toml`) are masked.
+  in the config) are mounted **read-only by default, in every policy mode**:
+  Go's module cache, Cargo's registry and Git checkouts, Bun's install cache,
+  the pnpm store, rustup's toolchains. What is installed runs, and building
+  and testing work with what is already downloaded; a session leaves nothing
+  there for a later build of yours to pick up. A new dependency (`cargo add`,
+  `cargo fetch`, `go get`, `go mod download`, `bun install` of a package that
+  is not in the cache) or toolchain (`rustup toolchain install`,
+  `uv python install`) fails with "read-only file system": fetch it yourself,
+  outside the session, and go on. Their token files (`credentials`,
+  `credentials.toml`) are masked.
+- **`setting.tool_homes=rw`** (one line in `~/.config/pi-guard/config`, any
+  policy mode) mounts them read-write: those downloads then work inside the
+  session and persist. To open only a download cache and keep the rest
+  read-only, leave the setting alone and name the directory:
+  `mount.rw=~/.cargo/registry`, `mount.rw=~/go/pkg`. `pi-guarded --check`
+  shows which of the two is in effect (`Tools:`).
 - **Their program directories** (`DIR/bin` and the PATH directories inside)
   hold what your shell also runs *outside* the sandbox, so they are
-  **read-only in every policy mode**: the tools run, but a session cannot
+  **read-only whatever `setting.tool_homes` says**: the tools run, but a session cannot
   replace, add or remove one (a `bin` that does not exist yet is an empty
   read-only directory). `go install`, `cargo install`, `bun add -g`,
   `bun upgrade`, `pnpm add -g` and `uv tool install` fail there with
@@ -546,8 +643,8 @@ another file for a plain `pi` (`off` turns it off).
 ## Development
 
 ```bash
-bash -n install.sh install-system.sh bin/pi-guarded tests/*.sh scripts/*.sh
-uvx --from shellcheck-py shellcheck -x -S warning install.sh install-system.sh bin/pi-guarded tests/*.sh scripts/*.sh
+bash -n install.sh install-system.sh autoinstall.sh bin/pi-guarded tests/*.sh scripts/*.sh
+uvx --from shellcheck-py shellcheck -x -S warning install.sh install-system.sh autoinstall.sh bin/pi-guarded tests/*.sh scripts/*.sh
 for f in extensions/pi-security-guard/*.mjs share/*.mjs; do node --check "$f"; done
 node tests/security-guard.test.mjs
 node tests/guard-extension.test.mjs

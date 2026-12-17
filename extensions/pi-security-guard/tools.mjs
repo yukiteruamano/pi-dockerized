@@ -60,6 +60,20 @@ export const TOOL_MODELS = new Map([
   ["StructuredOutput", { kind: "data" }],
 ]);
 
+// Tools of MCP servers, which Pi names `mcp__<server>__<tool>` (pi-mcp,
+// naming.js): modelled by the conventional server name.
+// GitHub's server (github/github-mcp-server, pkg/github/search.go; and the
+// archived @modelcontextprotocol/server-github, operations/search.ts): each
+// search tool hands its `query`/`q` to GitHub's search API and nothing else,
+// so `filename:.env` there is a search qualifier, not a local file.
+export const TOOL_PATTERNS = [
+  [/^mcp__github__search_(?:code|repositories|users|orgs|commits|issues|pull_requests)$/, { kind: "network" }],
+];
+
+/** The model of a tool, by name or by pattern; undefined for a tool the policy does not know. */
+export const toolModel = (name) =>
+  TOOL_MODELS.get(name) ?? TOOL_PATTERNS.find(([pattern]) => pattern.test(name))?.[1];
+
 /** Tools that start a session of their own (refused where the guard cannot follow it). */
 export const SPAWN_TOOLS = new Set(["Agent", "SubagentWorkflow"]);
 

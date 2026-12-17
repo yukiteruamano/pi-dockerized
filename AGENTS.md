@@ -22,7 +22,19 @@ step.
   `~/.config/pi-guard/auto.conf` (PATH, mounts, toolchain homes as
   `mount.tool`, `env.pass`, `agent.rw`), write the guard's `site.json`,
   seed/enforce `settings.json` and verify with `pi-guarded --check` and by
-  starting Pi in the sandbox. `--dry-run` writes nothing; `--uninstall` removes it.
+  starting Pi in the sandbox. `--dry-run` writes nothing; `--uninstall` removes it;
+  `--print-auto-conf` prints the detection and nothing else (for `autoinstall.sh --diff`).
+- `autoinstall.sh` — the guided front end of `install.sh` (installs nothing
+  itself): lists the missing requirements, asks (mode, floors, settings,
+  AGENTS.md) when run without arguments in a terminal, shows a floor change
+  of the installed `system.conf` before it happens, runs `install.sh`.
+  `--diff` is a read-only report: the user's `config` against
+  `share/config.example` and the launcher's `setting_defaults` (missing,
+  not accepted by `load_config_file`, outdated comment, custom), `auto.conf`
+  against `install.sh --print-auto-conf`, the env file by name only (never a
+  value), `allow.json` through the guard's `compile`, and the installed
+  guard, launcher and settings against the checkout. Exit 0 nothing to do,
+  1 differences, 2 usage, 3 a requirement is missing.
 - `install-system.sh` — the only root step: checks a stage holds only regular
   files in the expected layout, copies it to `/opt/pi-guard`, `root:root`,
   `0644`/`0755`, writes `manifest.sha256`, swaps it in. Runs no repo code.
@@ -31,8 +43,13 @@ step.
   (`auto.conf` → `config`) and the `system.conf` floors, checks root ownership
   (system mode), the manifest, the self-test and the settings, then builds the
   `bwrap` command (tmpfs homes and `/run/*`, home mounts through `MOUNT_MODE`
-  in `add_home_mounts` — `~/.cache` and toolchain homes read-write, their
-  `bin` read-only in every mode —, agent dir as tmpfs with per-entry binds,
+  in `add_home_mounts` — `~/.cache` and `~/.npm` the toolbox's
+  (`setting.cache=persist`) or a session's own, made and deleted by
+  `prepare_session_cache`/`remove_session_cache` (EXIT trap) and, after a
+  killed launcher, `clean_stale_session_caches`; toolchain homes read-only
+  in every policy mode unless `setting.tool_homes=rw`, their `bin`
+  read-only either way —, agent dir as tmpfs with per-entry binds (and
+  the `hide` entries inside it on top),
   read-only Git metadata, masks as an empty regular file (`mask_bind`),
   environment built as the `LAUNCH_ENV` list from the caller's environment
   (`CALLER_ENV`), never exported into the launcher's shell, with the time zone and the
@@ -103,11 +120,13 @@ step.
 ./install.sh --system [--policy M] [--git-writable] [--network-none] [--enforce-settings] [--force-agents]
 ./install.sh [--enforce-settings] [--force-agents]   # user-owned, no root
 ./install.sh [--system] --dry-run | --uninstall
+./autoinstall.sh [--system|--user] [the install.sh options] [--yes]   # guided without arguments
+./autoinstall.sh --diff | --help
 pi-guarded [--check|--shell|--dry-run|--policy M] [PI ARGS]
 
 # Validation
-bash -n install.sh install-system.sh bin/pi-guarded scripts/*.sh tests/*.sh
-uvx --from shellcheck-py shellcheck -x -S warning install.sh install-system.sh bin/pi-guarded scripts/*.sh tests/*.sh
+bash -n install.sh install-system.sh autoinstall.sh bin/pi-guarded scripts/*.sh tests/*.sh
+uvx --from shellcheck-py shellcheck -x -S warning install.sh install-system.sh autoinstall.sh bin/pi-guarded scripts/*.sh tests/*.sh
 for f in extensions/pi-security-guard/*.mjs share/*.mjs; do node --check "$f"; done
 node tests/security-guard.test.mjs
 node tests/guard-extension.test.mjs
@@ -143,8 +162,14 @@ The real install needs the user's `sudo` password; never run it unasked.
 - `install-system.sh` runs as root: no `node`, no sourcing, nothing from the
   stage but file checks and coreutils; `PATH` is reset.
 - Test seams (`PI_GUARD_SYSTEM_DIR`, `PI_DOCKERIZED_SITE_FILE`,
-  `PI_DOCKERIZED_BASE_SETTINGS`) are honored only with `PI_DOCKERIZED_TEST=1`;
+  `PI_DOCKERIZED_BASE_SETTINGS`, and `PI_GUARD_ASSUME_TTY` for the questions
+  of `autoinstall.sh`) are honored only with `PI_DOCKERIZED_TEST=1`;
   the root-ownership seam is never honored for root.
+- `autoinstall.sh` never installs or detects on its own: it calls
+  `install.sh`, and takes defaults and accepted keys from the launcher
+  (`setting_defaults`, `CONFIG_LIST_KEYS`, `load_config_file`,
+  `env_key_forbidden`). `--diff` writes nothing and prints no value of the
+  env file.
 
 ## Config Format
 
@@ -155,10 +180,16 @@ in `config`) → `~/.config/pi-guard/config` (the user's, never rewritten) →
 `setting.allowed_tools`, `setting.git_readonly`, `setting.git_hardening`,
 `setting.network` (`host|none`), `setting.ssh_agent`, `setting.gpg_agent`
 (opt-in agent sockets), `setting.dotenv` (`mask|env|visible`),
+`setting.tool_homes` (`ro|rw`, default `ro` in every policy mode),
+`setting.cache` (`session|persist`: `~/.cache` and `~/.npm`; default
+`session` under `strict`, `persist` otherwise),
 `setting.env_file`, `setting.path`, `setting.autodetect`, and the repeatable
 `env.pass`, `mount.ro`, `mount.rw`, `mount.tool` (toolchain homes),
 `config.ro`, `config.rw` (one directory of `~/.config` by name), `agent.rw`,
-`agent.tmp`, `hide` (a directory or a file). `system.conf` accepts only `security_policy`,
+`agent.tmp`, `hide` (a directory or a file). A new key goes into
+`load_config_file`, into `setting_defaults` or `CONFIG_LIST_KEYS` (what
+`autoinstall.sh --diff` compares with) and into `share/config.example`; the
+install test checks the three agree. `system.conf` accepts only `security_policy`,
 `git_readonly`, `git_hardening` and `network`. Secrets only via
 `~/.config/pi-guard/env` (or `env.pass` by name); `env_key_forbidden` refuses
 loader/runtime keys.

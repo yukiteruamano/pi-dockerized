@@ -28,6 +28,38 @@ export const DOTENV_TEMPLATES = "example|sample|template|dist|defaults";
 // (`.local.example`, `.sample`, `-template`).
 export const DOTENV_TAIL =
   `(?![a-z0-9/])(?!(?:[._-][a-z0-9]+)*[._-](?:${DOTENV_TEMPLATES})(?![a-z0-9]))`;
+// The other spelling of a dotenv file, the one Compose's `env_file:` names:
+// `prod.env`, `docker/app.dev.env`. A base name that ends in `.env`
+// (`prod.env.example` is a template) and holds no template word
+// (`example.env`, `prod.sample.env`). A glob over the stem names every one of
+// them (`*.env`, `config/pro[d].env`). To be anchored by the caller.
+const ENV_STEM = "[\\w*?\\[\\]-]+";
+export const ENV_FILE_NAME =
+  `(?!\\.?(?:[A-Za-z0-9*?\\[\\]]+[._-])*(?:${DOTENV_TEMPLATES})[._-])\\.?${ENV_STEM}(?:\\.${ENV_STEM})*\\.env`;
+const ENV_FILE_BASE = new RegExp(`^${ENV_FILE_NAME}$`, "i");
+// The environment object of a language, written as a bare word (`node -p
+// process.env`): code, not a file.
+const ENV_OBJECT = "(?:process|import\\.meta|Deno|Bun|Rails)\\.env";
+const ENV_OBJECT_WORD = new RegExp(`^${ENV_OBJECT}$`);
+// The same name as a string of another language's code
+// (`open('config/prod.env')`): `config.env` unquoted is a property there.
+export const ENV_FILE_QUOTED = new RegExp(
+  `(['"\`])(?!${ENV_OBJECT}\\1)(?:[^'"\`\\s]*\\/)?${ENV_FILE_NAME}\\1`,
+  "i",
+);
+
+/**
+ * True when a shell word names a `*.env` file: the word is the path
+ * (`deploy/prod.env`, `--env-file=prod.env`, `@prod.env`, `host:prod.env`).
+ * Never an option, a URL, or a word that only holds the name
+ * (`app.env=prod`, `{.data.env}`, `print(config.env)`).
+ */
+export function envFileWord(word) {
+  if (word.startsWith("-") && !word.includes("=")) return false;
+  if (word.includes("://")) return false;
+  const base = baseName(word.split(/[=@:,<>]/).pop());
+  return ENV_FILE_BASE.test(base) && !ENV_OBJECT_WORD.test(base);
+}
 // The same for `credentials`: `credentials.example.yml`, `credentials.json.sample`.
 const TEMPLATE_TAIL = new RegExp(`^(?:\\.[\\w-]+)*\\.(?:${DOTENV_TEMPLATES})(?:\\.[\\w-]+)*$`, "i");
 
@@ -205,11 +237,16 @@ export function gitSubcommand(list) {
   return list[i] ?? "";
 }
 
+const FIND_ACTS = /^-(?:exec|execdir|ok|okdir|delete|fprint0?|fprintf|fls)$/;
+
 /** True when the segment only names files (lists, tests, changes modes). */
 function nameOnly(list, segment, set = NAME_ONLY) {
   if (piped(segment) || nested(segment) || list.includes("<")) return false;
   const name = commandName(list);
   if (set.has(name)) return true;
+  // `find . -name '.env*'` lists names; `-exec` hands them to a program and
+  // `-delete` removes them.
+  if (name === "find" && set === NAME_ONLY) return !list.some((word) => FIND_ACTS.test(word));
   if (name !== "git") return false;
   const sub = gitSubcommand(list);
   return GIT_NAME_ONLY.has(sub) || (sub === "rm" && list.includes("--cached"));
