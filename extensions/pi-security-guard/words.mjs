@@ -21,8 +21,30 @@ const CODE_TAIL = new RegExp(`^(?:\\.[\\w-]+)*\\.(?:${CODE_EXTENSIONS})$`, "i");
 
 // Template names of a dotenv file: they hold placeholders, not values.
 export const DOTENV_TEMPLATES = "example|sample|template|dist|defaults";
+// What may follow the name for it to be a dotenv file: nothing, or a suffix
+// (the `.local` or `-prod` kind). Not a longer word (direnv's rc file, an
+// `oy.yaml` or `ironment` ending), not a directory of that name (a Python
+// virtualenv), not a template: a suffix with one of the words above
+// (`.local.example`, `.sample`, `-template`).
+export const DOTENV_TAIL =
+  `(?![a-z0-9/])(?!(?:[._-][a-z0-9]+)*[._-](?:${DOTENV_TEMPLATES})(?![a-z0-9]))`;
+// The same for `credentials`: `credentials.example.yml`, `credentials.json.sample`.
+const TEMPLATE_TAIL = new RegExp(`^(?:\\.[\\w-]+)*\\.(?:${DOTENV_TEMPLATES})(?:\\.[\\w-]+)*$`, "i");
 
 const OP_RUN = /[;&|\n`(){}]+/g;
+
+// The braces of a parameter expansion (`${BRANCH}`, `${1:-x}`) are part of a
+// word, not a group: hidden while a command is split at its operators, so
+// `git push origin ${BRANCH} --force` stays one command.
+const PARAM_EXPANSION = /\$\{[^{}\n]*\}/g;
+const hideParams = (text) =>
+  text.replace(PARAM_EXPANSION, (match) => `$\x03${match.slice(2, -1)}\x04`);
+const showParams = (text) => text.replace(/\x03/g, "{").replace(/\x04/g, "}");
+
+/** The text between the shell operators of a command line (`${…}` kept whole). */
+export function splitCommands(command) {
+  return hideParams(command).split(/[;&|\n`(){}]+/).map(showParams);
+}
 
 /**
  * The simple commands of a command line: the text between shell operators,
@@ -30,14 +52,15 @@ const OP_RUN = /[;&|\n`(){}]+/g;
  * duplications (`2>&1`) and `>|` are not operators.
  */
 export function segments(command) {
-  const text = command
+  const text = hideParams(command)
     .replace(/\d*[<>]&(?:\d+|-)/g, " ")
     .replace(/&>>?/g, ">")
     .replace(/>\|/g, ">");
   const out = [];
   let last = 0;
   let before = "";
-  const push = (part, after) => {
+  const push = (raw, after) => {
+    const part = showParams(raw);
     if (part.trim() === "") {
       before += after;
       if (out.length > 0) out[out.length - 1].after += after;
@@ -76,20 +99,47 @@ export const baseName = (word) => word.replace(/\/+$/, "").replace(/^.*\//, "");
 // Words that run the command after them, and shell keywords before one.
 const WRAPPERS = new Set([
   "env", "command", "exec", "nohup", "time", "timeout", "xargs", "builtin", "nice", "setsid",
-  "stdbuf", "if", "then", "else", "elif", "do", "while", "until", "!",
+  "stdbuf", "coproc", "ionice", "chrt", "taskset", "if", "then", "else", "elif", "do", "while",
+  "until", "!",
 ]);
+// The options of a wrapper that take a separate argument (`timeout -s KILL`,
+// `env -u NAME`, `nice -n 5`, `xargs -I {}`): the argument is not the command.
+const WRAPPER_ARG_OPTS = {
+  env: /^(?:-[A-Za-z]*[uC]|--unset|--chdir)$/,
+  timeout: /^(?:-[A-Za-z]*[sk]|--signal|--kill-after)$/,
+  nice: /^(?:-n|--adjustment)$/,
+  ionice: /^-[A-Za-z]*[cnp]$/,
+  exec: /^-[cl]*a$/,
+  stdbuf: /^-[ioe]$/,
+  xargs: /^(?:-[A-Za-z0-9]*[InPLdEsa]|--max-args|--max-procs|--replace|--delimiter|--arg-file|--max-lines|--max-chars|--eof)$/,
+  chrt: /^-[A-Za-z]*[pT]$/,
+  taskset: /^-[A-Za-z]*[pc]$/,
+};
+// Wrappers whose first operand is theirs (`timeout 30 cmd`, `chrt 10 cmd`, `taskset 0x3 cmd`).
+const WRAPPER_OPERAND = { timeout: /^[\d.]+[smhd]?$/, nice: /^[\d.]+$/, chrt: /^\d+$/, taskset: /^(?:0x)?[\da-fA-F,-]+$/ };
 
 /** Index of the command word of a word list (past wrappers and assignments), else -1. */
 export function commandIndex(list) {
+  let wrapper = "";
+  let operandTaken = false;
   for (let i = 0; i < list.length; i++) {
     const word = list[i];
-    const prev = list[i - 1];
-    const prefix =
-      /^[A-Za-z_]\w*=/.test(word) ||
-      WRAPPERS.has(word) ||
-      (WRAPPERS.has(prev) && word.startsWith("-")) ||
-      ((prev === "timeout" || prev === "nice") && /^[\d.]+[smhd]?$/.test(word));
-    if (!prefix) return i;
+    if (/^[A-Za-z_]\w*=/.test(word)) continue;
+    if (WRAPPERS.has(word)) {
+      wrapper = word;
+      operandTaken = false;
+      continue;
+    }
+    if (wrapper && word.startsWith("-") && word !== "-") {
+      // `--` ends the wrapper's options; an option with a separate argument takes the next word.
+      if (word !== "--" && WRAPPER_ARG_OPTS[wrapper]?.test(word)) i++;
+      continue;
+    }
+    if (wrapper && !operandTaken && WRAPPER_OPERAND[wrapper]?.test(word)) {
+      operandTaken = true;
+      continue;
+    }
+    return i;
   }
   return -1;
 }
@@ -248,7 +298,7 @@ export function secretFileKind(word) {
   if (base === "" || /[^\w.-]/.test(base) || /\.pub$/i.test(base)) return undefined;
   if (/^[A-Z0-9_]+$/.test(base)) return undefined;
   const credentials = /^credentials((?:\.[\w-]+)*)$/i.exec(base);
-  if (credentials) return CODE_TAIL.test(credentials[1]) ? undefined : "named";
+  if (credentials) return CODE_TAIL.test(credentials[1]) || TEMPLATE_TAIL.test(credentials[1]) ? undefined : "named";
   const key = KEY_STEM.exec(base);
   if (!key || CODE_TAIL.test(key[2])) return undefined;
   if (SAFE_KEY_RE.test(key[1])) return undefined;

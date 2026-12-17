@@ -186,6 +186,19 @@ function dotenvVerdict(segment, ctx) {
   return found("dotenv-overwrite", `this overwrites the existing ${word}`);
 }
 
+// Pruning the container engine's storage takes every stopped container, unused
+// image and volume with it, the user's other projects included.
+const CONTAINER_ENGINES = new Set(["docker", "podman", "nerdctl"]);
+const CONTAINER_PRUNES = new Set(["system prune", "system reset", "volume prune"]);
+
+function containerVerdict(list, ci) {
+  const [first, second] = operands(list, ci + 1);
+  const action = `${first ?? ""} ${second ?? ""}`;
+  return CONTAINER_PRUNES.has(action)
+    ? found("container-prune", `${baseName(list[ci])} ${action} deletes containers, images or volumes of every project`)
+    : undefined;
+}
+
 const INTERPRETERS = /^(?:python[0-9.]*|node|nodejs|bun|deno|ruby|perl|php)$/;
 // A recursive delete call on an expression that is the home, the working
 // directory or one of `.`, `..`, `/`, `~`.
@@ -247,6 +260,7 @@ function commandVerdict(command, ctx, depth = 0) {
     else if (name === "find") hit = findVerdict(list, ci, state);
     else if (name === "git") hit = gitVerdict(list);
     else if (name === "chmod") hit = chmodVerdict(list, ci, state);
+    else if (CONTAINER_ENGINES.has(name)) hit = containerVerdict(list, ci);
     else if (name === "shred" || name === "wipe" || name === "srm") {
       hit = found("shred", `${name} destroys file contents beyond recovery`);
     } else if (name === "mv" && operands(list, ci + 1).pop() === "/dev/null") {

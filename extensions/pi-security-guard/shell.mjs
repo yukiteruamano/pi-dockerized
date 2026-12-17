@@ -189,7 +189,42 @@ export function shellVariants(cmd) {
 // `bash -c '…'`, `sh -xc "…"`, `eval "…"`: the payload is a command line of
 // its own, with its own quoting and live globs.
 const NESTED_SHELL_RE =
-  /(?:^|[\s;&|(`{])(?:(?:[\w.-]*\/)*(?:ba|da|z|k|mk)?sh\s+(?:-[a-zA-Z]+\s+)*?-[a-zA-Z]*c[a-zA-Z]*|eval)\s+/g;
+  /(?:^|[\s;&|(`{])(?:(?:[\w.-]*\/)*(?:(?:ba|da|z|k|mk|tc|c|a|fi)?sh|ksh93)\s+(?:-[a-zA-Z]+\s+)*?-[a-zA-Z]*c[a-zA-Z]*|eval|trap(?:\s+--)?)\s+/g;
+
+// A whole command of the form `cat > file <<'EOF' … EOF` (or `tee file`),
+// optionally after `mkdir -p dir &&`: the body is text that cat copies into
+// the file, the way the write tool would. Only when the delimiter is quoted
+// (nothing in the body is expanded), the first line holds nothing but plain
+// words and redirections, and nothing follows the closing delimiter: the
+// file is then not run by the same command.
+const WORD_CHARS = "[\\w./~+@%,:=${}-]";
+const DATA_HEREDOC_RE = new RegExp(
+  `^[ \\t]*(?:(?:mkdir|cd)(?:[ \\t]+${WORD_CHARS}+)+[ \\t]*&&[ \\t]*)?(?:cat|tee)(?:[ \\t]+(?:>>?[ \\t]*)?${WORD_CHARS}+)*[ \\t]*` +
+    `<<(-?)[ \\t]*(?:'([\\w.+-]+)'|"([\\w.+-]+)"|\\\\([\\w.+-]+))(?:[ \\t]+>>?[ \\t]*${WORD_CHARS}+)*[ \\t]*$`,
+);
+
+/**
+ * The command with the body of such a here-document emptied (the first line
+ * and the delimiter stay), or the command itself.
+ */
+export function dataHereDoc(cmd) {
+  if (typeof cmd !== "string" || !cmd.includes("<<")) return cmd;
+  const text = cmd.replace(/^\n+/, "");
+  // A first line this long is no `cat > file <<'EOF'`: it is left whole, for
+  // the length cap, and never reaches the pattern below.
+  const head = text.indexOf("\n");
+  if (head < 0 || head > 4096) return cmd;
+  const lines = text.split("\n");
+  const match = DATA_HEREDOC_RE.exec(lines[0]);
+  if (!match) return cmd;
+  const word = match[2] ?? match[3] ?? match[4];
+  // bash ends the body at the first line that is exactly the delimiter
+  // (leading tabs dropped for `<<-`).
+  const end = lines.findIndex((line, i) => i > 0 && (match[1] ? line.replace(/^\t+/, "") : line) === word);
+  if (end < 0) return cmd;
+  if (lines.slice(end + 1).some((line) => line.trim() !== "")) return cmd;
+  return `${lines[0]}\n${lines[end]}`;
+}
 
 /**
  * Commands a shell would parse again: the arguments after `sh -c` or `eval`,

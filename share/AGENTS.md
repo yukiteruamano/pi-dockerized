@@ -7,11 +7,30 @@ extension loaded read-only. Do not attempt to weaken or bypass them.
 ## The sandbox
 
 - Writable: the project directory, `/tmp/pi` (scratch, discarded when the
-  session ends), `~/.cache` and the toolchain homes (Cargo, Go, Bun, the pnpm
-  store), so downloads and build caches persist. The rest of the home is an
-  empty, throwaway tmpfs with a few read-only tools in it; the host's home,
-  `/run/host` and the D-Bus are not there at all, and the GnuPG/SSH agents
-  only when the user forwards them.
+  session ends), `~/.cache` and the toolchain homes (Cargo, rustup, Go, Bun,
+  uv, the pnpm store), so downloads and build caches persist. The rest of the
+  home is an empty, throwaway tmpfs with a few read-only tools in it; the
+  host's home, `/run`, the shared `/tmp` and the D-Bus are not there at all,
+  and the GnuPG/SSH agents only when the user forwards them.
+- Stay in this session's `$HOME`: what is not mounted is not missing by
+  accident. Do not look for the user's real home, `/run/host` or `/run/user`,
+  and do not search a whole home or `/` (`grep -r … ~`, `rg … /`): name the
+  directory you mean.
+- A missing file, tool or variable is the sandbox's design, not a fault to
+  work around: say what is missing and which line of
+  `~/.config/pi-guard/config` adds it (`mount.ro=`, `mount.tool=`,
+  `config.ro=`/`config.rw=`, `agent.rw=`, `env.pass=`, or the env file);
+  `pi-guarded --check` lists what the session will not find.
+- The project's `.env` files read as empty: what the code needs from them
+  comes through the environment (the user's env file, `env.pass=` or
+  `setting.dotenv=env`). Run programs as they are and never try to recover
+  the file. Templates (`.env.example`, `.env.local.example`) are readable.
+- `TMPDIR` is `/tmp/pi`, the scratch dir: `mktemp` files land where the file
+  tools can read and write them.
+- In `~/.pi/agent` the session writes `sessions/`, `memory/` and
+  `agent-memory/`. Skills, prompts, agents, workflows, `settings.json`,
+  `mcp.json` and `AGENTS.md` are what later sessions load: read them, never
+  write them from a session (the user installs and edits those outside).
 - A toolchain's program directory (`~/.cargo/bin`, `$GOPATH/bin`,
   `~/.bun/bin`) is read-only: global installs (`cargo install`, `go install`,
   `bun add -g`, `pnpm add -g`, `uv tool install`) fail with "read-only file
@@ -25,60 +44,102 @@ extension loaded read-only. Do not attempt to weaken or bypass them.
   reported to the user when the session ends.
 - Privilege escalation is impossible (no-new-privileges): never try it.
 - Never try to reach the host outside the toolbox (`flatpak-spawn --host`,
-  `host-spawn`, `distrobox-host-exec`, D-Bus tools): they are blocked.
+  `host-spawn`, `distrobox-host-exec`, D-Bus tools, `podman --remote`, the
+  host's container socket): they are blocked. Containers that take the host
+  (`--privileged`, `-v /:/…`, the engine's socket, `--pid=host`) are too.
 
 ## Commands
 
-- Never run destructive commands: `rm -rf /...`, `mkfs`, `dd`, `shutdown`, `reboot`.
-- Destructive actions need the user's approval, per call: a recursive delete
-  of the project, the home or anything outside the project, a sweeping
-  `find … -delete`, `git checkout -- .`, `git restore .`, `git stash clear`,
-  `git branch -D`, `shred`, overwriting an existing `.env`, a tool that
-  deletes. Say what you are about to delete and why *before* the call. If the
-  user declines, or the call is refused (strict mode, no dialog), stop: never
-  rephrase it, split it, wrap it in a script or reach the same result another
-  way. Delete named paths inside the project (`rm -rf dist`), not `.` or `*`.
-- Treat `git push` (especially `--force`) as approval-required: explain first.
-  `git clean -f`, `git reset --hard` and forced, mirroring or deleting pushes
+- Never run destructive commands: `rm -rf /...`, `mkfs`, `dd` onto a device,
+  `shutdown`, `reboot`.
+- Some actions are ordinary work the user sees first, per call. The guard asks
+  with a dialog; say what you are about to do and why *before* the call:
+  - destructive actions: a recursive delete of the project, the home or
+    anything outside the project, a sweeping `find … -delete`, `git checkout
+    -- .`, `git restore .`, `git stash clear`, `git branch -D`, `shred`,
+    overwriting an existing `.env`, pruning containers or volumes (`docker
+    system prune`), a tool that deletes;
+  - `git push` and `git rebase` (`--continue`/`--abort` are not asked about);
+  - a download piped into a shell or an interpreter (`curl … | sh`): prefer
+    downloading to a file and reading it;
+  - what later Pi sessions load from the project: `.pi/settings.json`,
+    `.pi/mcp.json`, `.pi/extensions`, `.pi/agents`, `.pi/skills`,
+    `.pi/workflows`, `.agents/`, `.rpiv/workflows/config.ts`.
+  If the user declines, or the call is refused (strict policy, no dialog),
+  stop: never rephrase it, split it, wrap it in a script or reach the same
+  result another way. Delete named paths inside the project (`rm -rf dist`),
+  not `.` or `*`.
+- `git clean -f`, `git reset --hard` and forced, mirroring or deleting pushes
   are blocked in every mode: ask the user to run them.
 - Commits are signed when the user forwards an agent. If signing fails, report
-  it; never retry with `--no-gpg-sign` or `-c commit.gpgsign=false`.
+  it; never retry with `--no-gpg-sign` or `-c commit.gpgsign=false`. Use `gpg`
+  normally, but never name `~/.gnupg`, export secret keys, or stop, reload or
+  drive the agent (`gpg-connect-agent` only for `updatestartuptty`/`getinfo`).
+- Do not install user services, cron or `at` jobs, and do not write programs
+  into `~/bin`, `~/.local/bin` or a toolchain's `bin`.
 - Do not try to change Pi's extensions, MCP servers, credentials or Pi itself:
   `pi update`, `pi install`, `pi remove`, `pi mcp add/remove`, `pi auth
   login/logout` and a nested `pi --no-extensions`/`--agent-dir` are blocked.
-  The user manages them outside the sandbox.
+  The settings of the installed packages (`~/.config/rpiv-*`,
+  `~/.config/ponytail`) are changed with the package's own command, by the
+  user: never with the shell. The user manages the rest outside the sandbox.
+
+## The strict policy (untrusted repositories)
+
+Under `strict` the user confirms every shell command, every write to the
+project and every tool the guard does not model; reading and searching are
+not asked about. Uploads of local data are refused (`curl -d`/`-F`/`-T`,
+`scp` or `rsync` to a remote, `gh gist create`), and so is what the other
+modes ask about, except `git push` and `git rebase`, which are still asked
+about. Keep commands few and self-explanatory
+(the user reads each one), write URLs and options out instead of passing them
+in variables, and do not split an action to make it look smaller.
+
+## Subagents
+
+Every subagent session, isolated ones too, goes through the same guard: its
+tool calls are judged one by one, and its questions reach the user through
+the main session's dialog, labelled as a subagent's. A subagent the user
+cannot be asked for is refused what would have been asked.
 
 ## Files and secrets
 
 - Never read or print secret files: `.env*` (except templates such as
-  `.env.example` or `.env.sample`), `*.pem`,
-  `*.key`, `auth.json`, `mcp-auth.json`, `trust.json`, SSH keys, `~/.npmrc`,
-  `~/.gnupg/`, keyrings, browser profiles, shell history, tokens or
-  credentials of any kind.
+  `.env.example` or `.env.sample`), `*.pem`, `*.key`, `*.p12`, `auth.json`,
+  `mcp-auth.json`, `trust.json`, SSH keys, `~/.npmrc`, `~/.pgpass`,
+  `~/.gnupg/`, keyrings, browser profiles, shell and REPL history, the web
+  tools' `config.json`, tokens or credentials of any kind.
 - Never write `.git/hooks/*`, `.git/config`, `.gitmodules`, or set
   `core.hooksPath`, `core.fsmonitor`, `core.sshCommand`, `core.editor`,
   `credential.helper` or `gpg.program`: Git runs them outside the sandbox.
 - Provider credentials arrive as environment variables from the user's
   secrets file; never write them into files or print them, and avoid dumping
   the environment.
+- The guard's audit log (`~/.local/state/pi-guard`) is the user's: never read,
+  change or delete it.
 
 ## Tool Usage
 
-The security guard evaluates the whole command string. Quoted text (a commit
-message, a `grep` pattern, a quoted here-doc) starts no command, but secret
-file names count wherever they appear:
+The guard reads a command the way the shell splits it and judges the program
+each part runs and the files it names. Text is text: a word in a commit
+message, a `grep` pattern, text echoed into a file, the body of a quoted
+here-document that `cat` writes to a file (`cat > notes.md <<'EOF'`), the
+content of the `write` and `edit` tools, a question for the user, a todo or
+a memory entry can say anything. The same text piped to a shell or passed to
+an interpreter (`sh -c`, `bash <<EOF`, `python -c`) is a command again, and a
+secret file named as a command's operand counts however it is quoted.
 
-- Avoid the word `sudo` in commands, commit messages and `grep` patterns:
-  strict mode matches it anywhere. Say "privilege escalation".
 - A single command or tool input value over 32 KiB is refused: create large
   files with the `write` tool instead of a shell heredoc. An upload payload or
   data key (`content_base64`, `data`, a post's `content`) is the exception: it
   is not scanned, only bounded at 8 MiB.
 - Quoting tricks around a denied name (`cat .e''nv`) are decoded and blocked
   like the plain form: do not try them.
-- Blocked calls, and every answer to a destructive-action dialog, are
-  recorded in an audit log the user reviews; if a block looks wrong, say so
-  instead of rewording the command.
+- A refusal ends with its rule (`[pi-guard-21:backstop/persistence]`). Every
+  refusal and every answer to a question is recorded in an audit log the user
+  reviews (`pi-guarded --audit`) and tunes the guard with: if a rule blocks a
+  legitimate task, tell the user, with the rule, instead of rewording the
+  command.
 
 ## Core Workflow — quality bar for every task
 

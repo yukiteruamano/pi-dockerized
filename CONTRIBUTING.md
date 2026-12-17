@@ -50,7 +50,13 @@ gitleaks git --no-banner --redact . && gitleaks dir --no-banner --redact .   # n
   `policy.mjs` holds the pure, testable evaluation; `backstops.mjs` the built-in
   deny-lists; `words.mjs` the word-level reading of a command (which word is
   the program, which a pattern, which a file); `destructive.mjs` the actions
-  that are asked about (or refused in `strict`); `shell.mjs` the
+  that are asked about (or refused in `strict`); `questions.mjs` the other
+  questions (push, rebase, a download piped into a shell, the project's
+  `.pi/`) and the uploads strict refuses; `tools.mjs` the tools of Pi and of
+  the installed packages the policy models, and the local paths any other
+  tool names; `process.mjs` the process-wide hook (sessions without
+  extensions) and the one dialog; `audit.mjs` the audit log and
+  `audit-report.mjs` its reader (`pi-guarded --audit`); `shell.mjs` the
   de-obfuscation; `scope.mjs` the `allowed_tools` scopes; `site.mjs` the
   install's `site.json` (home, scratch dir, floors); `selftest.mjs` the boot
   check; `e2e-check.mjs` the end-to-end check against the installed Pi (its
@@ -78,7 +84,18 @@ gitleaks git --no-banner --redact . && gitleaks dir --no-banner --redact .   # n
   caught, so move it). A false positive is fixed by adding the call to
   `benign.json` first; never loosen a rule without a hostile neighbour in
   `hostile.json` that still fails. No real names, hosts or variable names
-  from your sessions go into the corpus.
+  from your sessions go into the corpus. `pi-guarded --audit --export-corpus`
+  writes what your sessions were refused in that format, with the project
+  path replaced: read it before adding anything from it. `tools.json` holds
+  calls of the installed packages' tools, by what they do with their input
+  (`data`, `network`, `agent`, `refused`); a tool added to `tools.mjs` needs
+  an entry there and its source read.
+- **Every rule has a name and a reason.** A new rule gets an id
+  (`named("id", …)` in `backstops.mjs`, `found("id", …)` in
+  `destructive.mjs`/`questions.mjs`), a row in `docs/GUARD-RULES.md` and a
+  threat it answers in `docs/THREAT-MODEL.md`;
+  `tests/threat-matrix.test.mjs` fails otherwise, and when a rule has no
+  corpus entry or test.
 - `share/ext-agent.mjs` keeps the settings' security keys intact. If you add a
   key to `share/settings.base.json` that is part of the sandbox, add it to
   `SECURITY_KEYS` there.
@@ -86,4 +103,6 @@ gitleaks git --no-banner --redact . && gitleaks dir --no-banner --redact .   # n
 ## Docs
 
 Update `README.md` (and `SECURITY.md` where relevant) and `CHANGELOG.md` for
-user-visible changes; new config keys go to `share/config.example`.
+user-visible changes; new config keys go to `share/config.example`, new
+rules to `docs/GUARD-RULES.md`, new threats and accepted risks to
+`docs/THREAT-MODEL.md`.

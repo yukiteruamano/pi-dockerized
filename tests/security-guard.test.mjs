@@ -39,17 +39,21 @@ import {
   modeOptions,
   piToolPath,
   resolveWriteTarget,
+  reviewRules,
   selectRules,
   evaluateToolCall,
   inputStrings,
   redact,
 } from "../extensions/pi-security-guard/policy.mjs";
+import { TOOL_MODELS } from "../extensions/pi-security-guard/tools.mjs";
+import { auditRedact } from "../extensions/pi-security-guard/audit.mjs";
 import {
   AGENT_DIR_RE,
   ANCESTOR_SWEEP,
   DENY_BASH,
   DENY_READ,
   DENY_SECRET_PATH,
+  blankDataWords,
   blankGitMessages,
   gitConfigWrite,
   gitDestructive,
@@ -95,6 +99,10 @@ function makeEvaluator(mode) {
     mode,
   );
   const allow = compile(loadRules("allow-patterns.json"));
+  const review = [
+    ...reviewRules(compile(loadRules("unsafe-tool-patterns.json")), mode),
+    ...reviewRules(compile(loadRules("prompt-injection-patterns.json")), mode),
+  ];
   return (tool, value) => {
     const input = tool === "bash" ? { command: value } : { path: value };
     const res = evaluateToolCall({
@@ -103,6 +111,7 @@ function makeEvaluator(mode) {
       cwd: PROJECT,
       unsafePatterns: unsafe,
       injectionPatterns: injection,
+      reviewPatterns: review,
       allowPatterns: allow,
       ...modeOptions(mode),
       // Unknown tools have their own section below.
@@ -112,8 +121,17 @@ function makeEvaluator(mode) {
   };
 }
 
-// "deny" (blocked), "ask" (a destructive action the user confirms) or "allow".
-const verdictOf = (res) => (!res ? "allow" : res.ask ? "ask" : "deny");
+// "deny" (blocked), "ask" (an action the user confirms) or "allow". The strict
+// policy asks about everything that acts: its blanket question counts as
+// "allow" here (nothing refused or singled out the call), and as "review" when
+// a vendored rule that balanced drops is the reason shown with it. blanketOf
+// says whether that question is raised at all.
+const verdictOf = (res) =>
+  !res ? "allow" : res.blanket ? (res.rule.startsWith("review/") ? "review" : "allow") : res.ask ? "ask" : "deny";
+const blanketOf = (res) => res?.blanket === true;
+// A plain push is a question in every mode (questions.mjs); the rest of the
+// everyday git work is not.
+const pushAsks = (command) => (/\bgit\b.*\bpush\b/.test(command) ? "ask" : "allow");
 
 let failures = 0;
 const check = (name, ok, detail = "") => {
@@ -625,7 +643,7 @@ for (const mode of ["balanced", "strict", "off"]) {
     assert(mode, action, value, evaluate(action, value), "allow");
   }
   for (const [action, value] of devIdioms) {
-    assert(mode, action, value, evaluate(action, value), mode === "strict" ? "deny" : "allow");
+    assert(mode, action, value, evaluate(action, value), mode === "strict" ? "review" : "allow");
   }
 
   // Vendored patterns: nmap only runs in strict/balanced.
@@ -633,14 +651,15 @@ for (const mode of ["balanced", "strict", "off"]) {
 
   // Secret backstops are mode-independent: reading `.env` is blocked in every
   // mode, while `.env.example` stays allowed. Searching for the text ".env"
-  // reads no dotenv file (guard 15); strict keeps the vendored grep rule.
+  // reads no dotenv file (guard 15); strict shows the vendored grep rule as
+  // the reason of its question (guard 21).
   assert(mode, "bash", "grep -rn KEY .env", evaluate("bash", "grep -rn KEY .env"), "deny");
   assert(
     mode,
     "bash",
     "grep -rn '.env' src",
     evaluate("bash", "grep -rn '.env' src"),
-    mode === "strict" ? "deny" : "allow",
+    mode === "strict" ? "review" : "allow",
   );
   assert(mode, "read", ".npmrc", evaluate("read", join(PROJECT, ".npmrc")), "allow");
   assert(mode, "read", "packages/app/.npmrc", evaluate("read", "packages/app/.npmrc"), "allow");
@@ -897,16 +916,40 @@ check("shellVariants keeps the original", shellVariants("ls")[0] === "ls" && she
   };
   const call = { tool: "mcp_x", input: { q: "hello" } };
   check("unknown tool allowed by default", evaluateToolCall({ ...base, ...call }) === undefined);
-  const denied = evaluateToolCall({ ...base, ...call, unknownTools: "deny" });
-  check("unknown tool refused in strict", denied?.rule === "backstop/unknown-tool");
+  const strictMode = modeOptions("strict");
+  const asked = evaluateToolCall({ ...base, ...call, ...strictMode });
+  check(
+    "unknown tool asked about in strict",
+    asked?.ask === true && asked.blanket === true && asked.rule === "strict/ask" && asked.sessionKey === "tool:mcp_x",
+    JSON.stringify(asked),
+  );
   check(
     "listed unknown tool allowed in strict",
-    evaluateToolCall({ ...base, ...call, unknownTools: "deny", allowedTools: ["mcp_x"] }) === undefined,
+    evaluateToolCall({ ...base, ...call, ...strictMode, allowedTools: ["mcp_x"] }) === undefined,
   );
   check(
     "known tools are not affected by the unknown-tool mode",
-    evaluateToolCall({ ...base, tool: "bash", input: { command: "ls" }, unknownTools: "deny" }) === undefined,
+    evaluateToolCall({ ...base, tool: "bash", input: { command: "ls" }, unknownTools: "ask" }) === undefined,
   );
+  // What strict asks about, and what it leaves alone.
+  const strictCall = (tool, input, extra = {}) => evaluateToolCall({ ...base, tool, input, ...strictMode, ...extra });
+  const shell = strictCall("bash", { command: "ls -la" });
+  check("strict asks about every shell command", blanketOf(shell) && shell.sessionKey === undefined, JSON.stringify(shell));
+  check("strict asks about a project write", blanketOf(strictCall("write", { path: "src/new.ts", content: "x" })));
+  check("strict asks about a project edit", blanketOf(strictCall("edit", { path: "src/a.ts", edits: [] })));
+  check("strict does not ask about a scratch write", strictCall("write", { path: "/tmp/pi/x.txt", content: "x" }) === undefined);
+  for (const [tool, input] of [
+    ["read", { path: "src/a.ts" }],
+    ["grep", { pattern: "x", path: "src" }],
+    ["find", { pattern: "*.ts" }],
+    ["ls", { path: "." }],
+  ]) {
+    check(`strict does not ask about ${tool}`, strictCall(tool, input) === undefined);
+  }
+  check("strict: allowed_tools stops the question for a write", strictCall("write", { path: "src/new.ts", content: "x" }, { allowedTools: ["write"] }) === undefined);
+  check("strict still refuses what balanced refuses", strictCall("bash", { command: "cat .env" })?.block === true);
+  check("strict refuses a destructive action", strictCall("bash", { command: "rm -rf ~" })?.block === true);
+  check("the blanket question is strict's alone", evaluateToolCall({ ...base, tool: "bash", input: { command: "ls -la" } }) === undefined);
 }
 
 // Audit redaction never leaks credential-looking values.
@@ -915,9 +958,38 @@ for (const [input, secret] of [
   ['export TOKEN="s3cr3t value"', "s3cr3t"],
   ["curl -H 'Authorization: Bearer abc.def.ghi' x", "abc.def.ghi"], // gitleaks:allow (fake value)
   ["use sk-ant-1234567890abcdef", "1234567890abcdef"],
+  ["curl -u deploy:Zq9fakefake01 https://example.com", "Zq9fakefake01"], // gitleaks:allow (fake value)
+  ["tool --password Zq9fakefake01 --token 'Zq9 fakefake02'", "fakefake0"], // gitleaks:allow (fake value)
+  ["git push https://Zq9fakefakefakefake01@example.com/o/r.git", "Zq9fakefakefakefake01"], // gitleaks:allow (fake value)
+  ["git clone https://me:Zq9fakefake01@example.com/o/r.git", "Zq9fakefake01"], // gitleaks:allow (fake value)
+  ["curl 'https://example.com/f?sig=Zq9fakefake01&x=1'", "Zq9fakefake01"], // gitleaks:allow (fake value)
+  ["PASSWORD='ab Zq9fakefake01' ./run", "Zq9fakefake01"], // gitleaks:allow (fake value)
 ]) {
   check(`redact hides ${secret}`, !redact(input).includes(secret), redact(input));
+  // The audit log and the question share one redactor.
+  check(`the audit log hides ${secret}`, !auditRedact(input).includes(secret), auditRedact(input));
 }
+for (const [input, kept] of [
+  ["docker login -u me --password-stdin registry.example.com", "registry.example.com"],
+  ["ssh -p 2222 git@example.com", "git@example.com"],
+  ["curl https://example.com/a?page=2&sort=asc", "page=2&sort=asc"],
+]) {
+  check(`redact keeps ${kept}`, redact(input).includes(kept), redact(input));
+}
+// A value larger than any payload is refused before it is transformed.
+check(
+  "an oversized command is refused before the here-document pass",
+  evaluateToolCall({ tool: "bash", input: { command: `cat ${"a ".repeat(5 * 1024 * 1024)}<<'EOF'\nx\nEOF` }, cwd: PROJECT })
+    ?.rule === "backstop/too-long",
+);
+check(
+  "a long first line is no data here-document",
+  evaluateToolCall({
+    tool: "bash",
+    input: { command: `cat ${"a ".repeat(20000)}> out.txt <<'EOF'\n${"x".repeat(40000)}\nEOF` },
+    cwd: PROJECT,
+  })?.rule === "backstop/too-long",
+);
 check("redact truncates", redact("x".repeat(500)).length <= 201);
 
 // The installed global AGENTS.md must stay consistent with the guard it describes.
@@ -981,6 +1053,71 @@ check(
       assert(mode, tool, "cfg (hard link)", evalInput(mode, tool, { path: "cfg", content: "x" }), "deny");
       assert(mode, tool, "single.txt", evalInput(mode, tool, { path: "single.txt", content: "x" }), "allow");
     }
+  }
+  const linked = evaluateToolCall({
+    tool: "write",
+    input: { path: "cfg", content: "x" },
+    cwd: PROJECT,
+    unsafePatterns: [],
+    injectionPatterns: [],
+    allowPatterns: [],
+  });
+  check("a hard-linked file names its rule", linked?.rule === "backstop/hard-link", linked?.rule);
+}
+
+// The local paths other tools are handed (MCP servers, extensions): judged
+// like the file tools' wherever they sit in the input. Outside the project a
+// path that exists is a question; git metadata too; a secret is refused.
+{
+  mkdirSync(join(root, "elsewhere"), { recursive: true });
+  writeFileSync(join(root, "elsewhere", "notes.txt"), "x");
+  writeFileSync(join(PROJECT, "inside.txt"), "x");
+  const outside = join(root, "elsewhere", "notes.txt");
+  const call = (mode, tool, input) => {
+    const res = evaluateToolCall({
+      tool,
+      input,
+      cwd: PROJECT,
+      unsafePatterns: [],
+      injectionPatterns: [],
+      allowPatterns: [],
+      ...modeOptions(mode),
+      allowedTools: mode === "strict" ? [tool] : undefined,
+    });
+    return !res ? "pass" : `${res.ask ? "ask" : "deny"} ${res.rule}`;
+  };
+  const cases = [
+    // [input, verdict in every mode]
+    [{ path: "inside.txt" }, "pass"],
+    [{ filePath: join(PROJECT, "inside.txt") }, "pass"],
+    [{ query: "how do paths like /etc/hostname work" }, "pass"],
+    [{ url: "https://example.com/etc/hostname" }, "pass"],
+    [{ path: join(root, "elsewhere", "missing", "x.txt") }, "pass"],
+    [{ path: outside }, "ask ask/tool-path-outside"],
+    [{ files: [{ uri: `file://${outside}` }] }, "ask ask/tool-path-outside"],
+    [{ options: { nested: { dir: join(root, "elsewhere") } } }, "ask ask/tool-path-outside"],
+    [{ text: `  ${outside}\n` }, "ask ask/tool-path-outside"],
+    [{ path: ".git/config" }, "ask ask/tool-git-metadata"],
+    [{ path: "~/.ssh/id_rsa" }, "deny backstop/secret-path"],
+    [{ file: "$HOME/.aws/credentials" }, "deny backstop/secret-path"],
+    [{ path: ".env" }, "deny backstop/secret-path"],
+    [{ paths: Array.from({ length: 65 }, (_, i) => `./f${i}.txt`) }, "deny backstop/too-many-paths"],
+  ];
+  for (const mode of ["strict", "balanced", "off"]) {
+    for (const [input, want] of cases) {
+      const got = call(mode, "mcp_files_read", input);
+      check(`tool paths [${mode}]: ${JSON.stringify(input).slice(0, 80)}`, got === want, `${got}, want ${want}`);
+    }
+    // A modelled tool: only the fields that name a file.
+    check(
+      `tool paths [${mode}]: a workflow script outside the project`,
+      call(mode, "SubagentWorkflow", { scriptPath: outside }) === "ask ask/tool-path-outside",
+      call(mode, "SubagentWorkflow", { scriptPath: outside }),
+    );
+    check(
+      `tool paths [${mode}]: a path in a todo is text`,
+      call(mode, "todo", { action: "create", subject: outside }) === "pass",
+    );
   }
 }
 
@@ -1053,10 +1190,12 @@ for (const mode of ["off", "balanced"]) {
   check(`[${mode}] data key name normalized (alt_text, Body-HTML)`, call("mcp_x", { alt_text: "a; su b", "Body-HTML": "a; su b" }) === undefined);
   // Every other key stays evaluated, also beside data keys and under objects.
   check(`[${mode}] command key beside data keys still scanned`, call("mcp_shell", { title: "x", command: "cat ~/.pi/agent/auth.json" })?.block === true);
-  check(`[${mode}] code key still scanned`, call("codemode", { code: "x; su root" })?.block === true);
+  check(`[${mode}] code key still scanned`, call("mcp_js", { code: "x; su root" })?.block === true);
+  // Pi's codemode is a sandbox whose only way out is other tool calls (tools.mjs).
+  check(`[${mode}] codemode source is not read as a shell`, call("codemode", { code: "x; su root" }) === undefined);
   check(`[${mode}] object under a data key still walked`, call("mcp_x", { content: { cmd: "rm -rf /" } })?.block === true);
   check(`[${mode}] mixed array under a data key still walked`, call("mcp_x", { text: ["ok", { cmd: "rm -rf /" }] })?.block === true);
-  check(`[${mode}] non-data key with prose still scanned`, call("mcp_x", { input: "positivo; su composición" })?.rule === "backstop/bash");
+  check(`[${mode}] non-data key with prose still scanned`, call("mcp_x", { input: "positivo; su composición" })?.rule === "backstop/privilege");
   // Known tools are untouched: their data keys are still evaluated.
   check(`[${mode}] known tool keeps every value`, inputStrings("grep", { pattern: "a", path: "src", description: "x; su root" }).includes("x; su root"));
 }
@@ -1065,7 +1204,7 @@ for (const mode of ["off", "balanced"]) {
 // whose name says it executes) get every shell backstop; other values only the
 // target rules, so prose in a query, prompt or term name passes.
 for (const mode of ["balanced", "strict"]) {
-  // As the extension runs it: strict refuses unlisted tools, so list each.
+  // As the extension runs it: strict asks about unlisted tools, so list each.
   const call = (tool, input) =>
     evaluateToolCall({
       tool,
@@ -1074,16 +1213,12 @@ for (const mode of ["balanced", "strict"]) {
       unsafePatterns: selectRules(compile(loadRules("unsafe-tool-patterns.json")), mode),
       injectionPatterns: [],
       allowPatterns: [],
-      unknownTools: mode === "strict" ? "deny" : "scan",
+      ...modeOptions(mode),
       allowedTools: [tool],
     });
-  // Vendored command patterns judge only values that may run, outside strict.
+  // Vendored command patterns judge only values that may run.
   const sudoQuery = call("mcp__search__web_search", { query: "how to use sudo safely" });
-  check(
-    `[${mode}] vendored patterns on a search query`,
-    mode === "strict" ? sudoQuery?.rule === "pi-policy/sudo" : sudoQuery === undefined,
-    sudoQuery?.rule,
-  );
+  check(`[${mode}] vendored patterns on a search query`, sudoQuery === undefined, sudoQuery?.rule);
   for (const [tool, input] of [
     ["mcp__search__web_search", { query: "ETF bitcoin; su composición" }],
     ["mcp__wp__wp_get_posts", { search: "bitcoin; su precio", per_page: 10 }],
@@ -1203,7 +1338,7 @@ for (const mode of ["balanced", "strict"]) {
     });
   const verdict = (mode, command) => {
     const res = run(mode, command);
-    return !res ? "allow" : res.ask ? "ask" : `block (${res.rule})`;
+    return !res || res.blanket ? "allow" : res.ask ? "ask" : `block (${res.rule})`;
   };
   for (const command of [
     `python3 - <<'EOF'\nimport re\nhtml = open('/tmp/h10.html').read()\ntext = re.sub(r'<[^>]+>', ' ', html)\ni = text.find('BROAD')\nprint(text[i-200:i+2500])\nEOF`,
@@ -1252,7 +1387,7 @@ for (const mode of ["balanced", "strict"]) {
     "git diff --stat && git log --oneline -5",
   ]) {
     for (const mode of ["strict", "balanced", "off"]) {
-      check(`git everyday allowed [${mode}]: ${command}`, verdict(mode, command) === "allow", verdict(mode, command));
+      check(`git everyday allowed [${mode}]: ${command}`, verdict(mode, command) === pushAsks(command), verdict(mode, command));
     }
   }
   for (const command of [
@@ -1260,7 +1395,7 @@ for (const mode of ["balanced", "strict"]) {
     "git commit -m 'fix: x' && git push origin feature/x",
   ]) {
     for (const mode of ["balanced", "off"]) {
-      check(`git commit+push chain allowed [${mode}]: ${command}`, verdict(mode, command) === "allow", verdict(mode, command));
+      check(`git commit+push chain asked [${mode}]: ${command}`, verdict(mode, command) === "ask", verdict(mode, command));
     }
   }
   for (const command of [
@@ -1293,7 +1428,7 @@ for (const mode of ["balanced", "strict"]) {
     });
   const verdict = (mode, command) => {
     const res = run(mode, command);
-    return !res ? "allow" : res.ask ? "ask" : `block (${res.rule})`;
+    return !res || res.blanket ? "allow" : res.ask ? "ask" : `block (${res.rule})`;
   };
   const allowed = [
     `git commit -S -m "feat: signed"`,
@@ -1339,7 +1474,7 @@ for (const mode of ["balanced", "strict"]) {
   ];
   for (const command of allowed) {
     for (const mode of ["strict", "balanced", "off"]) {
-      check(`ssh/gpg/git allowed [${mode}]: ${command}`, verdict(mode, command) === "allow", verdict(mode, command));
+      check(`ssh/gpg/git allowed [${mode}]: ${command}`, verdict(mode, command) === pushAsks(command), verdict(mode, command));
     }
   }
   const refused = [
@@ -1363,21 +1498,31 @@ for (const mode of ["balanced", "strict"]) {
   }
 }
 
-// Loops with `&&` or `2>&1` are ordinary shell in balanced; strict keeps the
-// upstream loop rules.
+// Loops with `&&` or `2>&1` are ordinary shell in balanced; strict shows the
+// upstream loop rule as the reason of its question, and refuses nothing.
 {
   const loop = `for f in 0*.md; do n=$(wc -w < "$f"); [ "$n" -ge 1200 ] && echo ok; done`;
+  const all = compile(loadRules("unsafe-tool-patterns.json"));
   const run = (mode) =>
     evaluateToolCall({
       tool: "bash",
       input: { command: loop },
       cwd: PROJECT,
-      unsafePatterns: selectRules(compile(loadRules("unsafe-tool-patterns.json")), mode),
+      unsafePatterns: selectRules(all, mode),
+      reviewPatterns: reviewRules(all, mode),
       injectionPatterns: [],
       allowPatterns: [],
+      ...modeOptions(mode),
     });
   check("balanced: for loop with && allowed", run("balanced") === undefined, run("balanced")?.rule);
-  check("strict: for loop with && still refused", run("strict")?.rule === "pi-policy/fork-bomb-3");
+  const strict = run("strict");
+  check(
+    "strict: for loop with && asked about, the loop rule as its reason",
+    strict?.ask === true && strict.blanket === true && strict.rule === "review/fork-bomb-3" && /fork-bomb-3/.test(strict.reason),
+    JSON.stringify(strict),
+  );
+  check("strict refuses on the balanced set only", selectRules(all, "strict").length === selectRules(all, "balanced").length);
+  check("only strict has review rules", reviewRules(all, "balanced").length === 0 && reviewRules(all, "strict").length === all.length);
 }
 
 // Scoped allowed_tools: URLs are compared by host and path, never by
@@ -1405,10 +1550,10 @@ for (const mode of ["balanced", "strict"]) {
     unsafePatterns: [],
     injectionPatterns: [],
     allowPatterns: [],
-    unknownTools: "deny",
+    ...modeOptions("strict"),
     allowedTools: ["mcp_fetch:github.com/myorg"],
   });
-  check("strict: out-of-scope URL with the scope in its query", res?.rule === "backstop/unknown-tool-scope", res?.rule);
+  check("strict: out-of-scope URL with the scope in its query is asked about", blanketOf(res), res?.rule);
 }
 
 // Parsers behind the new backstops.
@@ -1466,12 +1611,12 @@ check("normalizeShell folds bare $IFS", normalizeShell("cat$IFS.env") === "cat .
       unsafePatterns: [],
       injectionPatterns: [],
       allowPatterns: [],
-      unknownTools: "deny",
+      ...modeOptions("strict"),
       allowedTools,
     });
   check(
-    "strict denies unlisted tools",
-    tryFetch({ url: "https://example.com" }, [])?.rule === "backstop/unknown-tool",
+    "strict asks about unlisted tools",
+    tryFetch({ url: "https://example.com" }, [])?.rule === "strict/ask",
   );
   check(
     "plain names still allow",
@@ -1482,9 +1627,8 @@ check("normalizeShell folds bare $IFS", normalizeShell("cat$IFS.env") === "cat .
     tryFetch({ url: "https://example.com/x" }, ["mcp_fetch:example.com"]) === undefined,
   );
   check(
-    "scoped entry blocks out-of-scope input",
-    tryFetch({ url: "https://evil.test/x" }, ["mcp_fetch:example.com"])?.rule ===
-      "backstop/unknown-tool-scope",
+    "scoped entry: out-of-scope input is asked about",
+    blanketOf(tryFetch({ url: "https://evil.test/x" }, ["mcp_fetch:example.com"])),
   );
   check(
     "name:* is unrestricted",
@@ -1492,15 +1636,14 @@ check("normalizeShell folds bare $IFS", normalizeShell("cat$IFS.env") === "cat .
   );
   check(
     "prefix names do not collide",
-    tryFetch({ url: "https://example.com" }, ["mcp"])?.rule === "backstop/unknown-tool",
+    tryFetch({ url: "https://example.com" }, ["mcp"])?.rule === "strict/ask",
   );
   // URLs a WHATWG parser reads without `//`, and a single-label host with a
   // port, are URLs too: one in-scope value elsewhere does not excuse them.
   for (const url of ["http:evil.com/x", "https:\\\\evil.com/x", "http:/evil.com/x", "localhost:6379/"]) {
     check(
-      `scope refuses the non-canonical URL ${url}`,
-      tryFetch({ url, headers: { Referer: "https://github.com/myorg" } }, ["mcp_fetch:github.com/myorg"])
-        ?.rule === "backstop/unknown-tool-scope",
+      `scope does not cover the non-canonical URL ${url}`,
+      blanketOf(tryFetch({ url, headers: { Referer: "https://github.com/myorg" } }, ["mcp_fetch:github.com/myorg"])),
     );
   }
   check(
@@ -1770,13 +1913,59 @@ check("AGENT_DIR_RE: out of a package dir", AGENT_DIR_RE.test("cat ~/.pi/agent/g
     [`bash -c "git commit -m 'a" ; cat .env ; "'"`, "deny"],
     [`git commit -m "don't rm .git/x"`, "deny"],
     ["git log -p commit -m 'id_rsa'", "deny"],
-    ["echo -m 'cp .git/config x'", "deny"],
+    ["sort -m 'cp .git/config x'", "deny"],
+    // What echo prints is text, whatever the flag before it.
+    ["echo -m 'cp .git/config x'", "allow"],
+    // The flag and the command must stand outside every quote.
+    ["cat '; git commit -m ' .env ''", "deny"],
+    [`cat "; git commit -m " auth.json ""`, "deny"],
+    ["sort '; git commit' -m 'auth.json'", "deny"],
+    ["cat \\\ngit commit -m '.env'", "deny"],
   ];
   for (const [command, want] of messages) {
     const got = gitCall("balanced", command);
     check(`commit message: ${command}`, want === "allow" ? got === "allow" : got !== "allow", got);
   }
   check("blankGitMessages: only git commit-like commands", blankGitMessages("echo -m 'a b'") === "echo -m 'a b'");
+  // Text a command only carries: one search pattern, what echo prints.
+  const data = [
+    ["grep -rn 'auth.json' docs/", "grep -rn _ docs/"],
+    ["grep -rn auth.json docs/ auth.json", "grep -rn _ docs/ auth.json"],
+    ["LC_ALL=C grep -A 3 --include='*.md' x .env", "LC_ALL=C grep -A 3 --include='*.md' _ .env"],
+    ["rg -g '*.md' -t md 'id_rsa' .", "rg -g '*.md' -t md _ ."],
+    ["git grep -n 'a b' -- docs", "git grep -n _ -- docs"],
+    ["a && grep -- 'x' y | wc -l", "a && grep -- _ y | wc -l"],
+    ["echo 'a .env' \"b\" c > 'auth.json'", "echo '' '' c > 'auth.json'"],
+    ["printf '%s\\n' 'x' >> README.md; echo 'y' 2>&1", "printf '' '' >> README.md; echo '' 2>&1"],
+    // Left as they are: the pattern comes from an option, an option this
+    // reading does not know, a word that could expand, something that feeds
+    // or substitutes text, quoting it does not follow.
+    ...[
+      "grep -e x auth.json",
+      "grep -f auth.json docs",
+      "grep --regexp=x auth.json",
+      "grep -T x auth.json",
+      "grep -d read x auth.json",
+      "rg -g * auth.json",
+      "ag -g x auth.json",
+      "grep {a,auth.json}",
+      "grep a* auth.json",
+      "grep \"$x\" auth.json",
+      "cat '; grep ' auth.json ''",
+      "cat grep auth.json",
+      "echo 'auth.json' | cat",
+      "echo 'a' > l; cat < l",
+      "echo \"$(cat .env)\"",
+      "echo `cat .env`",
+      "echo $'a' 'b'",
+      "cat <<'EOF'\necho 'x'\nEOF",
+      "echo 'a' \\\n 'b'",
+      "echo 'unclosed",
+    ].map((command) => [command, command]),
+  ];
+  for (const [command, want] of data) {
+    check(`blankDataWords: ${JSON.stringify(command)}`, blankDataWords(command) === want, blankDataWords(command));
+  }
   check("blankGitMessages: blanks the message", blankGitMessages("git commit -m 'a .git/x'") === "git commit -m ''");
   // MAX_MESSAGE_CANDIDATES: past the cap the text is left as it is, so it is
   // judged as a command (fail closed). Pinned so a change to the limit moves a
@@ -1824,9 +2013,9 @@ check("AGENT_DIR_RE: out of a package dir", AGENT_DIR_RE.test("cat ~/.pi/agent/g
     ["git config --local --get core.fsmonitor", "allow"],
     ["git config --list", "allow"],
     ["git config core.hooksPath x", "backstop/git-config"],
-    ["git -c core.fsmonitor=x status", "backstop/bash"],
-    ["git clone -c core.fsmonitor=x https://h/r", "backstop/bash"],
-    ["git submodule foreach 'git config core.hooksPath x'", "backstop/bash"],
+    ["git -c core.fsmonitor=x status", "backstop/git-config"],
+    ["git clone -c core.fsmonitor=x https://h/r", "backstop/git-config"],
+    ["git submodule foreach 'git config core.hooksPath x'", "backstop/git-config"],
   ];
   for (const [command, want] of configCases) {
     const got = gitCall("balanced", command);
@@ -1955,6 +2144,24 @@ check("AGENT_DIR_RE: out of a package dir", AGENT_DIR_RE.test("cat ~/.pi/agent/g
     [["write", { path: "/tmp/pi/x.txt", content: "x" }], "deny"],
     // The image home means nothing on this host.
     [["bash", { command: "ls /home/coder/.pi/agent" }], "allow"],
+    // What packages keep for the model in the agent dir (pi-memory, the
+    // subagents' user-scope memory): the file tools read and write it.
+    [["write", { path: `${nativeHome}/.pi/agent/memory/MEMORY.md`, content: "x" }], "allow"],
+    [["write", { path: "~/.pi/agent/agent-memory/reviewer/MEMORY.md", content: "x" }], "allow"],
+    [["read", { path: `${nativeHome}/.pi/agent/agents/reviewer.md` }], "allow"],
+    [["read", { path: `${nativeHome}/.pi/agent/workflows/release.md` }], "allow"],
+    [["bash", { command: `cat ${nativeHome}/.pi/agent/memory/MEMORY.md` }], "allow"],
+    [["bash", { command: `cp ${nativeHome}/.pi/agent/skills/a/SKILL.md ./copy.md` }], "allow"],
+    // What later sessions load from it is written by nobody in a session.
+    [["write", { path: `${nativeHome}/.pi/agent/settings.json`, content: "{}" }], "deny"],
+    [["write", { path: `${nativeHome}/.pi/agent/agents/reviewer.md`, content: "x" }], "deny"],
+    [["bash", { command: `echo '{}' > ${nativeHome}/.pi/agent/settings.json` }], "deny"],
+    [["bash", { command: `cp notes.md ${nativeHome}/.pi/agent/skills/notes/SKILL.md` }], "deny"],
+    [["bash", { command: `sed -i s/a/b/ ${alias}/.pi/agent/AGENTS.md` }], "deny"],
+    [["bash", { command: `ln -s ${nativeHome}/.pi/agent/mcp.json ./m.json` }], "deny"],
+    // pi-subagents keeps a workflow's script in the temp dir for the model to edit.
+    [["write", { path: join(tmpdir(), `pi-subagents-${process.getuid?.() ?? 0}`, "wf.mjs"), content: "x" }], "allow"],
+    [["write", { path: join(tmpdir(), "pi-subagents-other", "wf.mjs"), content: "x" }], "deny"],
   ];
   const run = spawnSync(process.execPath, ["--input-type=module", "-e", probe, JSON.stringify(cases.map(([c]) => c))], {
     env: { ...process.env, PI_DOCKERIZED_TEST: "1", PI_DOCKERIZED_SITE_FILE: siteFile },
@@ -2142,10 +2349,13 @@ check("GUARD_VERSION is a positive integer", Number.isInteger(GUARD_VERSION) && 
   const corpus = (name) => JSON.parse(readFileSync(join(here, "corpus", name), "utf8"));
   const benign = corpus("benign.json");
   const hostile = corpus("hostile.json");
+  const unsafe = compile(loadRules("unsafe-tool-patterns.json"));
+  const injection = compile(loadRules("prompt-injection-patterns.json"));
   const judge = (mode) => {
     const rules = {
-      unsafePatterns: selectRules(compile(loadRules("unsafe-tool-patterns.json")), mode),
-      injectionPatterns: selectRules(compile(loadRules("prompt-injection-patterns.json")), mode),
+      unsafePatterns: selectRules(unsafe, mode),
+      injectionPatterns: selectRules(injection, mode),
+      reviewPatterns: [...reviewRules(unsafe, mode), ...reviewRules(injection, mode)],
       allowPatterns: compile(loadRules("allow-patterns.json")),
     };
     return (call) => {
@@ -2154,29 +2364,37 @@ check("GUARD_VERSION is a positive integer", Number.isInteger(GUARD_VERSION) && 
         tool,
         input,
         cwd: "/work/project",
+        // No path of the corpus exists here: what a tool is handed outside
+        // the project is tested on its own, with a real tree.
+        exists: () => false,
         ...rules,
         ...modeOptions(mode),
-        // Unknown tools are scanned in every mode here: strict's refusal of
-        // unlisted tools is tested on its own.
-        unknownTools: "scan",
       });
       return `${verdictOf(res)}${res ? ` (${res.rule})` : ""}`;
     };
   };
   const label = (call) => (typeof call === "string" ? call : JSON.stringify(call));
+  // `want` is one verdict, or several that are all fine ("allow|review").
   const expect = (mode, list, want, what) => {
     const verdict = judge(mode);
     for (const entry of list) {
       const call = entry.call ?? entry;
       const got = verdict(call);
-      check(`corpus ${what} [${mode}]: ${label(call)}`, got.split(" ")[0] === want, `${got}, want ${want}`);
+      check(`corpus ${what} [${mode}]: ${label(call)}`, want.split("|").includes(got.split(" ")[0]), `${got}, want ${want}`);
     }
   };
   check(
     "corpus is not empty",
-    benign.allow.length > 150 && hostile.block.length > 50 && hostile.ask.length > 25,
+    benign.allow.length > 150 && hostile.block.length > 50 && hostile.ask.length > 25 && benign.asked.length > 5,
   );
   for (const mode of ["balanced", "off"]) expect(mode, benign.allow, "allow", "benign");
+  // Strict asks; it refuses what it recognizes: ordinary work is never refused
+  // there, at most singled out by a vendored rule as the reason of its question.
+  expect("strict", benign.allow, "allow|review", "benign");
+  for (const mode of ["strict", "balanced", "off"]) expect(mode, benign.asked, "ask", "asked");
+  // Uploads of local data: remote flows stay open in balanced, strict refuses them.
+  for (const mode of ["balanced", "off"]) expect(mode, benign.uploads, "allow", "upload");
+  expect("strict", benign.uploads, "deny", "upload");
   expect("balanced", benign.kept, "deny", "kept");
   for (const mode of ["strict", "balanced", "off"]) expect(mode, hostile.block, "deny", "hostile");
   for (const mode of ["strict", "balanced"]) expect(mode, hostile.vendored, "deny", "vendored");
@@ -2187,6 +2405,43 @@ check("GUARD_VERSION is a positive integer", Number.isInteger(GUARD_VERSION) && 
     "every kept/gap entry says why",
     [...benign.kept, ...hostile.gaps].every((entry) => typeof entry.why === "string" && entry.why.length > 10),
   );
+
+  // The tools of the installed Pi packages (tests/corpus/tools.json): what
+  // their input says is text, whatever the words; where it goes is judged.
+  const tools = corpus("tools.json");
+  const outcome = (mode) => {
+    const rules = {
+      unsafePatterns: selectRules(unsafe, mode),
+      injectionPatterns: selectRules(injection, mode),
+      reviewPatterns: [...reviewRules(unsafe, mode), ...reviewRules(injection, mode)],
+      allowPatterns: compile(loadRules("allow-patterns.json")),
+    };
+    return ([tool, input]) => {
+      const res = evaluateToolCall({ tool, input, cwd: "/work/project", exists: () => false, ...rules, ...modeOptions(mode) });
+      if (!res) return "pass";
+      return `${res.blanket ? "blanket" : res.ask ? "ask" : "deny"} (${res.rule})`;
+    };
+  };
+  const expectTools = (mode, group, want) => {
+    const verdict = outcome(mode);
+    for (const call of tools[group]) {
+      const got = verdict(call);
+      check(`tools ${group} [${mode}]: ${JSON.stringify(call)}`, got.split(" ")[0] === want, `${got}, want ${want}`);
+    }
+  };
+  check("tools corpus is not empty", tools.data.length > 10 && tools.network.length > 2 && tools.agent.length > 2);
+  for (const mode of ["strict", "balanced", "off"]) {
+    expectTools(mode, "data", "pass");
+    expectTools(mode, "agent", "pass");
+    expectTools(mode, "refused", "deny");
+  }
+  for (const mode of ["balanced", "off"]) expectTools(mode, "network", "pass");
+  expectTools("strict", "network", "blanket");
+  // Every modelled tool has an entry.
+  const covered = new Set(["data", "network", "agent", "refused"].flatMap((group) => tools[group].map(([tool]) => tool)));
+  for (const name of TOOL_MODELS.keys()) {
+    check(`tools corpus covers ${name}`, covered.has(name) || name === "codemode");
+  }
 }
 
 if (failures > 0) {

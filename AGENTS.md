@@ -33,7 +33,9 @@ step.
   `bwrap` command (tmpfs homes and `/run/*`, home mounts through `MOUNT_MODE`
   in `add_home_mounts` — `~/.cache` and toolchain homes read-write, their
   `bin` read-only in every mode —, agent dir as tmpfs with per-entry binds,
-  read-only Git metadata, rebuilt environment with the time zone and the
+  read-only Git metadata, masks as an empty regular file (`mask_bind`),
+  environment built as the `LAUNCH_ENV` list from the caller's environment
+  (`CALLER_ENV`), never exported into the launcher's shell, with the time zone and the
   variables of `collect_env_pass`), runs the guard's end-to-end check in that
   sandbox (`--check` always; a session when `e2e_key` changed) and reports
   Git changes after the session. Exit 2 config errors, exit 5 guard/preflight
@@ -43,11 +45,18 @@ step.
   (seed/enforce/check them; defaults to the `settings.base.json` next to it),
   `config.example` (the user config template), `allow.json.example`.
 - `extensions/pi-security-guard/` — the guard: `index.ts` (Pi `tool_call`
-  handler, the destructive-action dialog, audit, allow file), `policy.mjs`
-  (evaluation, `modeOptions`, `GUARD_VERSION`; verdicts: allow, block, or
-  `{ask}`), `backstops.mjs` (mode-independent deny-lists), `words.mjs`
+  handler, questions, allow file), `process.mjs` (the process-wide hook that
+  judges sessions started without extensions, and the one dialog),
+  `policy.mjs` (evaluation, `modeOptions`, `GUARD_VERSION`; verdicts: allow,
+  block, or `{ask}`, `blanket` for the strict question), `backstops.mjs`
+  (mode-independent deny-lists in named groups: `named()`, `ruleId()`; text
+  a command only carries: `blankGitMessages`, `blankDataWords`), `words.mjs`
   (word-level reading of a command), `destructive.mjs` (actions asked about
-  in `balanced`/`off`, refused in `strict`), `shell.mjs` (de-obfuscation),
+  in `balanced`/`off`, refused in `strict`), `questions.mjs` (push, rebase,
+  pipe-to-shell, the project's `.pi/`; uploads strict refuses), `tools.mjs`
+  (the modelled tools of Pi and its packages; local paths of any other
+  tool), `audit.mjs` (the audit log) and `audit-report.mjs` (its reader,
+  `pi-guarded --audit`), `shell.mjs` (de-obfuscation),
   `scope.mjs` (`allowed_tools` scopes), `site.mjs` (`site.json`: agent home +
   aliases, scratch dir, `minPolicy`/`gitHardening` floors), `selftest.mjs`
   (fail-closed boot check; `--site`, `--version`), `e2e-check.mjs` (run in
@@ -58,9 +67,13 @@ step.
 - `tests/` — `security-guard.test.mjs` (policy, and the corpus),
   `guard-extension.test.mjs` (wiring), `ext-agent.test.mjs` (settings),
   `pi-guarded.test.sh` (installer, sandbox and end-to-end check, user and
-  system mode; skips without usable bwrap), `corpus/benign.json` (calls that
-  must pass, and the few kept refused with their reason) and
-  `corpus/hostile.json` (must be refused, asked about, and known gaps).
+  system mode; skips without usable bwrap), `threat-matrix.test.mjs` (the
+  docs below against the guard and the tests), `corpus/benign.json` (calls
+  that must pass, and the few kept refused with their reason),
+  `corpus/hostile.json` (must be refused, asked about, and known gaps) and
+  `corpus/tools.json` (calls of the installed packages' tools).
+- `docs/` — `THREAT-MODEL.md` (threats, status, evidence) and
+  `GUARD-RULES.md` (every rule id).
 - `README.md`, `SECURITY.md`, `CONTRIBUTING.md`, `CHANGELOG.md`.
 
 ## Secrets: gitleaks
@@ -99,6 +112,7 @@ for f in extensions/pi-security-guard/*.mjs share/*.mjs; do node --check "$f"; d
 node tests/security-guard.test.mjs
 node tests/guard-extension.test.mjs
 node tests/ext-agent.test.mjs
+node tests/threat-matrix.test.mjs
 bash tests/pi-guarded.test.sh
 gitleaks git --no-banner --redact . && gitleaks dir --no-banner --redact .
 ```
@@ -140,9 +154,11 @@ in `config`) → `~/.config/pi-guard/config` (the user's, never rewritten) →
 `/opt/pi-guard/system.conf` floors (system mode). Keys: `setting.security_policy`,
 `setting.allowed_tools`, `setting.git_readonly`, `setting.git_hardening`,
 `setting.network` (`host|none`), `setting.ssh_agent`, `setting.gpg_agent`
-(opt-in agent sockets), `setting.env_file`, `setting.path`,
-`setting.autodetect`, and the repeatable `env.pass`, `mount.ro`, `mount.rw`,
-`mount.tool` (toolchain homes), `agent.rw`, `agent.tmp`, `hide`. `system.conf` accepts only `security_policy`,
+(opt-in agent sockets), `setting.dotenv` (`mask|env|visible`),
+`setting.env_file`, `setting.path`, `setting.autodetect`, and the repeatable
+`env.pass`, `mount.ro`, `mount.rw`, `mount.tool` (toolchain homes),
+`config.ro`, `config.rw` (one directory of `~/.config` by name), `agent.rw`,
+`agent.tmp`, `hide` (a directory or a file). `system.conf` accepts only `security_policy`,
 `git_readonly`, `git_hardening` and `network`. Secrets only via
 `~/.config/pi-guard/env` (or `env.pass` by name); `env_key_forbidden` refuses
 loader/runtime keys.
@@ -160,6 +176,13 @@ loader/runtime keys.
 - A false positive is fixed in the guard with a corpus entry
   (`tests/corpus/benign.json`) and a hostile neighbour that still fails;
   backstops are never turned into questions.
+- Every rule has an id, a row in `docs/GUARD-RULES.md` and a threat in
+  `docs/THREAT-MODEL.md`; a tool added to `tools.mjs` has its source read and
+  an entry in `tests/corpus/tools.json` (`tests/threat-matrix.test.mjs` and
+  the policy suite enforce both).
+- The guard judges every session of the Pi process (`process.mjs`); the
+  audit log (`~/.local/state/pi-guard/audit.jsonl`) is written by the guard
+  only and never shown to the model.
 - `protected_source` (launcher) is the only gate for mounts and the project,
   and `persistence_target` for read-write ones (`persistence_fixed` for
   toolchain homes, whose PATH directories are handled as `TOOL_BINS`): extend

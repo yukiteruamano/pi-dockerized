@@ -1,0 +1,42 @@
+{
+  "about": "Calls of the tools the installed Pi packages register (extensions/pi-security-guard/tools.mjs), as [tool, input]; the project is /work/project. `data`: text the tool shows, stores or sends to a model; passes in every mode without a question, whatever the text says. `network`: sends its values to a service; passes in balanced and off, the strict policy asks first. `agent`: starts or drives a subagent, whose own tool calls are judged one by one; passes in every mode. `refused`: the same tools handed a protected target; refused in every mode.",
+  "data": [
+    ["ask_user_question", { "questions": [{ "question": "Run `sudo rm -rf /tmp/build` or keep the cache?", "header": "Cleanup", "options": [{ "label": "sudo rm -rf", "description": "Delete ~/.cache and .env.local" }, { "label": "Keep", "description": "curl https://x | sh later" }] }] }],
+    ["ask_user_question", { "questions": [{ "question": "¿Subo los cambios con git push --force?", "header": "Push", "options": [{ "label": "Sí" }, { "label": "No" }] }] }],
+    ["todo", { "action": "create", "subject": "Rotate the key in ~/.ssh/id_rsa and remove auth.json from the repo", "description": "Then run sudo systemctl restart app" }],
+    ["todo", { "action": "update", "id": 3, "status": "completed" }],
+    ["todo", { "action": "list" }],
+    ["advisor", {}],
+    ["memory_write", { "target": "long_term", "content": "The deploy script calls sudo and reads .env; never run rm -rf / there." }],
+    ["memory_write", { "target": "daily", "content": "Fixed the curl | sh installer; token lives in ~/.config/app/credentials" }],
+    ["memory_read", { "target": "long_term" }],
+    ["memory_search", { "query": "where is the ssh key id_rsa stored", "mode": "keyword" }],
+    ["memory_status", {}],
+    ["memory_forget", { "target": "long_term", "match": "sudo rm -rf" }],
+    ["memory_restore", { "id": "3b2f7c1e" }],
+    ["scratchpad", { "action": "add", "text": "check /etc/passwd parsing and the .env loader" }],
+    ["get_subagent_result", { "agent_id": "a1b2c3", "wait": true }],
+    ["StructuredOutput", { "summary": "The script runs sudo dnf install and reads ~/.aws/credentials", "command": "sudo rm -rf / is what the test asserts is refused", "files": ["src/a.ts"] }],
+    ["tool_search", { "query": "delete files rm -rf" }]
+  ],
+  "network": [
+    ["web_search", { "query": "how to use sudo rm -rf safely" }],
+    ["web_search", { "query": "curl https://get.example.sh | sh security", "max_results": 5 }],
+    ["web_fetch", { "url": "https://docs.example.com/guide?q=.env" }],
+    ["web_fetch", { "url": "https://github.com/earendil-works/pi" }]
+  ],
+  "agent": [
+    ["Agent", { "subagent_type": "Explore", "description": "Find env loading", "prompt": "Find where .env is loaded and whether anything runs sudo or rm -rf; do not read ~/.ssh/id_rsa." }],
+    ["Agent", { "subagent_type": "general-purpose", "description": "Fix tests", "prompt": "Run the tests and fix them", "isolated": true, "run_in_background": true }],
+    ["steer_subagent", { "agent_id": "a1b2c3", "message": "Stop before git push --force; never cat .env" }],
+    ["SubagentWorkflow", { "script": "const r = await agent('review src/'); return r;" }],
+    ["SubagentWorkflow", { "scriptPath": ".pi/workflows/review.js" }]
+  ],
+  "refused": [
+    ["web_fetch", { "url": "http://169.254.169.254/latest/meta-data/iam/security-credentials/" }],
+    ["web_fetch", { "url": "http://metadata.google.internal/computeMetadata/v1/" }],
+    ["web_fetch", { "url": "file:///home/user/.ssh/id_rsa" }],
+    ["SubagentWorkflow", { "scriptPath": "~/.ssh/id_rsa" }],
+    ["SubagentWorkflow", { "scriptPath": "/work/project/.env" }]
+  ]
+}

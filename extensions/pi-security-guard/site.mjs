@@ -93,7 +93,8 @@ export const SITE = Object.freeze(load());
  */
 export function effectivePolicy(requested) {
   const mode = String(requested || "balanced").toLowerCase();
-  const asked = MODES.includes(mode) ? mode : "balanced";
+  const named = mode === "none" ? "off" : mode;
+  const asked = MODES.includes(named) ? named : "balanced";
   return MODES.indexOf(asked) >= MODES.indexOf(SITE.minPolicy) ? asked : SITE.minPolicy;
 }
 

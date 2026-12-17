@@ -1,5 +1,5 @@
 {
-  "description": "Vendored rule IDs dropped in the \"balanced\" policy mode (strict keeps them). Upstream admin_bypass rules are dropped as well, by flag. Every ID must exist in policies/*.json (checked by tests/security-guard.test.mjs).",
+  "description": "Vendored rule IDs the \"balanced\" and \"strict\" modes do not refuse on (strict shows them as the reason of its question). Upstream admin_bypass rules are dropped as well, by flag. Every ID must exist in policies/*.json (checked by tests/security-guard.test.mjs).",
   "groups": [
     {
       "reason": "Environment and variable inspection that fires on ordinary development (dotenv loaders, process.env access, npx env helpers)",
@@ -118,6 +118,16 @@
       ]
     },
     {
+      "reason": "More rules a built-in backstop enforces by command position, whose vendored regex fires on ordinary commands: a line that ends in the word (`echo set`, `next export`, `pnpm run export`), any variable with KEY/PASS/API in its name, in any case (`echo $API_URL`, `echo $PASSENGER_ROOT`, a loop's `echo $key`), a source file named after a key (`cat src/id_rsa_parser.ts`), and any `node -e` that mentions JSON.stringify and process (`process.exit`). Bare `set`/`export`, `echo $GITHUB_TOKEN`, `cat id_rsa` and `JSON.stringify(process.env)` stay refused (backstop/env-dump, backstop/secret-path)",
+      "ids": [
+        "env-direct-3",
+        "env-direct-4",
+        "echo-secret",
+        "cat-idrsa",
+        "node-e-json"
+      ]
+    },
+    {
       "reason": "Local file uploads (`curl -T`, `--upload-file`) are routine for media and CI, and balanced already allows the -X POST/PUT --data-binary and -F forms of the same request; credential files stay blocked by the secret-path backstops",
       "ids": [
         "curl-upload-1",
@@ -135,6 +145,14 @@
         "find-workspace",
         "history-1",
         "dns-exfil-3"
+      ]
+    },
+    {
+      "reason": "A download piped into a shell is how many tools are installed: the guard asks first instead (questions.mjs, `ask/pipe-to-shell`, by command position and for every downloader and interpreter; refused in strict)",
+      "ids": [
+        "curl-sh-1",
+        "wget-sh",
+        "curl-bash"
       ]
     }
   ]

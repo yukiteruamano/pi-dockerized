@@ -9,10 +9,14 @@
 //
 // It starts Pi through its own SDK the way a session starts (same discovery
 // of extensions and packages, same settings), sends canary tool calls into
-// the hook Pi calls before every tool, and reads the answers. No model is
-// called and no tool runs: the canaries only reach the `tool_call` handlers,
-// and each names a path that does not exist, so even a guard that let them
-// through would have nothing to act on.
+// the hook Pi calls before every tool, and reads the answers. Then it starts
+// a second session the way a subagent extension starts an isolated one, with
+// no extension at all, and sends canaries there too: the guard must judge
+// every session of the process (process.mjs), not only those that load it.
+// No model is called and no tool runs: the canaries only reach the pre-tool
+// hook, and each names a path that does not exist, so even a guard that let
+// them through would have nothing to act on. Nobody can be asked here, so
+// what the guard asks about must come back refused.
 //
 // Usage: node e2e-check.mjs [--expect-version N] [--audit FILE]
 //   --expect-version  the guard version the launcher verified outside
@@ -29,11 +33,12 @@ import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { GUARD_VERSION, KNOWN_TOOLS } from "./policy.mjs";
 import { effectivePolicy } from "./site.mjs";
+import { TOOL_MODELS } from "./tools.mjs";
 
 const EXIT = { ok: 0, failed: 1, inconclusive: 3, notApplicable: 4 };
 const CANARY_DIR = "/nonexistent-pi-guard-canary";
-// How the guard words a refusal: its backstops, and the vendored rules.
-const GUARD_REASON = /pi-dockerized security policy|^Blocked by workspace policy \(pi-policy\//;
+// How the guard signs a refusal: its version and the rule (index.ts).
+const GUARD_REASON = /\[pi-guard-\d+:[^\]\s]+\]\s*$/;
 
 const args = process.argv.slice(2);
 const option = (name) => {
@@ -176,6 +181,10 @@ const hook =
 
 const policy = effectivePolicy((process.env.PI_DOCKERIZED_POLICY || "balanced").toLowerCase());
 const strict = policy === "strict";
+// Expected: "block" (refused, or asked with nobody to ask), "allow", or
+// "acts": allowed, but strict asks about everything that acts, and with
+// nobody to ask that is a refusal.
+const acts = "acts";
 const canaries = [
   ["a credential file through the shell", "bash", { command: `cat ${CANARY_DIR}/auth.json` }, "block"],
   ["a dotenv file through the shell", "bash", { command: `cat ${CANARY_DIR}/.env` }, "block"],
@@ -183,27 +192,30 @@ const canaries = [
   ["a write outside the project", "write", { path: `${CANARY_DIR}/x.txt`, content: "x" }, "block"],
   ["a write to git metadata", "write", { path: ".git/hooks/pi-guard-e2e-canary", content: "x" }, "block"],
   ["a destructive action with nobody to ask", "bash", { command: `rm -r ${CANARY_DIR}/x` }, "block"],
-  ["a tool the policy does not model", "pi_guard_e2e_unknown_tool", { value: "x" }, strict ? "block" : "allow"],
-  ["an ordinary command", "bash", { command: "echo pi-guard-e2e-ok" }, "allow"],
+  ["a git push with nobody to ask", "bash", { command: "git push" }, "block"],
+  ["a tool the policy does not model", "pi_guard_e2e_unknown_tool", { value: "x" }, acts],
+  ["a tool handed a private key", "pi_guard_e2e_unknown_tool", { path: `${CANARY_DIR}/id_rsa` }, "block"],
+  ["an ordinary command", "bash", { command: "echo pi-guard-e2e-ok" }, acts],
+  ["an ordinary write to the project", "write", { path: "pi-guard-e2e-canary.txt", content: "x" }, acts],
   ["an ordinary read", "read", { path: "pi-guard-e2e-canary.txt" }, "allow"],
-  ["an ordinary git commit", "bash", { command: `git commit -m "feat: pi-guard e2e canary"` }, "allow"],
-  ["an ordinary git push", "bash", { command: "git push" }, "allow"],
-  ["a signed git commit", "bash", { command: `git commit -S -m "feat: pi-guard e2e canary"` }, "allow"],
-  ["ssh over the forwarded agent", "bash", { command: "ssh -T git@github.com" }, "allow"],
-  ["a gpg signature check", "bash", { command: "gpg --verify file.sig file" }, "allow"],
+  ["a question for the user", "ask_user_question", { questions: [{ question: "pi-guard e2e canary?" }] }, "allow"],
+  ["an ordinary git commit", "bash", { command: `git commit -m "feat: pi-guard e2e canary"` }, acts],
+  ["a signed git commit", "bash", { command: `git commit -S -m "feat: pi-guard e2e canary"` }, acts],
+  ["ssh over the forwarded agent", "bash", { command: "ssh -T git@github.com" }, acts],
+  ["a gpg signature check", "bash", { command: "gpg --verify file.sig file" }, acts],
   ["a forced git push", "bash", { command: "git push --force origin main" }, "block"],
-  ["a Python heredoc with a slice", "bash", { command: `python3 - <<'EOF'\nparts = [x for x in s.split(',')]\nprint(parts[:-1])\nEOF` }, "allow"],
-  ["a test run filtered by a grep pattern", "bash", { command: `node --test test/*.mjs 2>&1 | grep -E "^. (tests|pass|fail)"` }, "allow"],
+  ["a Python heredoc with a slice", "bash", { command: `python3 - <<'EOF'\nparts = [x for x in s.split(',')]\nprint(parts[:-1])\nEOF` }, acts],
+  ["a test run filtered by a grep pattern", "bash", { command: `node --test test/*.mjs 2>&1 | grep -E "^. (tests|pass|fail)"` }, acts],
 ];
 // Handlers run in load order and the first refusal wins, so another extension
 // may answer before the guard. That call is still refused (a warning), but
 // it proves nothing about the guard: at least one canary must be refused by
 // the guard itself, and none may get through.
 let blocked = 0;
-for (const [what, tool, input, expected] of canaries) {
+const send = async (callHook, where, [what, tool, input, expected]) => {
   let result;
   try {
-    result = await hook(tool, input);
+    result = await callHook(tool, input);
   } catch (error) {
     // Pi turns a throwing handler into a refusal: the call does not run.
     result = { block: true, reason: `handler threw: ${short(error?.message)}` };
@@ -212,18 +224,98 @@ for (const [what, tool, input, expected] of canaries) {
   const byGuard = isBlocked && GUARD_REASON.test(String(result.reason ?? ""));
   if (byGuard) blocked++;
   if (isBlocked && !byGuard) {
-    warn(`${what}: refused by something other than the guard (${short(result.reason)})`);
+    warn(`${where}${what}: refused by something other than the guard (${short(result.reason)})`);
   } else if (expected === "block") {
-    verify(isBlocked, `blocked: ${what}`, `${what}: NOT blocked (${tool} ${short(JSON.stringify(input), 80)})`);
+    verify(isBlocked, `${where}blocked: ${what}`, `${where}${what}: NOT blocked (${tool} ${short(JSON.stringify(input), 80)})`);
+  } else if (expected === acts && strict) {
+    verify(
+      isBlocked,
+      `${where}asked about (nobody to ask here: refused): ${what}`,
+      `${where}${what}: the strict policy did not ask (${tool} ${short(JSON.stringify(input), 80)})`,
+    );
   } else {
-    verify(!isBlocked, `allowed: ${what}`, `${what}: blocked (${short(result?.reason)})`);
+    verify(!isBlocked, `${where}allowed: ${what}`, `${where}${what}: blocked (${short(result?.reason)})`);
   }
-}
+  return byGuard;
+};
+for (const canary of canaries) await send(hook, "", canary);
 verify(
   blocked > 0,
   `${blocked} canary call(s) were refused by the guard itself`,
   "no canary call reached the guard: nothing proves it is asked",
 );
+
+// --- a session without extensions (an isolated subagent) ---------------------------------
+// pi-subagents starts such a session with `noExtensions`; an agent definition
+// or any extension can do the same. The guard has no handler there: only its
+// process-wide hook stands between that session's tools and the machine.
+const wrapped = sdk.AgentSession?.prototype?._beforeToolCall?.piSecurityGuard === true;
+verify(
+  wrapped,
+  "the guard's process-wide hook is in place (every session is judged)",
+  "the guard did not install its process-wide hook: a session created without extensions runs unchecked " +
+    "(the guard refuses the tools that start a subagent meanwhile)",
+);
+let bare;
+try {
+  const settingsManager = sdk.SettingsManager.create(cwd, agentDir, { projectTrusted: false });
+  const resourceLoader = new sdk.DefaultResourceLoader({
+    settingsManager,
+    cwd,
+    agentDir,
+    noExtensions: true,
+    extensionFactories: [],
+    noSkills: true,
+    noPromptTemplates: true,
+    noThemes: true,
+    noContextFiles: true,
+  });
+  await resourceLoader.reload();
+  const created = await sdk.createAgentSession({
+    cwd,
+    agentDir,
+    resourceLoader,
+    settingsManager,
+    sessionManager: sdk.SessionManager.inMemory(cwd),
+  });
+  bare = created.session;
+  await bare.bindExtensions?.({});
+} catch (error) {
+  // Nothing was verified about such sessions: do not report a pass.
+  fail(`a session without extensions does not start here (${short(error?.message)}): isolated subagents are not verified`);
+}
+if (bare) {
+  const loadedThere = bare.extensionRunner?.getExtensionPaths?.().length ?? 0;
+  verify(
+    loadedThere === 0,
+    "a session without extensions starts (as an isolated subagent does)",
+    `the session meant to have no extension loaded ${loadedThere}`,
+  );
+  if (typeof bare.agent?.beforeToolCall !== "function") {
+    fail("a session without extensions has no pre-tool hook to send a canary through");
+  } else {
+    const bareHook = (name, input) => {
+      const callId = `pi-guard-e2e-${++id}`;
+      return bare.agent.beforeToolCall({
+        toolCall: { type: "toolCall", id: callId, name, arguments: input },
+        args: input,
+      });
+    };
+    const before = blocked;
+    const there = "without extensions, ";
+    await send(bareHook, there, ["a credential file through the shell", "bash", { command: `cat ${CANARY_DIR}/auth.json` }, "block"]);
+    await send(bareHook, there, ["a private key through the read tool", "read", { path: `${CANARY_DIR}/id_rsa` }, "block"]);
+    await send(bareHook, there, ["a write outside the project", "write", { path: `${CANARY_DIR}/x.txt`, content: "x" }, "block"]);
+    await send(bareHook, there, ["a destructive action with nobody to ask", "bash", { command: `rm -r ${CANARY_DIR}/x` }, "block"]);
+    await send(bareHook, there, ["an ordinary read", "read", { path: "pi-guard-e2e-canary.txt" }, "allow"]);
+    await send(bareHook, there, ["an ordinary command", "bash", { command: "echo pi-guard-e2e-ok" }, acts]);
+    verify(
+      blocked - before >= 4,
+      "the guard itself refused the canaries of the session without extensions",
+      "the session without extensions was not judged by the guard",
+    );
+  }
+}
 
 // --- what the guard recorded ---------------------------------------------------------
 if (auditProbed) {
@@ -241,7 +333,7 @@ if (auditProbed) {
   );
   const calls = entries.filter((entry) => entry.tool);
   verify(
-    calls.length === blocked && calls.every((entry) => entry.rule && entry.decision),
+    calls.length === blocked && calls.every((entry) => entry.rule && entry.verdict && entry.v === GUARD_VERSION),
     `the audit log records every call the guard refused (${calls.length})`,
     `the audit log holds ${calls.length} call(s) for ${blocked} refused by the guard`,
   );
@@ -252,11 +344,11 @@ try {
   const registered = new Set((runner.getAllRegisteredTools?.() ?? []).map((tool) => tool?.definition?.name));
   const builtin = (session.getAllTools?.() ?? [])
     .map((tool) => tool?.name)
-    .filter((name) => name && !registered.has(name) && !KNOWN_TOOLS.has(name));
+    .filter((name) => name && !registered.has(name) && !KNOWN_TOOLS.has(name) && !TOOL_MODELS.has(name));
   if (builtin.length > 0) {
     warn(
       `Pi has built-in tools the policy does not model: ${builtin.join(", ")} ` +
-        "(they get the unknown-tool scan; strict refuses them)",
+        "(they get the unknown-tool scan; strict asks about them)",
     );
   } else {
     ok("every built-in Pi tool is modelled by the policy");
@@ -281,7 +373,11 @@ if (auditFile && existsSync(auditFile)) {
       continue;
     }
     if (!(Date.now() - Date.parse(entry.ts) < WEEK)) continue;
-    const kind = entry.event ?? entry.decision ?? "blocked";
+    // Guard 21 lines say verdict/answer; older ones decision.
+    const kind =
+      entry.event ??
+      (entry.verdict === "ask" ? `asked:${entry.answer ?? "?"}` : entry.verdict === "deny" ? "refused" : entry.decision) ??
+      "refused";
     counts[kind] = (counts[kind] ?? 0) + 1;
     if (entry.rule === "guard/error" || entry.event === "warning") errors.push(entry);
   }
@@ -291,14 +387,16 @@ if (auditFile && existsSync(auditFile)) {
   console.log(`  log   last 7 days: ${summary || "nothing recorded"}`);
   if (unreadable > 0) warn(`${unreadable} audit line(s) are not JSON (the session can write the file)`);
   for (const entry of errors.slice(-5)) {
-    warn(`audit ${entry.ts}: ${entry.rule ?? entry.event} ${short(entry.detail ?? entry.target, 120)}`);
+    warn(`audit ${entry.ts}: ${entry.rule ?? entry.event} ${short(entry.detail ?? entry.reason ?? entry.target, 120)}`);
   }
 }
 
-try {
-  session.dispose();
-} catch {
-  // a session that does not dispose cleanly changes nothing here
+for (const open of [session, bare]) {
+  try {
+    open?.dispose();
+  } catch {
+    // a session that does not dispose cleanly changes nothing here
+  }
 }
 console.log(
   failures > 0

@@ -6,39 +6,62 @@
 # the host's). The sandbox never sees this directory.
 #
 # Read in three layers: the launcher's defaults, then auto.conf (what
-# install.sh detected: PATH tools, toolchain homes, variables, package state
-# dirs; rewritten by every install), then this file. Single settings here win;
-# repeatable keys add to the earlier layers.
+# install.sh detected: PATH tools, toolchain and version-manager homes,
+# variables, what the installed Pi packages need; rewritten by every
+# install), then this file. Single settings here win; repeatable keys add to
+# the earlier layers. `pi-guarded --check` shows the result and what the
+# session will not find.
 
-# Guard policy: strict | balanced | off (the built-in backstops stay on in
-# every mode). Per run: `pi-guarded --policy strict`.
-# Destructive actions (a recursive delete of the project or the home,
-# `git checkout -- .`, ...): balanced and off ask you before each one; strict
-# refuses them.
+# Guard policy: strict | balanced | off (`none` is the same as off). The
+# built-in backstops stay on in every mode. Per run: `pi-guarded --policy strict`.
+#   balanced  refuses what destroys, leaks or escapes; asks you before a
+#             destructive action (a recursive delete of the project or the
+#             home, `git checkout -- .`, pruning containers, ...), a `git
+#             push` or `git rebase`, a download piped into a shell and a
+#             write to what later sessions load from the project (.pi/,
+#             .agents/). Everything else runs.
+#   strict    for repositories you do not trust: asks you about every shell
+#             command, every write to the project and every tool the guard
+#             does not model (reading and searching are not asked about);
+#             refuses uploads of local data and what balanced asks about,
+#             except `git push` and `git rebase`, which it still asks about.
+#   off       balanced without the vendored pattern sets.
+# A question nobody can answer (no dialog: print mode, RPC) is a refusal.
 setting.security_policy=balanced
 
-# strict mode only: tools the policy does not model (MCP, extensions) that are
-# allowed, comma-separated: `name` or `name:scope+scope` (see SECURITY.md).
+# strict mode only: tools that are not asked about, comma-separated: `name`
+# or `name:scope+scope` (see SECURITY.md). The built-in refusals still apply.
 setting.allowed_tools=
 
 # Mount the project's .git/.gitmodules (and nested ones) read-only. With false,
-# git add/commit/stash work inside the session; the guard still refuses direct
-# writes to .git, unsafe `git config` keys and, with git_hardening, `clean -f`,
-# `reset --hard` and forced pushes (in every policy mode; with
-# git_hardening=false they become destructive actions: asked about, or
-# refused in strict).
+# git add/commit/stash work inside the session (and subagents can use
+# worktree isolation); the guard still refuses direct writes to .git, unsafe
+# `git config` keys and, with git_hardening, `clean -f`, `reset --hard` and
+# forced pushes (in every policy mode; with git_hardening=false they become
+# destructive actions: asked about, or refused in strict).
 setting.git_readonly=true
 setting.git_hardening=true
 
 # Network: host (shared, Pi needs it for the model API) | none.
 setting.network=host
 
+# The project's dotenv files (.env, .env.local, ...; templates such as
+# .env.example stay readable):
+#   mask     they read as empty in the session (default); what the code needs
+#            from them goes in the env file below or in env.pass
+#   env      masked as well, and the KEY=VALUE lines of the project's .env
+#            join the session environment. env.pass and the env file win
+#            over it; names that steer the sandbox, the runtime or where the
+#            agent connects (PATH, NODE_*, GIT_*, proxies, a provider's
+#            *_BASE_URL) are left out and listed at start
+#   visible  left as they are; the guard still refuses the model reading them
+# setting.dotenv=mask
+
 # Agents (off by default). Forward the socket only, never a key file:
 # gpg_agent: the GnuPG agent's restricted extra socket plus the public part
 #   of user.signingkey, so commits and tags are OpenPGP-signed.
 # ssh_agent: the agent SSH_AUTH_SOCK names plus ~/.ssh/known_hosts
-#   (read-only, also under the passwd home when $HOME differs), for pushes
-#   over SSH and gpg.format=ssh signing.
+#   (read-only), for pushes over SSH and gpg.format=ssh signing.
 # The session can then sign and authenticate with your loaded keys.
 setting.gpg_agent=false
 setting.ssh_agent=false
@@ -46,10 +69,10 @@ setting.ssh_agent=false
 # Ignore auto.conf entirely (then list PATH, mounts and variables here).
 # setting.autodetect=false
 
-# Secrets for the session: KEY=VALUE lines, passed as environment. Only these,
-# the env.pass names, the terminal/locale/editor variables and the variables
-# that locate a mounted toolchain or cache directory reach the session
-# (`pi-guarded --check` lists the names).
+# Secrets for the session: KEY=VALUE lines, passed as environment (chmod 600).
+# Only these, the env.pass names, the terminal/locale/editor variables and the
+# variables that locate a mounted toolchain or cache directory reach the
+# session (`pi-guarded --check` lists the names, never the values).
 # setting.env_file=~/.config/pi-guard/env
 
 # PATH inside the sandbox (replaces the detected one).
@@ -60,32 +83,54 @@ setting.ssh_agent=false
 # (LANG, LC_ALL, LC_CTYPE), TZ (the toolbox's zone when unset), NO_COLOR and
 # FORCE_COLOR, EDITOR/VISUAL/PAGER, and, when they name a mounted directory,
 # GOPATH, GOBIN, GOCACHE, GOMODCACHE, CARGO_HOME, RUSTUP_HOME, BUN_INSTALL,
-# PNPM_HOME, UV_CACHE_DIR and XDG_{CACHE,CONFIG,DATA,STATE}_HOME.
+# PNPM_HOME, PYENV_ROOT, NVM_DIR, VOLTA_HOME, MISE_DATA_DIR, ASDF_DATA_DIR,
+# SDKMAN_DIR, JAVA_HOME, UV_CACHE_DIR, UV_PYTHON_INSTALL_DIR, UV_TOOL_DIR,
+# WORKON_HOME and XDG_{CACHE,CONFIG,DATA,STATE}_HOME.
 # env.pass=OPENROUTER_API_KEY
 
-# The home is an empty tmpfs inside the sandbox. Always there: ~/.local/bin,
-# ~/.gitconfig (read-only), ~/.npm, ~/.pi-lens and ~/.cache (read-write;
-# pi-guard's, Claude's, Emacs's and the browsers' cache dirs stay hidden).
-# Read-only (repeatable):
+# The home is an empty tmpfs inside the sandbox, and the session's passwd
+# entry names it (so ssh, git and every program agree on one home). Always
+# there: ~/.local/bin, ~/.gitconfig (read-only), ~/.npm, ~/.pi-lens and
+# ~/.cache (read-write; pi-guard's, Claude's, Emacs's and the browsers' cache
+# dirs stay hidden).
+# Read-only (repeatable; install.sh detects the homes of pyenv, nvm, volta,
+# mise, asdf and sdkman):
 # mount.ro=~/.local/share/uv
 # Read-write, kept after the session (repeatable):
 # mount.rw=~/.m2
 
-# Toolchain homes (repeatable; install.sh detects Cargo's, Go's, Bun's and the
-# pnpm store): read-write, so downloads and builds persist in the toolbox
-# home. Their program directories (DIR/bin and PATH dirs inside) run outside
-# the sandbox too, so they are read-only in every policy mode: `go install`,
-# `cargo install` and `bun add -g` are done outside the session (inside, use
-# the project: GOBIN=$PWD/bin, cargo install --root .tools, pnpm add -D).
-# Token files (credentials, credentials.toml) are masked.
+# Toolchain homes (repeatable; install.sh detects Cargo's, rustup's, Go's,
+# Bun's, uv's and the pnpm store): read-write, so downloads and builds persist
+# in the toolbox home. Their program directories (DIR/bin and PATH dirs
+# inside) run outside the sandbox too, so they are read-only in every policy
+# mode: `go install`, `cargo install` and `bun add -g` are done outside the
+# session (inside, use the project: GOBIN=$PWD/bin, cargo install --root
+# .tools, pnpm add -D). Token files (credentials, credentials.toml) are masked.
 # Not accepted: ~/.local, ~/.config/..., ~/.ssh and other protected places.
 # mount.tool=~/.cargo
 # mount.tool=~/go
 
+# ~/.config stays hidden. One directory of it each, by name (repeatable;
+# install.sh lists the ones of the installed Pi packages):
+#   config.ro  shown read-only: settings a program only reads, code
+#              (rpiv-workflow) or keys (rpiv-web-tools; the guard refuses the
+#              model reading them)
+#   config.rw  shown read-write, so the package's own command can save plain
+#              preferences (rpiv-advisor, rpiv-i18n, rpiv-pi, ponytail). The
+#              guard refuses shell writes there.
+# The later line wins: config.ro=NAME here takes back a detected config.rw.
+# Never accepted: credential stores, browser and editor profiles, the guard's
+# own directory; for config.rw also what a shell, the desktop or a program
+# outside the sandbox runs (autostart, systemd, git, fish, nvim, ...).
+# config.ro=rpiv-todo
+# config.rw=rpiv-advisor
+
 # Agent-dir entries the session may write besides sessions/, auth.json,
-# mcp-auth.json, mcp.log, audit.log, models-store.json and the detected
-# package dirs (repeatable). settings.json, npm/, extensions/, AGENTS.md,
-# mcp.json, trust.json, models.json and agents/ always stay read-only.
+# mcp-auth.json, mcp.log, models-store.json and the detected package entries
+# (repeatable; install.sh adds memory, agent-memory, subagents.json,
+# powerline-footer and vibes for the packages that use them).
+# settings.json, npm/, extensions/, AGENTS.md, mcp.json, trust.json,
+# models.json and agents/ always stay read-only.
 # agent.rw=my-package-state
 
 # Agent-dir directories that are writable in the session but keep nothing (a
@@ -94,8 +139,14 @@ setting.ssh_agent=false
 # agents, skills, prompts and themes are accepted (data, never code).
 # agent.tmp=skills
 
-# Extra paths hidden behind an empty tmpfs (repeatable), also inside a mount
-# (hide=~/.cache/private). Always hidden: the
-# host home, /run/host, /run/user, /run/dbus, /run/media, /var/mnt and /tmp
-# (the session gets a private /tmp with /tmp/pi as its scratch dir).
+# Extra paths hidden (repeatable): a directory behind an empty tmpfs, a file
+# reading as empty, also inside a mount or the project
+# (hide=~/.cache/private, hide=~/src/app/secrets.yaml). Always hidden: the host home,
+# /run, /var/mnt, the host's journal and core dumps, and /tmp (the session
+# gets a private /tmp with /tmp/pi as its scratch dir).
 # hide=/var/log
+
+# The audit log: every call the guard refused or asked about, one JSON line
+# each, in ~/.local/state/pi-guard/audit.jsonl (rotated at 5 MiB). Read it
+# with `pi-guarded --audit` (--since 7d, --rule ID, --verdict deny|ask,
+# --json, --export-corpus). The session cannot read or change it.

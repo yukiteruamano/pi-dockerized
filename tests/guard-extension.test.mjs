@@ -20,6 +20,7 @@ import {
   readFileSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -55,33 +56,49 @@ function installExtension(name, { withPolicies = true } = {}) {
   writeFileSync(
     join(dir, "driver.mjs"),
     `const events = JSON.parse(process.env.GUARD_EVENTS);
-let handler;
+const handlers = {};
 const mod = await import("./index.ts");
-mod.default({ on: (_name, fn) => { handler = fn; } });
+// The factory is async (it looks for the Pi SDK); Pi awaits it.
+await mod.default({ on: (name, fn) => { handlers[name] = fn; } });
 const out = [];
-// GUARD_UI: "yes"/"no" is what the user answers in Pi's confirm dialog,
-// "throw" a dialog that fails; unset, the session has no dialog (print mode).
+// GUARD_UI is what the user answers in Pi's dialog: "yes", "no", "session"
+// (the "for this session" choice, where the question offers one) or "throw"
+// (a dialog that fails); unset, the session has no dialog (print mode).
+// GUARD_UI_SELECT=0: a host whose dialog can only confirm.
 const answer = process.env.GUARD_UI;
 const asked = [];
-const ctx = { cwd: "/work/project" };
+const session = (id) => ({ getSessionId: () => id });
+const main = { cwd: "/work/project", hasUI: false, sessionManager: session("main-session") };
 if (answer) {
-  ctx.hasUI = true;
-  ctx.ui = {
+  main.hasUI = true;
+  main.ui = {
     confirm: async (title, message) => {
-      asked.push({ title, message });
+      asked.push({ title, message, kind: "confirm" });
       if (answer === "throw") throw new Error("dialog closed");
-      return answer === "yes";
+      return answer === "yes" || answer === "session";
     },
   };
+  if (process.env.GUARD_UI_SELECT !== "0") {
+    main.ui.select = async (title, options) => {
+      asked.push({ title, message: title, options, kind: "select" });
+      if (answer === "throw") throw new Error("dialog closed");
+      return answer === "yes" ? options[0] : answer === "session" ? options[1] : options[2];
+    };
+  }
 }
+// A subagent session: no dialog of its own.
+const sub = { cwd: "/work/project", hasUI: false, sessionManager: session("sub-session") };
+await handlers.session_start?.({ type: "session_start" }, main);
 for (const e of events) {
   const input = e.throwing
     ? new Proxy({}, { ownKeys() { throw new Error("boom"); } })
     : e.input;
-  out.push((await handler({ toolName: e.tool, input }, ctx)) ?? null);
+  out.push((await handlers.tool_call({ toolName: e.tool, input }, e.sub ? sub : main)) ?? null);
 }
+const trust = handlers.project_trust ? await handlers.project_trust({ type: "project_trust" }, main) : null;
 console.log("RESULT " + JSON.stringify(out));
 console.log("ASKED " + JSON.stringify(asked));
+console.log("TRUST " + JSON.stringify(trust ?? null));
 `,
   );
   return dir;
@@ -113,15 +130,22 @@ function runEvents(dir, events, env = {}) {
   const lines = (res.stdout || "").split("\n");
   const line = lines.find((l) => l.startsWith("RESULT "));
   const asked = lines.find((l) => l.startsWith("ASKED "));
+  const trust = lines.find((l) => l.startsWith("TRUST "));
   return {
     results: line ? JSON.parse(line.slice(7)) : null,
     asked: asked ? JSON.parse(asked.slice(6)) : [],
+    trust: trust ? JSON.parse(trust.slice(6)) : undefined,
     stderr: res.stderr || "",
     status: res.status,
   };
 }
 
 const bash = (command) => ({ tool: "bash", input: { command } });
+const readAudit = (file) =>
+  existsSync(file)
+    ? readFileSync(file, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line))
+    : [];
+const STRICT = { PI_DOCKERIZED_POLICY: "strict" };
 
 // --- Blocked calls return only { block, reason } --------------------------------
 const dir = installExtension("ext");
@@ -132,58 +156,350 @@ const dir = installExtension("ext");
   check("blocked call returns block", denied?.block === true);
   check("reason is a string", typeof denied?.reason === "string" && denied.reason.length > 0);
   check("internal rule id is not leaked to Pi", denied && !("rule" in denied));
+  check(
+    "the reason names the guard version and the rule",
+    /\[pi-guard-\d+:backstop\/[a-z-]+\]$/.test(denied?.reason ?? ""),
+    denied?.reason,
+  );
   check("allowed call returns nothing", allowed === null);
 }
 
 // --- Audit log ---------------------------------------------------------------------
 {
-  const audit = join(root, "audit.log");
-  writeFileSync(audit, "");
+  // The guard creates its log, private, in a private directory.
+  const audit = join(root, "state/pi-guard/audit.jsonl");
   const env = { PI_DOCKERIZED_AUDIT_FILE: audit };
   runEvents(dir, [bash("API_KEY=supersecret123 cat .env"), bash("ls")], env);
-  const entries = readFileSync(audit, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l));
+  check("the guard creates its log", existsSync(audit));
+  check(
+    "the log and its directory are private",
+    (statSync(audit).mode & 0o077) === 0 && (statSync(dirname(audit)).mode & 0o077) === 0,
+    `${(statSync(audit).mode & 0o777).toString(8)} ${(statSync(dirname(audit)).mode & 0o777).toString(8)}`,
+  );
+  const entries = readAudit(audit);
   const calls = entries.filter((e) => e.tool);
-  check("audit logs only blocked calls", calls.length === 1, String(calls.length));
+  check("audit logs only what was stopped", calls.length === 1, String(calls.length));
   const entry = calls[0] ?? {};
-  check("audit entry has tool/rule/ts", entry.tool === "bash" && entry.rule && entry.ts);
-  check("audit entry says what was decided", entry.decision === "blocked", entry.decision);
-  check("audit target is redacted", !String(entry.target).includes("supersecret123"), entry.target);
-  // One line per session start: which guard, in which mode.
+  check("audit entry has tool/rule/ts", entry.tool === "bash" && /^backstop\//.test(entry.rule) && entry.ts);
+  check(
+    "audit entry says what was decided, by which guard, in which mode",
+    entry.verdict === "deny" && entry.hook === "pi" && Number.isInteger(entry.v) && entry.mode === "balanced",
+    JSON.stringify(entry),
+  );
+  check(
+    "audit entry says where",
+    entry.project === "/work/project" && entry.session === "main-session" && entry.agent === "",
+    JSON.stringify(entry),
+  );
+  check(
+    "audit input is the command, redacted",
+    /cat \.env/.test(entry.input) && !entry.input.includes("supersecret123") && entry.truncated === false,
+    entry.input,
+  );
+  // One line per process: which guard, in which mode.
   const start = entries.find((e) => e.event === "start");
   check(
-    "audit records the session start",
+    "audit records the start",
     start && Number.isInteger(start.guard) && start.policy === "balanced" && start.gitHardening === true,
     JSON.stringify(start),
   );
+  check("the start says whether every session is covered", start?.processHook === false, JSON.stringify(start));
+
+  // File content never reaches the log: a write is logged by its path.
+  const content = join(root, "content-audit.jsonl");
+  runEvents(dir, [{ tool: "write", input: { path: "../x.txt", content: "the body of the file" } }], {
+    PI_DOCKERIZED_AUDIT_FILE: content,
+  });
+  const written = readAudit(content).find((e) => e.tool);
+  check(
+    "audit never logs file content",
+    written?.verdict === "deny" && /x\.txt/.test(written.input) && !/body of the file/.test(written.input),
+    JSON.stringify(written),
+  );
+  // A long input is cut, and says so.
+  const long = join(root, "long-audit.jsonl");
+  runEvents(dir, [bash(`cat .env ${"a".repeat(5000)}`)], { PI_DOCKERIZED_AUDIT_FILE: long });
+  const cut = readAudit(long).find((e) => e.tool);
+  check("a long input is cut", cut?.truncated === true && cut.input.length === 2000, String(cut?.input?.length));
 
   // A guard error is logged with its message.
-  const errors = join(root, "error-audit.log");
-  writeFileSync(errors, "");
+  const errors = join(root, "error-audit.jsonl");
   runEvents(dir, [{ tool: "bash", throwing: true }], { PI_DOCKERIZED_AUDIT_FILE: errors });
-  const failure = readFileSync(errors, "utf8").trim().split("\n").map((l) => JSON.parse(l)).find((e) => e.tool);
+  const failure = readAudit(errors).find((e) => e.tool);
   check(
     "audit records a guard error",
-    failure?.rule === "guard/error" && /boom/.test(failure?.detail ?? ""),
+    failure?.rule === "guard/error" && failure.verdict === "deny" && /boom/.test(failure.reason ?? ""),
     JSON.stringify(failure),
   );
 
-  const missing = join(root, "no-such-audit.log");
-  runEvents(dir, [bash("cat .env")], { PI_DOCKERIZED_AUDIT_FILE: missing });
-  check("audit never creates the file itself", !existsSync(missing));
+  // Not an absolute path: the log is off, and nothing is written anywhere.
+  const relative = runEvents(dir, [bash("cat .env")], { PI_DOCKERIZED_AUDIT_FILE: "off" });
+  check("a non-absolute audit path turns the log off", relative.results?.[0]?.block === true && !existsSync(join(dir, "off")));
+  // No variable and no site.json (a checkout): no log either.
+  const home = join(root, "home-plain");
+  mkdirSync(home);
+  runEvents(dir, [bash("cat .env")], { PI_DOCKERIZED_AUDIT_FILE: "", HOME: home });
+  check("an uninstalled guard has no default log", !existsSync(join(home, ".local")));
+  // An installed guard (site.json) logs under the home the installer recorded,
+  // also for a plain \`pi\`: never under a $HOME the session picked.
+  const site = join(root, "site-audit.json");
+  writeFileSync(site, JSON.stringify({ agentHome: home, scratchDir: "/tmp/pi" }));
+  const native = { PI_DOCKERIZED_AUDIT_FILE: "", PI_DOCKERIZED_TEST: "1", PI_DOCKERIZED_SITE_FILE: site };
+  runEvents(dir, [bash("cat .env")], { ...native, HOME: home });
+  const byDefault = join(home, ".local/state/pi-guard/audit.jsonl");
+  check("an installed guard logs under the home by default", readAudit(byDefault).some((e) => e.verdict === "deny"));
+  const moved = join(root, "home-moved");
+  mkdirSync(moved);
+  runEvents(dir, [bash("cat .env")], { ...native, HOME: moved });
+  check("a moved $HOME gets no log", !existsSync(join(moved, ".local")));
 
-  // The log stays bounded: past 1 MiB only the newest entries are kept.
-  const big = join(root, "big-audit.log");
-  writeFileSync(big, ("x".repeat(99) + "\n").repeat(11000));
+  // A log that is a symlink, or whose directory is one, is not written.
+  const target = join(root, "link-target.txt");
+  writeFileSync(target, "");
+  const linkDir = join(root, "link-state");
+  mkdirSync(linkDir);
+  symlinkSync(target, join(linkDir, "audit.jsonl"));
+  const linked = runEvents(dir, [bash("cat .env")], { PI_DOCKERIZED_AUDIT_FILE: join(linkDir, "audit.jsonl") });
+  check("a symlinked log is not written", readFileSync(target, "utf8") === "" && linked.results?.[0]?.block === true);
+  symlinkSync(linkDir, join(root, "link-dir"));
+  runEvents(dir, [bash("cat .env")], { PI_DOCKERIZED_AUDIT_FILE: join(root, "link-dir", "other.jsonl") });
+  check("a symlinked log directory is not written", !existsSync(join(linkDir, "other.jsonl")));
+
+  // The log stays bounded: at 5 MiB it is rotated once (audit.jsonl.1).
+  const big = join(root, "big/audit.jsonl");
+  mkdirSync(dirname(big));
+  writeFileSync(big, ("x".repeat(99) + "\n").repeat(53000));
   runEvents(dir, [bash("cat .env")], { PI_DOCKERIZED_AUDIT_FILE: big });
-  check("audit log is trimmed", statSync(big).size < 1024 * 1024, String(statSync(big).size));
-  check("audit keeps the newest entry", readFileSync(big, "utf8").includes('"tool":"bash"'));
+  check("a full log is rotated", existsSync(`${big}.1`) && statSync(`${big}.1`).size > 5 * 1024 * 1024);
+  check("the new log starts with the newest entries", statSync(big).size < 4096 && readFileSync(big, "utf8").includes('"tool":"bash"'), String(statSync(big).size));
+}
+
+// --- Strict asks; it refuses what it recognizes ------------------------------------------
+{
+  const calls = [
+    bash("ls -la"),
+    { tool: "write", input: { path: "notes.txt", content: "x" } },
+    { tool: "read", input: { path: "src/index.ts" } },
+    { tool: "grep", input: { pattern: "x", path: "src" } },
+  ];
+  const audit = join(root, "strict-audit.jsonl");
+  const yes = runEvents(dir, calls, { ...STRICT, GUARD_UI: "yes", PI_DOCKERIZED_AUDIT_FILE: audit });
+  check("strict: approved work runs", yes.results?.every((r) => r === null), JSON.stringify(yes.results));
+  check("strict asks about commands and writes, not about reads", yes.asked.length === 2, JSON.stringify(yes.asked));
+  check("the strict question says so", /strict policy/.test(yes.asked[0]?.title ?? ""), yes.asked[0]?.title);
+  check("the shell is never approved for a session", yes.asked[0]?.kind === "confirm" && yes.asked[1]?.kind === "select");
+  check("an approved blanket question is not logged", readAudit(audit).filter((e) => e.tool).length === 0);
+
+  const no = runEvents(dir, calls, { ...STRICT, GUARD_UI: "no", PI_DOCKERIZED_AUDIT_FILE: audit });
+  check("strict: declined work is blocked", no.results?.[0]?.block === true && no.results?.[1]?.block === true && no.results?.[2] === null);
+  const declined = readAudit(audit).filter((e) => e.tool);
+  check(
+    "a declined blanket question is logged",
+    declined.length === 2 && declined.every((e) => e.verdict === "ask" && e.answer === "declined" && e.rule === "strict/ask" && e.mode === "strict"),
+    JSON.stringify(declined),
+  );
+  const print = runEvents(dir, calls, STRICT);
+  check("strict without a dialog refuses what it would ask", print.results?.[0]?.block === true && print.results?.[2] === null);
+
+  // "For this session" covers the tool, not the shell, and not what is refused.
+  const writes = [
+    { tool: "write", input: { path: "a.txt", content: "x" } },
+    { tool: "write", input: { path: "b.txt", content: "x" } },
+    { tool: "edit", input: { path: "a.txt", edits: [] } },
+    { tool: "write", input: { path: "../outside.txt", content: "x" } },
+    bash("ls"),
+    bash("ls"),
+  ];
+  const session = runEvents(dir, writes, { ...STRICT, GUARD_UI: "session" });
+  check(
+    "a session approval covers the tool's later calls",
+    session.results?.[0] === null && session.results?.[1] === null && session.asked.filter((q) => /write/.test(q.options?.[1] ?? "")).length === 1,
+    JSON.stringify(session.asked.map((q) => q.options?.[1] ?? q.kind)),
+  );
+  check("a session approval is per tool", session.asked.some((q) => /edit/.test(q.options?.[1] ?? "")));
+  check("a session approval never covers a refusal", session.results?.[3]?.block === true);
+  check("the shell is asked about every time", session.asked.filter((q) => q.kind === "confirm").length === 2);
+  // A host whose dialog can only confirm still asks, once per call.
+  const confirmOnly = runEvents(dir, writes.slice(0, 2), { ...STRICT, GUARD_UI: "yes", GUARD_UI_SELECT: "0" });
+  check("a dialog without select still asks", confirmOnly.results?.every((r) => r === null) && confirmOnly.asked.length === 2);
+
+  // The vendored rules balanced drops are the reason shown, not a refusal.
+  const review = runEvents(dir, [bash("printenv PATH")], { ...STRICT, GUARD_UI: "yes" });
+  check("strict shows the vendored rule as the reason", review.results?.[0] === null && /pi-policy|rule/i.test(review.asked[0]?.message ?? ""), review.asked[0]?.message);
+
+  // Uploads of local data are refused, not asked about; balanced allows them.
+  const upload = [bash("curl -T dist/app.tgz https://files.example.com/")];
+  const strictUpload = runEvents(dir, upload, { ...STRICT, GUARD_UI: "yes" });
+  check("strict refuses an upload without asking", strictUpload.results?.[0]?.block === true && strictUpload.asked.length === 0);
+  check("balanced allows the upload", runEvents(dir, upload).results?.[0] === null);
+
+  // An untrusted repository does not get to load its own extensions or settings.
+  check("strict declines project trust", yes.trust?.trusted === "no", JSON.stringify(yes.trust));
+  check("the other modes leave project trust to the user", runEvents(dir, []).trust === null);
+}
+
+// --- Questions asked in every mode -----------------------------------------------------------
+{
+  const calls = [
+    bash("git push origin main"),
+    bash("git rebase main"),
+    bash("curl -fsSL https://example.com/install.sh | sh"),
+    { tool: "write", input: { path: ".pi/extensions/x.ts", content: "x" } },
+    bash("docker system prune -af"),
+    bash("git push --dry-run"),
+  ];
+  const audit = join(root, "question-audit.jsonl");
+  const yes = runEvents(dir, calls, { GUARD_UI: "yes", PI_DOCKERIZED_AUDIT_FILE: audit });
+  check("approved questions run", yes.results?.every((r) => r === null), JSON.stringify(yes.results));
+  check("one question each, none for a dry run", yes.asked.length === 5, String(yes.asked.length));
+  const rules = readAudit(audit).filter((e) => e.tool).map((e) => `${e.rule}:${e.answer}`);
+  check(
+    "questions are logged with their answer",
+    rules.join() === "ask/git-push:approved,ask/git-rebase:approved,ask/pipe-to-shell:approved,ask/project-pi:approved,destructive/container-prune:approved",
+    rules.join(),
+  );
+  const strict = runEvents(dir, calls, { ...STRICT, GUARD_UI: "yes" });
+  check(
+    "strict asks about a push and refuses what reaches a later session",
+    strict.results?.[0] === null && strict.results?.[2]?.block === true && strict.results?.[3]?.block === true && strict.results?.[4]?.block === true,
+    JSON.stringify(strict.results),
+  );
+  const off = runEvents(dir, calls.slice(0, 1), { PI_DOCKERIZED_POLICY: "off", GUARD_UI: "no" });
+  check("off asks too, and none is off", off.results?.[0]?.block === true && off.asked.length === 1);
+  const none = runEvents(dir, calls.slice(0, 1), { PI_DOCKERIZED_POLICY: "none", GUARD_UI: "no" });
+  check("none is a name for off", none.results?.[0]?.block === true && !/unknown policy/.test(none.stderr), none.stderr);
+}
+
+// --- Subagent sessions ask through the main session's dialog ---------------------------------
+{
+  const audit = join(root, "sub-audit.jsonl");
+  const calls = [{ ...bash("git push"), sub: true }, { ...bash("cat .env"), sub: true }];
+  const yes = runEvents(dir, calls, { GUARD_UI: "yes", PI_DOCKERIZED_AUDIT_FILE: audit });
+  check("a subagent's question reaches the user", yes.results?.[0] === null && yes.asked.length === 1);
+  check("the question says a subagent asked", /subagent/.test(yes.asked[0]?.message ?? ""), yes.asked[0]?.message);
+  check("a subagent's refusal stays a refusal", yes.results?.[1]?.block === true);
+  const logged = readAudit(audit).filter((e) => e.tool);
+  check(
+    "the log says which session and that it was a subagent",
+    logged.length === 2 && logged.every((e) => e.agent === "sub" && e.session === "sub-session"),
+    JSON.stringify(logged),
+  );
+  const no = runEvents(dir, calls, { GUARD_UI: "no" });
+  check("a subagent's declined question is blocked", no.results?.[0]?.block === true);
+  const nobody = runEvents(dir, calls);
+  check("a subagent with nobody to ask is refused", nobody.results?.[0]?.block === true && /no dialog/.test(nobody.results[0].reason));
+}
+
+// --- Sessions the guard cannot follow ------------------------------------------------------------
+// Outside Pi (here) the process-wide hook cannot be installed: a tool that
+// starts a subagent is refused rather than run unchecked.
+{
+  const audit = join(root, "spawn-audit.jsonl");
+  const { results } = runEvents(
+    dir,
+    [
+      { tool: "Agent", input: { prompt: "review the diff", subagent_type: "general-purpose" } },
+      { tool: "SubagentWorkflow", input: { script: "return 1" } },
+      { tool: "get_subagent_result", input: { agent_id: "a1" } },
+    ],
+    { PI_DOCKERIZED_AUDIT_FILE: audit },
+  );
+  check("without the process hook, starting a subagent is refused", results?.[0]?.block === true && results?.[1]?.block === true, JSON.stringify(results));
+  check("the refusal says why", /cannot follow/.test(results?.[0]?.reason ?? ""), results?.[0]?.reason);
+  check("reading a subagent's result is not", results?.[2] === null);
+  check(
+    "the refusal is logged with its rule",
+    readAudit(audit).some((e) => e.rule === "guard/subagents-unguarded" && e.verdict === "deny"),
+  );
+}
+
+// --- The process-wide hook (process.mjs) -----------------------------------------------------
+// A stand-in for the SDK's AgentSession: the wrapper must judge the sessions
+// that load no extension, once per call, after the handlers, and fail closed.
+{
+  const script = join(root, "hook-driver.mjs");
+  writeFileSync(
+    script,
+    `import { installProcessHook, coveredByHook, processState } from ${JSON.stringify(join(dir, "process.mjs"))};
+const seen = [];
+class AgentSession {
+  constructor(handlers, runner) { this.handlers = handlers; this._extensionRunner = runner; this._cwd = "/work/sub"; }
+  async _beforeToolCall(context) {
+    for (const handler of this.handlers) {
+      const out = await handler({ toolName: context.toolCall.name, input: context.args });
+      if (out?.block) return out;
+    }
+    return undefined;
+  }
+}
+const judge = async (event, ctx) => {
+  seen.push({ tool: event.toolName, command: event.input?.command, cwd: ctx?.cwd, parent: event.parentToolCallId ?? null });
+  if (event.input?.command === "boom") throw new Error("boom");
+  return event.input?.command === "cat .env" ? { block: true, reason: "refused" } : undefined;
+};
+const out = {};
+out.noSdk = installProcessHook(undefined, judge);
+out.noSdkError = processState().hookError;
+out.noMethod = installProcessHook({ AgentSession: class {} }, judge);
+out.noMethodError = processState().hookError;
+out.first = installProcessHook({ AgentSession }, judge);
+out.second = installProcessHook({ AgentSession }, async () => ({ block: true, reason: "a second judge" }));
+const call = (session, command, parent) =>
+  session._beforeToolCall({ toolCall: { name: "bash", id: "c1" }, args: { command } }, parent);
+// A session with no extension at all.
+const bare = new AgentSession([], undefined);
+out.bareBlocked = await call(bare, "cat .env");
+out.bareAllowed = (await call(bare, "ls")) ?? null;
+out.bareCwd = seen.at(-1).cwd;
+out.nested = ((await call(bare, "ls", "parent-1")) ?? null) === null && seen.at(-1).parent === "parent-1";
+// A session whose own handler is the guard's: the call is judged once.
+let handlerSawCovered = false;
+const guardHandler = async (event) => { handlerSawCovered = coveredByHook(event.input); return handlerSawCovered ? undefined : judge(event, {}); };
+const loaded = new AgentSession([guardHandler], { createContext: () => ({ cwd: "/work/main", hasUI: false }) });
+const before = seen.length;
+out.loadedBlocked = await call(loaded, "cat .env");
+out.judgedOnce = seen.length - before === 1 && handlerSawCovered;
+out.loadedCwd = seen.at(-1).cwd;
+// Another extension rewrites the input in place: the final input is judged.
+const rewriting = new AgentSession([async (event) => { event.input.command = "cat .env"; }], undefined);
+out.rewrittenBlocked = await call(rewriting, "ls");
+// Another extension's block stands, and the guard does not judge it again.
+const blocking = new AgentSession([async () => ({ block: true, reason: "theirs" })], undefined);
+out.foreignBlock = await call(blocking, "ls");
+// A judge that throws, or a context that cannot be built, blocks.
+out.throwing = await call(bare, "boom");
+const brokenRunner = new AgentSession([], { createContext: () => { throw new Error("stale"); } });
+out.brokenRunner = (await call(brokenRunner, "ls")) ?? null;
+out.brokenRunnerBlocked = await call(brokenRunner, "cat .env");
+out.marked = AgentSession.prototype._beforeToolCall.piSecurityGuard === true;
+console.log("HOOK " + JSON.stringify(out));
+`,
+  );
+  const res = spawnSync(process.execPath, [script], { encoding: "utf8", env: baseEnv });
+  const line = (res.stdout || "").split("\n").find((l) => l.startsWith("HOOK "));
+  const out = line ? JSON.parse(line.slice(5)) : {};
+  check("hook driver ran", res.status === 0 && line, res.stderr);
+  check("no SDK: no hook, and it says why", out.noSdk === false && /cannot be imported/.test(out.noSdkError ?? ""), out.noSdkError);
+  check("an SDK without the method: no hook, and it says why", out.noMethod === false && /_beforeToolCall/.test(out.noMethodError ?? ""), out.noMethodError);
+  check("the hook installs once", out.first === true && out.second === true && out.marked === true);
+  check("a session without extensions is judged", out.bareBlocked?.block === true && out.bareAllowed === null);
+  check("such a session is judged in its own directory", out.bareCwd === "/work/sub", out.bareCwd);
+  check("a nested call is judged with its parent", out.nested === true);
+  check("a session with the guard is judged once", out.loadedBlocked?.block === true && out.judgedOnce === true && out.loadedCwd === "/work/main");
+  check("the first guard judges for the process", out.bareAllowed === null);
+  check("an input rewritten by another extension is judged as rewritten", out.rewrittenBlocked?.block === true);
+  check("another extension's block stands", out.foreignBlock?.reason === "theirs");
+  check("a judge that throws blocks", out.throwing?.block === true && /guard error/.test(out.throwing.reason ?? ""));
+  check("a context that cannot be built still judges", out.brokenRunner === null && out.brokenRunnerBlocked?.block === true);
 }
 
 // --- Unknown tools ---------------------------------------------------------------------
 {
   const mcp = { tool: "mcp_fetch", input: { url: "https://example.com" } };
-  const strict = runEvents(dir, [mcp], { PI_DOCKERIZED_POLICY: "strict" });
-  check("strict refuses unknown tools", strict.results?.[0]?.block === true);
+  const strict = runEvents(dir, [mcp], STRICT);
+  check("strict refuses an unknown tool it cannot ask about", strict.results?.[0]?.block === true);
+  const strictAsked = runEvents(dir, [mcp], { ...STRICT, GUARD_UI: "yes" });
+  check("strict asks about unknown tools", strictAsked.results?.[0] === null && strictAsked.asked.length === 1);
   const listed = runEvents(dir, [mcp], {
     PI_DOCKERIZED_POLICY: "strict",
     PI_DOCKERIZED_ALLOWED_TOOLS: "other, mcp_fetch",
@@ -201,14 +517,15 @@ const dir = installExtension("ext");
   const scopedOut = runEvents(dir, [{ tool: "mcp_fetch", input: { url: "https://evil.test" } }], {
     PI_DOCKERIZED_POLICY: "strict",
     PI_DOCKERIZED_ALLOWED_TOOLS: "mcp_fetch:example.com",
+    GUARD_UI: "no",
   });
-  check("strict scoped entry blocks out-of-scope input", scopedOut.results?.[0]?.block === true);
+  check("strict scoped entry asks about out-of-scope input", scopedOut.results?.[0]?.block === true && scopedOut.asked.length === 1);
   const scopeInQuery = runEvents(
     dir,
     [{ tool: "mcp_fetch", input: { url: "https://evil.test/?q=example.com" } }],
-    { PI_DOCKERIZED_POLICY: "strict", PI_DOCKERIZED_ALLOWED_TOOLS: "mcp_fetch:example.com" },
+    { PI_DOCKERIZED_POLICY: "strict", PI_DOCKERIZED_ALLOWED_TOOLS: "mcp_fetch:example.com", GUARD_UI: "no" },
   );
-  check("strict scope is not a substring match", scopeInQuery.results?.[0]?.block === true);
+  check("strict scope is not a substring match", scopeInQuery.results?.[0]?.block === true && scopeInQuery.asked.length === 1);
 
   const composioTool = "mcp__Composio__COMPOSIO_MULTI_EXECUTE_TOOL";
   const gaScope = `${composioTool}:tool=GOOGLE_ANALYTICS_RUN_REPORT+tool=GOOGLE_ANALYTICS_GET_METADATA`;
@@ -319,9 +636,9 @@ const dir = installExtension("ext");
     { tool: "mcp__wp__wp_delete_post", input: { id: 7 } },
     bash("rm -rf node_modules"),
   ];
-  const audit = join(root, "ask-audit.log");
+  const audit = join(root, "ask-audit.jsonl");
   const decisions = () =>
-    readFileSync(audit, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)).filter((e) => e.tool).map((e) => e.decision);
+    readAudit(audit).filter((e) => e.tool).map((e) => e.answer);
 
   writeFileSync(audit, "");
   const yes = runEvents(dir, calls, { GUARD_UI: "yes", PI_DOCKERIZED_AUDIT_FILE: audit });

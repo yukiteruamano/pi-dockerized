@@ -1,0 +1,164 @@
+// pi-security-guard — the audit log.
+//
+// One JSON line per refusal and per question, so the rules can be tuned from
+// what they really refuse (`pi-guarded --audit`, audit-report.mjs):
+//
+//   {"ts","hook":"pi","v","mode","verdict":"deny|ask","answer","rule","reason",
+//    "tool","session","agent","project","input","truncated"}
+//
+// `rule` is the guard's own rule (`backstop/secret-path`, `ask/git-push`) or a
+// vendored one (`pi-policy/<id>`); with `v` (GUARD_VERSION) it names one place
+// in the source. `answer` is what the user said to a question: "approved",
+// "declined", "session" (approved for the rest of the session) or "no-dialog"
+// (nobody to ask: refused). `agent` is "sub" for a session without a dialog
+// of its own in a process that has one (a subagent). `input` is what was
+// judged: the command, or the tool's paths and evaluated values; never file
+// content, credentials redacted, cut at AUDIT_INPUT_MAX.
+//
+// The log is the user's own file, for tuning and not for forensics: the
+// session runs as the same user (the guard refuses the tool calls that name
+// it, the sandbox binds only its directory). PI_DOCKERIZED_AUDIT_FILE names
+// the file (the launcher sets it); a value that is not an absolute path turns
+// the log off. Without it an installed guard (site.json) logs to
+// ~/.local/state/pi-guard/audit.jsonl of a home the installer recorded:
+// `$HOME` can be moved by the environment, and the log never goes to a place a
+// session picks. The directory and the file must be this user's and no
+// symlink. Logging never changes a verdict: when the log cannot be written,
+// nothing is.
+//
+// Dependency-free (node:fs only), no Pi imports: the launcher's reader and the
+// tests load it with plain Node.
+
+import { appendFileSync, lstatSync, mkdirSync, renameSync } from "node:fs";
+import { dirname } from "node:path";
+
+export const AUDIT_MAX_BYTES = 5 * 1024 * 1024; // then rotated once (audit.jsonl.1)
+export const AUDIT_INPUT_MAX = 2000;
+export const AUDIT_DIR_NAME = ".local/state/pi-guard";
+export const AUDIT_FILE_NAME = "audit.jsonl";
+
+/** The default log of a home. */
+export const defaultAuditFile = (home) => `${home}/${AUDIT_DIR_NAME}/${AUDIT_FILE_NAME}`;
+
+/**
+ * Where the log goes, or "" when it is off.
+ * @param {{ env?: Record<string, string | undefined>, homes?: string[], native?: boolean }} where
+ */
+export function auditFile({ env = process.env, homes = [], native = false } = {}) {
+  const named = env.PI_DOCKERIZED_AUDIT_FILE;
+  if (named !== undefined && named !== "") return /^\/[^\0]+$/.test(named) ? named : "";
+  // No site.json: a development checkout or a test, never the user's log.
+  if (!native) return "";
+  const home = String(env.HOME ?? "").replace(/\/+$/, "");
+  if (!home.startsWith("/") || !homes.includes(home)) return "";
+  return defaultAuditFile(home);
+}
+
+/**
+ * Values that look like credentials never reach the log (nor the question the
+ * user reads): Authorization values, `-u user:password`, the value after an
+ * option or a NAME with a secret-like name (`--token x`, `TOKEN=x`,
+ * `password: "x y"`), well-known token prefixes, the credentials of a URL and
+ * signed query strings. Schemes go first: `Authorization: Bearer x` must lose
+ * `x`, not the word `Bearer`.
+ */
+const SECRET_NAME =
+  "(?:TOKEN|SECRET|PASSWORD|PASSWD|PASSPHRASE|APIKEY|API[_-]?KEY|ACCESS[_-]?KEY|PRIVATE[_-]?KEY|CREDENTIAL|AUTH)";
+const REDACTIONS = [
+  /\b((?:Bearer|Basic)\s+)[A-Za-z0-9._~+/=-]{4,}/gi,
+  /((?:^|\s)(?:-u|--user|--proxy-user)(?:\s+|=)["']?[^\s:"']+:)[^\s"']+/g,
+  new RegExp(
+    `((?:^|\\s)--?[A-Za-z0-9-]*${SECRET_NAME}(?!-stdin|-file|-path)[A-Za-z0-9-]*\\s+)(?:"[^"]*"|'[^']*'|(?![-<>|&;])[^\\s"']+)`,
+    "gi",
+  ),
+  new RegExp(
+    `(\\b[A-Za-z0-9_-]*${SECRET_NAME}[A-Za-z0-9_-]*["']?\\s*[=:]\\s*)(?:"[^"]*"|'[^']*'|[^\\s"'&;|)]+)`,
+    "gi",
+  ),
+  /\b(gh[pousr]_|github_pat_|glpat-|sk-|xox[abprs]-|AKIA)[A-Za-z0-9_-]{8,}/g,
+  /(:\/\/[^/:@\s]+:)[^@/\s]+(?=@)/g,
+  /(:\/\/)[^/:@\s]{16,}(?=@)/g,
+  /([?&](?:sig|signature|key|code|X-Amz-Signature|X-Amz-Credential|X-Amz-Security-Token)=)[^&\s"']+/gi,
+];
+export function auditRedact(value, mark = "***") {
+  let text = String(value);
+  for (const pattern of REDACTIONS) text = text.replace(pattern, (_, lead) => `${lead}${mark}`);
+  return text;
+}
+
+// A newline stays readable as \n (JSON does that); other control characters
+// would only garble a terminal that prints the log.
+const clean = (value, max) =>
+  String(value ?? "")
+    .replace(/\t/g, " ")
+    .replace(/[\0-\x09\x0b-\x1f\x7f]/g, "")
+    .slice(0, max);
+
+/** The log line of one verdict (an object; see the header). */
+export function auditEntry({ version, mode, verdict, answer, rule, reason, tool, session, agent, project, input }) {
+  const redacted = auditRedact(String(input ?? "").slice(0, 65536));
+  const truncated = redacted.length > AUDIT_INPUT_MAX;
+  return {
+    ts: new Date().toISOString(),
+    hook: "pi",
+    v: version,
+    mode: clean(mode, 20),
+    verdict,
+    ...(answer ? { answer } : {}),
+    rule: clean(rule || "unknown", 120),
+    reason: clean(auditRedact(reason ?? ""), 400),
+    tool: clean(tool, 120),
+    session: clean(session, 120),
+    agent: clean(agent, 40),
+    project: clean(project, 1024),
+    input: clean(redacted, AUDIT_INPUT_MAX),
+    truncated,
+  };
+}
+
+const own = (stat) => typeof process.getuid !== "function" || stat.uid === process.getuid();
+
+/**
+ * Append one entry (an object) to the log. Best effort and silent: returns
+ * whether the line was written. The directory is made private; a directory or
+ * file that is a symlink, or somebody else's, is not written.
+ */
+export function writeAudit(file, entry) {
+  if (!file) return false;
+  try {
+    const dir = dirname(file);
+    let dirStat;
+    try {
+      dirStat = lstatSync(dir);
+    } catch {
+      // Its parents with the default mode, the log's own directory private.
+      mkdirSync(dirname(dir), { recursive: true });
+      try {
+        mkdirSync(dir, { mode: 0o700 });
+      } catch {
+        // another session may be making it at the same moment
+      }
+      dirStat = lstatSync(dir);
+    }
+    if (!dirStat.isDirectory() || !own(dirStat)) return false;
+    let size = 0;
+    try {
+      const stat = lstatSync(file);
+      if (!stat.isFile() || !own(stat)) return false;
+      size = stat.size;
+    } catch {
+      // not there yet: created below
+    }
+    if (size >= AUDIT_MAX_BYTES) {
+      try {
+        renameSync(file, `${file}.1`);
+      } catch {
+        // a file bound alone cannot be renamed: keep appending
+      }
+    }
+    appendFileSync(file, `${JSON.stringify(entry)}\n`, { mode: 0o600 });
+    return true;
+  } catch {
+    return false;
+  }
+}

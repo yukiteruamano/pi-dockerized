@@ -62,6 +62,9 @@ jobs:
       - name: Pi settings guard
         run: node tests/ext-agent.test.mjs
 
+      - name: Threat matrix and rule catalog
+        run: node tests/threat-matrix.test.mjs
+
       # Skips itself where bubblewrap cannot create user namespaces.
       - name: Install and sandbox (pi-guarded)
         run: |

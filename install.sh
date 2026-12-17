@@ -56,8 +56,10 @@ CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/pi-guard"
 BIN_DIR="$HOME/.local/bin"
 SCRATCH_DIR=/tmp/pi
 HOME_REAL=$(readlink -f "$HOME")
-HOST_HOME_REAL=$(getent passwd "$(id -un)" 2>/dev/null | cut -d: -f6)
-[ -n "$HOST_HOME_REAL" ] && HOST_HOME_REAL=$(readlink -m "$HOST_HOME_REAL")
+# The host home as the launcher finds it (passwd, the host's passwd, the
+# user's directory under /home that holds this home).
+# shellcheck source=bin/pi-guarded
+HOST_HOME_REAL=$(source "$LAUNCHER" && printf '%s' "$HOST_HOME_REAL")
 SYSTEM_DIR=/opt/pi-guard
 # Test seam (tests/native-guarded.test.sh), as in pi-guarded and
 # install-system.sh: never honored for root.
@@ -249,7 +251,7 @@ install_root() {
 # auto.conf on stdout: settings derived from this shell and this agent dir.
 detect_auto_conf() {
     local d real link target root entry name joined
-    local -a entries=() path_out=() ro=() rw_agent=() names=() skipped=() tools=()
+    local -a entries=() path_out=() ro=() rw=() rw_agent=() names=() skipped=() tools=()
     local -A seen_ro=() seen_path=() seen_name=()
 
     # Toolchain homes, as this shell names them: cargo's, go's and bun's (one
@@ -259,8 +261,13 @@ detect_auto_conf() {
     # GOPATH pointed at ~/Documents) is left out.
     local spec tool gopath="${GOPATH:-}"
     gopath="${gopath%%:*}"
+    # rustup's toolchains (rust-analyzer and clippy are components there, and a
+    # rust-toolchain.toml makes cargo download one) and uv's interpreters and
+    # tools (`uv sync` fetches the Python a project pins; a project's .venv
+    # links to it) are toolchain homes too.
     for spec in "cargo:${CARGO_HOME:-$HOME_REAL/.cargo}" "go:${gopath:-$HOME_REAL/go}" \
-        "bun:${BUN_INSTALL:-$HOME_REAL/.bun}" "pnpm:${PNPM_HOME:-$HOME_REAL/.local/share/pnpm}/store"; do
+        "bun:${BUN_INSTALL:-$HOME_REAL/.bun}" "pnpm:${PNPM_HOME:-$HOME_REAL/.local/share/pnpm}/store" \
+        "rustup:${RUSTUP_HOME:-$HOME_REAL/.rustup}" "uv:${XDG_DATA_HOME:-$HOME_REAL/.local/share}/uv"; do
         tool="${spec%%:*}"
         d="${spec#*:}"
         [[ "$d" == /* ]] || continue
@@ -268,7 +275,8 @@ detect_auto_conf() {
         under_home "$d" || continue
         if [ -d "$d" ]; then
             [ -z "$(ls -A "$d")" ] || [ -d "$d/bin" ] || [ -d "$d/pkg" ] || [ -d "$d/registry" ] ||
-                [ -d "$d/install" ] || [ "$tool" = pnpm ] || {
+                [ -d "$d/install" ] || [ -d "$d/toolchains" ] || [ -d "$d/python" ] || [ -d "$d/tools" ] ||
+                [ "$tool" = pnpm ] || {
                 skipped+=("$(tilde "$d") for $tool (does not look like its home)")
                 continue
             }
@@ -288,6 +296,33 @@ detect_auto_conf() {
         done
         return 1
     }
+
+    # Version managers: their shims and the versions' own bin directories are
+    # on PATH, but a shim is a script that looks into the manager's home and
+    # a runtime needs its lib directory next to bin: the whole home is
+    # mounted, read-only (a version is installed outside the session). Only a
+    # directory the manager has really made (its marker directory exists).
+    local marker
+    for spec in "pyenv:${PYENV_ROOT:-$HOME_REAL/.pyenv}:versions" "nvm:${NVM_DIR:-$HOME_REAL/.nvm}:versions" \
+        "volta:${VOLTA_HOME:-$HOME_REAL/.volta}:tools" \
+        "mise:${MISE_DATA_DIR:-${XDG_DATA_HOME:-$HOME_REAL/.local/share}/mise}:installs" \
+        "asdf:${ASDF_DATA_DIR:-$HOME_REAL/.asdf}:installs" "sdkman:${SDKMAN_DIR:-$HOME_REAL/.sdkman}:candidates"; do
+        IFS=: read -r tool d marker <<<"$spec"
+        [[ "$d" == /* ]] || continue
+        d=$(readlink -m "$d")
+        under_home "$d" && [ -d "$d/$marker" ] || continue
+        if is_protected "$d"; then
+            skipped+=("$(tilde "$d") for $tool (protected location)")
+            continue
+        fi
+        [ -z "${seen_ro[$d]:-}" ] && ro+=("$d") && seen_ro[$d]=1
+    done
+    # pipenv keeps every project's virtualenv in one directory of the home:
+    # read-write, so `pipenv install` works in the session.
+    d=$(readlink -m "${WORKON_HOME:-${XDG_DATA_HOME:-$HOME_REAL/.local/share}/virtualenvs}")
+    if under_home "$d" && [ -d "$d" ] && command -v pipenv >/dev/null 2>&1; then
+        if tool_home_ok "$d"; then rw+=("$d"); else skipped+=("$(tilde "$d") for pipenv (protected location)"); fi
+    fi
 
     # PATH: system directories stay (the root is there read-only), home
     # directories are mounted read-only, anything hidden in the sandbox is
@@ -340,6 +375,28 @@ detect_auto_conf() {
     [[ " ${path_out[*]} " == *" /usr/bin "* ]] || path_out+=(/usr/bin)
     [[ " ${path_out[*]} " == *" /bin "* ]] || path_out+=(/bin)
 
+    # A read-write mount may hold no PATH directory (the launcher refuses the
+    # whole configuration then): one that does is shown read-only instead.
+    local clash
+    local -a rw_kept=()
+    for d in "${rw[@]}"; do
+        clash=""
+        for entry in "${path_out[@]}"; do
+            real=$(readlink -m "${entry/#\~/$HOME_REAL}")
+            if [ "$real" = "$d" ] || [[ "$real" == "$d"/* ]] || [[ "$d" == "$real"/* ]]; then
+                clash=1
+                break
+            fi
+        done
+        if [ -n "$clash" ]; then
+            skipped+=("$(tilde "$d") read-write (a PATH directory is inside it; mounted read-only)")
+            [ -z "${seen_ro[$d]:-}" ] && ro+=("$d") && seen_ro[$d]=1
+        else
+            rw_kept+=("$d")
+        fi
+    done
+    rw=("${rw_kept[@]}")
+
     # Variables: what mcp.json/models.json interpolate, and exported API keys.
     for d in "$AGENT_DIR/mcp.json" "$AGENT_DIR/models.json"; do
         [ -f "$d" ] || continue
@@ -363,6 +420,62 @@ detect_auto_conf() {
         rw_agent+=("$entry")
     done
 
+    # What the installed Pi packages need in the sandbox (pi-guarded --check
+    # explains each line): the agent-dir entries they write, their settings
+    # directory in ~/.config and the variables they read.
+    #   config.rw: plain preferences the package's own command saves (a model
+    #     name, a locale, a mode).
+    #   config.ro: settings it only reads, code (rpiv-workflow) or API keys
+    #     (rpiv-web-tools; the guard refuses the model reading them).
+    local pkgs="$AGENT_DIR/npm/node_modules" spec_pkg spec_name
+    local -a cfg_rw=() cfg_ro=()
+    has_pkg() { [ -f "$pkgs/$1/package.json" ]; }
+    agent_rw_add() {
+        [ -L "$AGENT_DIR/$1" ] && return 0
+        [[ " ${rw_agent[*]} " == *" $1 "* ]] || rw_agent+=("$1")
+    }
+    env_if_set() {
+        local n
+        for n in "$@"; do [ -n "${!n+x}" ] && names+=("$n"); done
+        return 0
+    }
+    if has_pkg pi-memory; then
+        agent_rw_add memory
+        env_if_set PI_MEMORY_EXIT_SUMMARY PI_MEMORY_EXIT_SUMMARY_MODEL PI_MEMORY_EXIT_SUMMARY_TIMEOUT_MS \
+            PI_MEMORY_NO_SEARCH PI_MEMORY_QMD_UPDATE PI_MEMORY_SNAPSHOT PI_MEMORY_SUMMARIZE_TRANSITIONS
+        command -v qmd >/dev/null 2>&1 && [ -d "$HOME_REAL/.config/qmd" ] && [ ! -L "$HOME_REAL/.config/qmd" ] &&
+            cfg_rw+=(qmd)
+    fi
+    if has_pkg @tintinweb/pi-subagents; then
+        agent_rw_add agent-memory
+        agent_rw_add subagents.json
+    fi
+    if has_pkg pi-powerline-footer; then
+        agent_rw_add powerline-footer
+        agent_rw_add vibes
+        env_if_set POWERLINE_NERD_FONTS
+    fi
+    for spec in "@juicesharp/rpiv-advisor:rpiv-advisor" "@juicesharp/rpiv-i18n:rpiv-i18n" \
+        "@juicesharp/rpiv-pi:rpiv-pi" "@dietrichgebert/ponytail:ponytail"; do
+        spec_pkg="${spec%%:*}"
+        spec_name="${spec#*:}"
+        has_pkg "$spec_pkg" && [ ! -L "$HOME_REAL/.config/$spec_name" ] && cfg_rw+=("$spec_name")
+    done
+    for spec in "@juicesharp/rpiv-workflow:rpiv-workflow" "@juicesharp/rpiv-todo:rpiv-todo" \
+        "@juicesharp/rpiv-ask-user-question:rpiv-ask-user-question" "@juicesharp/rpiv-web-tools:rpiv-web-tools"; do
+        spec_pkg="${spec%%:*}"
+        spec_name="${spec#*:}"
+        has_pkg "$spec_pkg" && [ -d "$HOME_REAL/.config/$spec_name" ] && [ ! -L "$HOME_REAL/.config/$spec_name" ] &&
+            cfg_ro+=("$spec_name")
+    done
+    has_pkg @juicesharp/rpiv-pi && env_if_set RPIV_BASH_TIMEOUT_MS RPIV_LANES_HOTKEY
+    has_pkg @juicesharp/rpiv-workflow && env_if_set RPIV_BASH_TIMEOUT_STRIKES
+    has_pkg @juicesharp/rpiv-web-tools && env_if_set WEB_SEARCH_PROVIDER SEARXNG_URL OLLAMA_HOST \
+        BRAVE_SEARCH_API_KEY BRAVE_API_KEY TAVILY_API_KEY EXA_API_KEY SERPER_API_KEY PERPLEXITY_API_KEY \
+        FIRECRAWL_API_KEY JINA_API_KEY YDC_API_KEY YOUCOM_API_KEY SEARXNG_API_KEY OLLAMA_API_KEY
+    has_pkg @dietrichgebert/ponytail && env_if_set PONYTAIL_DEFAULT_MODE PONYTAIL_HIDE_STATUS PONYTAIL_MAP \
+        PONYTAIL_MAP_CHARS PONYTAIL_QUIET_STARTUP PONYTAIL_SUBAGENT_MATCHER
+
     printf '# Generated by install.sh on %s; rewritten by every install.\n' "$(date -u +%Y-%m-%dT%H:%MZ)"
     printf '# Do not edit: override or extend it in config (setting.autodetect=false\n'
     printf '# there ignores this file).\n\n'
@@ -382,6 +495,10 @@ detect_auto_conf() {
     printf '# toolbox. Their program directories (bin) are read-only in every mode:\n'
     printf '# install tools there yourself, outside the session.\n'
     for d in "${tools[@]}"; do printf 'mount.tool=%s\n' "$(tilde "$d")"; done
+    if [ "${#rw[@]}" -gt 0 ]; then
+        printf '\n# Read-write: virtualenvs a tool keeps in the home.\n'
+        for d in "${rw[@]}"; do printf 'mount.rw=%s\n' "$(tilde "$d")"; done
+    fi
     printf '\n# Variables passed by name from the shell that starts pi-guarded\n'
     printf '# (mcp.json/models.json references and exported *_API_KEY/_TOKEN).\n'
     for name in "${names[@]}"; do
@@ -396,8 +513,16 @@ detect_auto_conf() {
             printf 'env.pass=%s\n' "$name"
         fi
     done
-    printf '\n# State directories Pi Packages keep in the agent dir (writable).\n'
+    printf '\n# State Pi Packages keep in the agent dir (writable): their directories,\n'
+    printf '# and what the installed ones will write (memory, agent-memory, ...).\n'
     for entry in "${rw_agent[@]}"; do printf 'agent.rw=%s\n' "$entry"; done
+    if [ "$((${#cfg_rw[@]} + ${#cfg_ro[@]}))" -gt 0 ]; then
+        printf '\n# Settings of the installed Pi packages: one directory of ~/.config each\n'
+        printf '# (the rest of ~/.config stays hidden). config.ro=NAME in config makes\n'
+        printf '# one read-only again.\n'
+        for entry in "${cfg_rw[@]}"; do printf 'config.rw=%s\n' "$entry"; done
+        for entry in "${cfg_ro[@]}"; do printf 'config.ro=%s\n' "$entry"; done
+    fi
     if [ "${#skipped[@]}" -gt 0 ]; then
         printf '\n# Not mounted:\n'
         for d in "${skipped[@]}"; do printf '#   %s\n' "$d"; done

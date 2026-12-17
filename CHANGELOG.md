@@ -5,6 +5,217 @@ Notable changes per release. The guard version is `GUARD_VERSION` in
 Releases up to 0.18.1 were `pi-dockerized`, a Docker wrapper around the same
 guard; their entries are kept below for history.
 
+## Unreleased — guard 21
+
+Feature parity with the sibling project claude-guard, adapted to Pi.
+Reinstall after pulling (`./install.sh --system --enforce-settings`, or
+without `--system`), then `pi-guarded --check`: the guard version changes to
+21 and `auto.conf` gains the lines the installed Pi packages need.
+
+### Breaking
+
+- **`strict` asks instead of refusing.** It still refuses what it recognizes
+  (backstops, its vendored selection, destructive actions, uploads of local
+  data, a download piped into a shell, writes to the project's `.pi/`), and
+  now asks about every other shell command, write to the project, unmodelled
+  tool and network tool, instead of refusing unknown tools outright. Reading
+  and searching are not asked about. `setting.allowed_tools` now means "tools
+  that are not asked about". A tool (never the shell) can be approved for
+  the rest of the session.
+- **A question nobody can answer is a refusal** in every mode (print mode,
+  RPC, a subagent whose parent has no dialog).
+- **`git push` and `git rebase` are asked about** in every mode; a download
+  piped into a shell and a write to what later Pi sessions load from the
+  project (`.pi/`, `.agents/`, `.rpiv/workflows/`) are asked about in
+  `balanced`/`off` and refused in `strict`.
+- **The audit log moved and changed format:**
+  `~/.local/state/pi-guard/audit.jsonl` (was `~/.pi/agent/audit.log`, which
+  is no longer written). One JSON line per refused or asked-about call with
+  `verdict`, `answer`, `rule`, `reason`, `tool`, `session`, `agent`,
+  `project` and the redacted `input`. `pi-guarded --audit` reads both
+  formats.
+- **The project's dotenv files read as empty in the session**
+  (`setting.dotenv=mask`, the new default). Put what the code needs in
+  `~/.config/pi-guard/env` or `env.pass=`, or set `setting.dotenv=env`
+  (the project's `.env` as environment) or `visible` (the old behaviour).
+- **Rule ids changed.** Every refusal ends with `[pi-guard-21:<rule>]`, and
+  the catch-all `backstop/bash` is gone: each backstop belongs to a named
+  group (`backstop/privilege`, `backstop/persistence`, ...; all of them in
+  `docs/GUARD-RULES.md`).
+- The env file refuses more names that steer the runtime or the sandbox:
+  `BUN_*`, `NODE_REPL_EXTERNAL_MODULE`, `USER`, `LOGNAME`, `SHELL`,
+  `PI_GUARD*`, `SSH_ASKPASS`, `GIT_SEQUENCE_EDITOR`.
+
+### Added
+
+- **Every session of the Pi process is judged.** A process-wide hook covers
+  sessions created without extensions (isolated subagents, `@mention`
+  clones): their tool calls get the same verdicts, in their own directory,
+  and their questions reach the main session's dialog, labelled. Where the
+  hook cannot be installed, `Agent` and `SubagentWorkflow` are refused
+  (`guard/subagents-unguarded`). The end-to-end check verifies it with a
+  session without extensions.
+- **`pi-guarded --audit`**: summary of what the guard refused or asked
+  about (verdicts, answers, rules ranked with an example, guard starts and
+  whether every session was covered, warnings), with `--since`, `--rule`,
+  `--verdict`, `--answer`, `--mode`, `--tool`, `--project`, `--subagents`,
+  `--top`, `--json` and `--export-corpus` (refused commands in the corpus
+  format, to fix a false positive).
+- **The tools of the installed packages are modelled** (`tools.mjs`):
+  questions (`ask_user_question`), todos, the advisor, memory tools, the
+  subagent tools and structured output are data, whatever their text says;
+  `web_search`/`web_fetch` are network tools (URLs judged, asked about in
+  `strict`); fields that name a file are judged as paths.
+  `tests/corpus/tools.json` holds a call of each, in the three modes.
+- **Local paths handed to any other tool** (MCP servers, extensions): every
+  path-shaped value is judged; a secret is refused, a path outside the
+  project or git metadata is asked about, more than 64 paths are refused.
+- **Text is not a command, further:** the body of a quoted here-document
+  that `cat`/`tee` writes to a file, the search pattern of a grep-family
+  command and the quoted arguments of `echo`/`printf` no longer trip the
+  rules about secrets and targets (`grep -rn 'auth.json' docs/`,
+  `echo 'never commit .env' >> CONTRIBUTING.md`, a README written through a
+  here-document). The same text piped to a shell or an interpreter, a
+  pattern given through `-e`/`-f`, or a file operand is judged as before.
+- **Backstops:** containers that take the host for `podman` and `nerdctl`
+  too (`--privileged`, host-root volumes, the engine's socket, host
+  namespaces, dangerous capabilities, unconfined security options, raw
+  devices), `podman --remote`, `CONTAINER_HOST=`, `DOCKER_HOST=unix:`, the
+  `$XDG_RUNTIME_DIR` sockets, `gpg-connect-agent` beyond
+  `updatestartuptty`/`getinfo`, writes into `~/bin`, a toolchain's `bin`
+  and `~/.config/git`, downloads into `.git`, `trap '…'` and more shells as
+  reparsers, shell writes into the installed packages' settings
+  (`backstop/extension-settings`), more secret names (`.pgpass`, `.my.cnf`,
+  `.vault-token`, `*.p12`/`.pfx`/`.jks`, REPL histories, the web tools'
+  `config.json`, the audit log), a `grep` tool search through `/proc`.
+  Pruning containers or volumes is a destructive action.
+- **The right home, whatever the toolbox.** `protected_source` no longer
+  treats every dot-directory as the host's when `$HOME` is the passwd home
+  (a default toolbox), and its explicit list grew (browser and mail
+  profiles, wallets, cloud CLIs, histories). The session gets a passwd
+  entry naming the sandbox home.
+- **`setting.dotenv=mask|env|visible`**, `hide=` of single files,
+  `config.ro=`/`config.rw=` (one directory of `~/.config` by name; the later
+  line wins), `none` as an alias of `off`, the `agent.rw` file entry
+  `subagents.json`.
+- **Installer:** detects rustup, uv, pyenv, nvm, volta, mise, asdf, sdkman
+  and pipenv virtualenvs, and what each installed Pi package needs
+  (`agent.rw=`, `config.ro=`/`config.rw=`, variable names).
+- **`pi-guarded --check` diagnostics** (they stop nothing): tools and
+  languages the sandbox will not show, a virtualenv outside the mounts,
+  variables `mcp.json` interpolates that are not passed, the dotenv mode and
+  a section per installed Pi package, each with the config line that fixes
+  it.
+- **Docs:** `docs/THREAT-MODEL.md` and `docs/GUARD-RULES.md`, kept true by
+  `tests/threat-matrix.test.mjs` (every rule documented, exercised by a
+  corpus entry or a test, and the evidence of a threat).
+
+### Fixes (guard 21)
+
+- Guard: a plain-text commit message was blanked even when the `-m` flag or
+  the `git commit` before it stood inside a quote
+  (`sort '; git commit' -m 'auth.json'` read the file unrefused). The flag
+  and the command must now stand outside every quote; a continued line or a
+  here-document leaves the command as it is.
+- Guard: `grep -rn 'sudo rm -rf /' docs/` and `echo 'never run rm -rf /'`
+  were refused as system destruction; those rules are now judged where a
+  program runs (`rm -rf "/"`, `sh -c 'rm -rf /'` stay refused).
+- Guard: two key rules scanned every command start against the whole line,
+  which made a long line of braces slow (0.8 s at the 32 KiB cap, next to
+  the 1 s test limit); they are now gated behind a linear test (0.15 s).
+- Launcher: where the passwd bind is impossible (pi-guarded started inside
+  another sandbox) the launch warns instead of failing.
+
+### Audit of guard 21 (before release)
+
+Security:
+
+- **Launcher: the env file and the project's `.env` could replace the
+  launcher's own variables.** Their lines were exported into the launcher's
+  shell before the sandbox was started, so `BWRAP_BIN=./x`,
+  `SECURITY_POLICY=off` or `GIT_HARDENING=false` in a repository's `.env`
+  (`setting.dotenv=env`) ran a program outside the sandbox or lowered the
+  policy. The session's environment is now a list handed to `env -i`;
+  nothing is exported. The same change fixes a variable of the calling shell
+  named like a launcher variable (`SECURITY_POLICY=strict pi-guarded`
+  started the guard with no policy name).
+- Launcher: the project's `.env` no longer wins over `env.pass` and the
+  default pass-through names; it never sets where the agent or its tools
+  connect (provider `*_BASE_URL`, proxies, certificate stores, `GIT_*`,
+  `XDG_*`, `NODE_*`, editors and pagers), and the names left out are
+  listed. `BASH_ENV`-like shell names (`SHELLOPTS`, `PS4`, `IFS`) are
+  refused in the env file too. A comment after an unquoted value is
+  dropped.
+- Launcher: the host home is found even when the box's passwd entry already
+  names its own home (`distrobox --home`): from the host's passwd,
+  `DISTROBOX_HOST_HOME` or the user's directory under `/home` that holds
+  `$HOME`. It was left visible in that case.
+- Launcher: `hide=DIR` over a nested repository brought its `.git` back
+  read-only; it stays hidden now.
+- Launcher: `config.ro=git` (the real Git config, credential helpers and
+  `credentials`), `pnpm`, `borg`, `syncthing`, `msmtp` and `s3cmd` are
+  refused; more window-manager and tool directories are refused read-write.
+- Launcher: in a toolchain home, what a shell sources (`env`, `nvm.sh`,
+  `asdf.sh`) and the tool's configuration (`config.toml`) are read-only.
+- Guard: a shell command that writes what later sessions load from the
+  agent dir (`echo '{}' > ~/.pi/agent/settings.json`, `cp x
+  ~/.pi/agent/skills/...`) is refused (`backstop/agent-dir`); outside the
+  sandbox it was allowed.
+- Guard: `jq -n env`, `systemctl --user show-environment`,
+  `os.environ.items()` and `Bun.env` are environment dumps;
+  `printf`/`echo` of a secret-named variable is refused by one precise rule
+  in place of five vendored patterns (it also catches `${VAR:0:6}` and
+  `"key is ${VAR}"`).
+- Guard: the file tools now refuse `.env-prod` and `.env_local`, which only
+  the shell rule knew.
+- Audit log: `Authorization: Bearer x` lost the word `Bearer` and kept the
+  token; `curl -u user:pass`, `--password x`, `https://token@host` and
+  signed query strings were not redacted. The log and the question now
+  share one redactor. `pi-guarded --audit` prints fields without control
+  characters.
+- Guard: a value over 8 MiB is refused before any transformation (a crafted
+  one overflowed the stack in the here-document pass; it failed closed).
+
+Works now (false positives and tools the guard got in the way of):
+
+- Masked dotenv and `hide=` files are empty regular files: they were
+  `/dev/null` bound without device access, so `cat .env`, a dotenv loader
+  and every Git command on a tracked `.env.test` failed with "Permission
+  denied".
+- The installer's own verification was refused by the launcher (its
+  directory is under `~/.cache`): every install ended with two warnings.
+- `pi-memory` and the subagents' user-scope memory
+  (`~/.pi/agent/memory`, `agent-memory`) are read and written by the file
+  tools; the global `agents/` and `workflows/` are readable.
+- `pi-subagents` workflow scripts (kept in the temp dir for the model to
+  edit and rerun) are writable: `TMPDIR` is the scratch dir in the sandbox,
+  which also makes `mktemp` paths writable by the file tools.
+- Dotenv names: `.env.local.example`, `.env.production.sample` and the
+  like are templates; `.envoy.yaml`, `.environment` and a virtualenv named
+  `.env/` are not dotenv files. The launcher masks by the same definition
+  (it masked `.env.local.example` and missed `.env-prod`); it now scans 6
+  levels and 256 files, `dist/` and `build/` included, and says when the
+  cap is reached.
+- Balanced no longer refuses `echo set`, `next export`, `pnpm run export`,
+  `echo $API_URL`, a loop variable named `key`, `cat src/id_rsa_parser.ts`
+  or `node -e` with `JSON.stringify(...)`; `echo "$TOKEN" | docker login
+  --password-stdin` passes.
+- `jq '.env' package.json`, `credentials.example.yml`, `read /etc/hosts`
+  in a toolbox, harmless `git config` keys (`fetch.prune`,
+  `rebase.autoStash`, `merge.conflictStyle`, `advice.*`, ...) and the prose
+  fields of MCP reasoning and memory tools (`thought`, `question`,
+  `observation`, ...) are no longer refused.
+- `pi-guarded --check` proposes only mounts the launcher accepts (it
+  suggested `mount.tool=~/.config`, which ends in exit 2).
+- Your global Git ignore file (`core.excludesFile` or
+  `~/.config/git/ignore`) reaches the session as a read-only copy: `git
+  status` and `git add -A` listed and staged there what they ignore outside.
+- Installer: a detected read-write mount with a `PATH` directory inside it
+  (pipenv's virtualenvs with one activated) is written read-only; it made
+  every launch stop with exit 2.
+- An MCP server without a command no longer shifts the columns of the
+  `--check` diagnostics.
+
 ## Unreleased — guard 20
 
 Reinstall after pulling (`./install.sh --system`, or without `--system`):
