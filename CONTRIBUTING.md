@@ -102,7 +102,11 @@ gitleaks git --no-banner --redact . && gitleaks dir --no-banner --redact .   # n
 
 ## Docs
 
-Update `README.md` (and `SECURITY.md` where relevant) and `CHANGELOG.md` for
-user-visible changes; new config keys go to `share/config.example`, new
-rules to `docs/GUARD-RULES.md`, new threats and accepted risks to
-`docs/THREAT-MODEL.md`.
+Update the user docs (`README.md`, `docs/INSTALL.md`, `docs/POLICY.md`,
+`docs/PI-GUARDED.md`; `SECURITY.md` where relevant) and `CHANGELOG.md` for
+user-visible changes; new config keys go to `share/config.example` (and the
+table in `docs/PI-GUARDED.md`), new rules to `docs/GUARD-RULES.md`, new
+threats and accepted risks to `docs/THREAT-MODEL.md` (and
+`docs/blueprint/RISKS.md`), a deliberate difference from claude-dockerized
+to `DIVERT.md`. A change to a function the blueprint names
+(`docs/ARCHITECTURE_BLUEPRINT.md`, `docs/blueprint/`) updates it there too.

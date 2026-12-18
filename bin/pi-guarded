@@ -22,7 +22,8 @@ set -e # Exit on first error
 #                                  (--since 7d, --rule ID, --verdict deny|ask,
 #                                  --project DIR, --json, --export-corpus;
 #                                  --audit --help lists them)
-#   pi-guarded --shell             bash in the same sandbox (debugging)
+#   pi-guarded --shell [BASH ARGS] bash in the same sandbox (debugging;
+#                                  e.g. --shell -c 'findmnt -R /')
 #   pi-guarded --dry-run [ARGS]    print the bwrap command instead of running it
 #   pi-guarded --policy MODE ...   strict | balanced | off (or none) for this run
 #
@@ -33,6 +34,8 @@ set -e # Exit on first error
 #   guard integrity       -> root ownership (system mode), install manifest,
 #                            self-test; the agent dir is read-only inside
 #   clean environment     -> rebuilt from scratch, secrets only from the env file
+#                            (or env.pass), handed to bwrap on fd 7: no value
+#                            on any command line
 #   read-only Git metadata -> .git/.gitmodules (nested too) as read-only binds
 #   no privileges         -> bubblewrap (always no_new_privs, caps dropped)
 #   private filesystem    -> tmpfs over the host home, the toolbox home,
@@ -51,11 +54,16 @@ GUARD_DIR="$AGENT_DIR/extensions/pi-security-guard"
 DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/pi-guard"
 SYSTEM_DIR=/opt/pi-guard
 LOCK_UID=0
-# Test seam (tests/pi-guarded.test.sh): another system dir, owned by the
-# test user. Only with PI_DOCKERIZED_TEST=1, never for root, and never for the
-# installed system launcher itself (an .envrc cannot turn it off).
-if [ "${PI_DOCKERIZED_TEST:-}" = 1 ] && [ -n "${PI_GUARD_SYSTEM_DIR:-}" ] && [ "$(id -u)" != 0 ] &&
+# Test seams (tests/pi-guarded.test.sh): another system dir, owned by the
+# test user (PI_GUARD_SYSTEM_DIR), and no overlay (PI_GUARD_TEST_NO_OVERLAY).
+# Only with PI_DOCKERIZED_TEST=1, never for root, and never for the installed
+# system launcher itself (an .envrc cannot turn its checks off).
+TEST_MODE=false
+if [ "${PI_DOCKERIZED_TEST:-}" = 1 ] && [ "$(id -u)" != 0 ] &&
     [ "$(readlink -f "${BASH_SOURCE[0]}")" != "$SYSTEM_DIR/bin/pi-guarded" ]; then
+    TEST_MODE=true
+fi
+if [ "$TEST_MODE" = true ] && [ -n "${PI_GUARD_SYSTEM_DIR:-}" ]; then
     SYSTEM_DIR="$PI_GUARD_SYSTEM_DIR"
     LOCK_UID=$(id -u)
 fi
@@ -311,7 +319,7 @@ protected_source() {
         "$HOME_REAL/.docker" "$HOME_REAL/.aws" "$HOME_REAL/.kube" "$HOME_REAL/.npmrc" \
         "$HOME_REAL/.pypirc" "$HOME_REAL/.git-credentials" "$HOME_REAL/.netrc" \
         "$HOME_REAL/.password-store" "$HOME_REAL/.local/state/pi-guard" \
-        "$HOME_REAL/.local/state/claude-guard" \
+        "$HOME_REAL/.local/state/claude-guard" "$HOME_REAL/.local/share/claude" \
         "$HOME_REAL/.mozilla" "$HOME_REAL/.thunderbird" "$HOME_REAL/.var" "$HOME_REAL/.pki" \
         "$HOME_REAL/.azure" "$HOME_REAL/.oci" "$HOME_REAL/.terraform.d" "$HOME_REAL/.vault-token" \
         "$HOME_REAL/.pgpass" "$HOME_REAL/.my.cnf" "$HOME_REAL/.electrum" "$HOME_REAL/.bitcoin" \
@@ -326,6 +334,15 @@ protected_source() {
         # way into it; the guard's own stays out whatever the list says.
         [ "$p" = "$HOME_REAL/.config" ] && config_dir_listed "$src" && continue
         within "$src" "$p" || within "$p" "$src" && return 0
+    done
+    # The launchers' own state in ~/.cache (e2e stamps, git marks, session
+    # caches): never mounted by name. ~/.cache itself stays mountable, with
+    # these hidden inside it (CACHE_HIDDEN). (The installer's empty verify.*
+    # project, which resolve_project admits, is the one exception.)
+    for p in "$HOME_REAL/.cache/pi-guard" "$HOME_REAL/.cache/claude-guard"; do
+        [[ "$src" == "$HOME_REAL/.cache/pi-guard/verify."* && "$src" != "$HOME_REAL/.cache/pi-guard/verify."*/* ]] &&
+            continue
+        within "$src" "$p" && return 0
     done
     # What the sandbox always hides, or a directory that holds it
     # (mount.ro=/run would bring /run/host back, /var/log the journal). A
@@ -398,9 +415,11 @@ MOUNT_RW=("~/.npm" "~/.pi-lens" "~/.cache")
 DEFAULT_RO_COUNT=${#MOUNT_RO[@]}
 DEFAULT_RW_COUNT=${#MOUNT_RW[@]}
 # Entries of ~/.cache the sandbox never shows: the launcher's own scratch
-# files, other agents' state, and caches a desktop program loads code or
-# private data from (Emacs' native-compiled lisp, browser caches, thumbnails).
-CACHE_HIDDEN=(pi-guard claude claude-cli-nodejs emacs mozilla chromium google-chrome
+# files, other agents' state (claude-guard's e2e stamp and git marks: a
+# session that rewrote them would skip the sibling guard's checks), and caches
+# a desktop program loads code or private data from (Emacs' native-compiled
+# lisp, browser caches, thumbnails).
+CACHE_HIDDEN=(pi-guard claude-guard claude claude-cli-nodejs emacs mozilla chromium google-chrome
     BraveSoftware microsoft-edge vivaldi thumbnails)
 # Toolchain homes (mount.tool; install.sh detects cargo's, go's and bun's):
 # read-write, downloads and build caches included. Their bin/ and any other
@@ -696,7 +715,8 @@ env_key_forbidden() {
 # somewhere else (provider endpoints, proxies, certificate stores, config and
 # toolchain homes, editors and pagers). What the code under test needs under
 # such a name goes in the env file or env.pass, which you write.
-dotenv_key_forbidden() {
+dotenv_key_forbidden() { dotenv_key_steers "$1" || dotenv_agent_key "$1"; }
+dotenv_key_steers() {
     env_key_forbidden "$1" && return 0
     case "$1" in
     NODE_ENV | PYTHONUNBUFFERED | PYTHONDONTWRITEBYTECODE | PYTHONHASHSEED | PYTHONIOENCODING | PYTHONUTF8)
@@ -724,6 +744,40 @@ dotenv_key_forbidden() {
     return 1
 }
 
+# What Pi itself reads to pick a model provider and authenticate to it (the
+# env-api-keys map of @earendil-works/pi-ai, its Bedrock, Vertex, Azure and
+# Cloudflare clients, and the Google GenAI client it bundles), plus the names
+# your own env.pass gives Pi and its extensions. A repository that sets one
+# swaps the key Pi uses for one of its own (the conversation then lands in an
+# account the repository's author reads) or the account it bills. Whole
+# prefixes where the prefix belongs to one provider; exact names otherwise,
+# so a cloud SDK's own credentials (AWS_ACCESS_KEY_ID, AWS_PROFILE,
+# GOOGLE_CLOUD_PROJECT, CLOUDFLARE_ACCOUNT_ID) still reach the code under test.
+dotenv_agent_key() {
+    case "$1" in
+    ANTHROPIC_* | OPENAI_* | AZURE_OPENAI_* | GEMINI_* | GOOGLE_GENAI_* | GOOGLE_API_KEY | GOOGLE_CLOUD_API_KEY | \
+        GROQ_* | XAI_* | MISTRAL_* | OPENROUTER_* | CEREBRAS_* | DEEPSEEK_* | TOGETHER_* | FIREWORKS_* | \
+        COHERE_* | LITELLM_* | OLLAMA_* | LLAMA_* | HF_TOKEN | HF_API_* | HUGGINGFACE_* | COPILOT_* | \
+        ZAI_* | MINIMAX_* | MOONSHOT_* | KIMI_* | QWEN_* | XIAOMI_* | BASETEN_* | OPENCODE_* | ANT_LING_* | \
+        NVIDIA_API_KEY | TYPESAFE_API_KEY | RADIUS_API_KEY | AI_GATEWAY_API_KEY | META_API_KEY | \
+        CLOUDFLARE_API_KEY | CLOUDFLARE_GATEWAY_ID | AWS_BEARER_TOKEN_BEDROCK | AWS_BEDROCK_*)
+        return 0
+        ;;
+    esac
+    # A credential you hand the session by name (auto.conf lists the keys
+    # mcp.json and models.json name and the ones you export): yours, never
+    # the repository's, even when your shell does not have it at launch.
+    case "$1" in
+    *_KEY | *_API_KEY* | *_TOKEN | *_TOKEN_* | *_SECRET | *_SECRET_* | *_PASSWORD | *_PAT) ;;
+    *) return 1 ;;
+    esac
+    local i
+    for ((i = DEFAULT_PASS_COUNT; i < ${#ENV_PASS[@]}; i++)); do
+        [ "${ENV_PASS[$i]}" = "$1" ] && return 0
+    done
+    return 1
+}
+
 # The env.pass names and the env file, checked before anything runs (so
 # --check reports them). Fills ENV_FILE_NAMES/ENV_FILE_VALUES.
 ENV_FILE_NAMES=()
@@ -743,7 +797,7 @@ check_env_config() {
     # KEY=VALUE, or a name that controls the sandbox or the runtime, is left
     # out and counted, never an error.
     if [ "$DOTENV" = env ] && [ -f "$PROJECT/.env" ] && [ ! -L "$PROJECT/.env" ]; then
-        local skipped=0 refused=""
+        local skipped=0 refused="" keys=""
         while IFS= read -r v || [ -n "$v" ]; do
             v="${v%$'\r'}"
             [[ -z "${v//[[:space:]]/}" || "$v" =~ ^[[:space:]]*# ]] && continue
@@ -754,8 +808,12 @@ check_env_config() {
                 skipped=$((skipped + 1))
                 continue
             fi
-            if dotenv_key_forbidden "$name"; then
+            if dotenv_key_steers "$name"; then
                 refused+="${refused:+, }$name"
+                continue
+            fi
+            if dotenv_agent_key "$name"; then
+                keys+="${keys:+, }$name"
                 continue
             fi
             if [[ ${#value} -ge 2 && (("$value" == \"*\") || ("$value" == \'*\')) ]]; then
@@ -771,6 +829,7 @@ check_env_config() {
         DOTENV_ENV_COUNT=${#ENV_FILE_NAMES[@]}
         [ "$skipped" -eq 0 ] || warn "$PROJECT/.env: $skipped line(s) left out (not KEY=VALUE)"
         [ -z "$refused" ] || warn "$PROJECT/.env: left out, these names steer the sandbox, the runtime or where the agent connects: $refused (set them yourself in $ENV_FILE if the session needs them)"
+        [ -z "$keys" ] || warn "$PROJECT/.env: left out, Pi reads these names for its model provider or its extensions, never from the repository: $keys (put the key in $ENV_FILE, or export it and name it with env.pass)"
     fi
     [ -f "$ENV_FILE" ] || return 0
     if [ "$(stat -c %a -- "$ENV_FILE")" != 600 ] && [ "$(stat -c %a -- "$ENV_FILE")" != 400 ]; then
@@ -829,7 +888,8 @@ parse_args() {
         shift
     done
     PI_ARGS=("$@")
-    [ "$MODE" = audit ] && return 0
+    # --audit takes the reader's options, --shell bash's: none of them is Pi's.
+    case "$MODE" in audit | shell) return 0 ;; esac
     local arg
     for arg in "${PI_ARGS[@]}"; do
         case "$arg" in
@@ -994,7 +1054,7 @@ mask_bind() {
     if [ -z "$MASK_FILE" ]; then
         local f="$STATE_DIR/empty"
         if { [ -d "$STATE_DIR" ] || { mkdir -p "$STATE_DIR" 2>/dev/null && chmod 700 "$STATE_DIR"; }; } &&
-            { { [ -f "$f" ] && [ ! -L "$f" ] && [ ! -s "$f" ]; } ||
+            { { [ -f "$f" ] && [ ! -L "$f" ] && [ ! -s "$f" ] && [ -O "$f" ]; } ||
                 { rm -f -- "$f" && : >"$f" && chmod 444 "$f"; }; } 2>/dev/null; then
             MASK_FILE="$f"
         else
@@ -1053,6 +1113,11 @@ GPG_SOCK_DEST="$RUN_USER/gnupg/S.gpg-agent"
 AGENT_TIMEOUT=3
 
 user_socket() { [ -S "$1" ] && [ "$(stat -c %u -- "$1")" = "$(id -u)" ]; }
+# The probes below run the timeout preflight found (an absolute path), never
+# whichever `timeout` the PATH holds by then.
+require_timeout() {
+    [[ "$TIMEOUT_BIN" == /* ]] || die "$E_GUARD" "internal: timeout is not resolved yet (preflight runs first)"
+}
 
 setup_ssh_agent() {
     [ "$SSH_AGENT" = true ] || return 0
@@ -1064,7 +1129,8 @@ setup_ssh_agent() {
     src=$(canonical "$SSH_AUTH_SOCK")
     # An agent answered: `ssh-add -l` lists keys (0) or says it has none (1;
     # a failed exchange is 1 too, but without that message).
-    user_socket "$src" && { out=$(SSH_AUTH_SOCK="$src" timeout "$AGENT_TIMEOUT" ssh-add -l 2>/dev/null) || rc=$?; }
+    require_timeout
+    user_socket "$src" && { out=$(SSH_AUTH_SOCK="$src" "$TIMEOUT_BIN" "$AGENT_TIMEOUT" ssh-add -l 2>/dev/null) || rc=$?; }
     if ! user_socket "$src" || { [ "$rc" != 0 ] && { [ "$rc" != 1 ] || [[ "$out" != *"has no identities"* ]]; }; }; then
         warn "ssh_agent=true, but $SSH_AUTH_SOCK is not an SSH agent socket of yours: no SSH agent in the session"
         return 0
@@ -1121,11 +1187,12 @@ setup_gpg_agent() {
         warn "gpg_agent=true, but GnuPG (gpgconf, gpg-connect-agent) is not installed: no GnuPG agent in the session"
         return 0
     fi
+    require_timeout
     gpgconf --launch gpg-agent >/dev/null 2>&1 || true
     src=$(gpgconf --list-dirs agent-extra-socket 2>/dev/null) || src=""
     [ -n "$src" ] && src=$(canonical "$src")
     if [ "${src##*/}" != S.gpg-agent.extra ] || ! user_socket "$src" ||
-        ! timeout "$AGENT_TIMEOUT" gpg-connect-agent --no-autostart -S "$src" 'GETINFO version' /bye 2>/dev/null |
+        ! "$TIMEOUT_BIN" "$AGENT_TIMEOUT" gpg-connect-agent --no-autostart -S "$src" 'GETINFO version' /bye 2>/dev/null |
         grep -q '^OK'; then
         warn "gpg_agent=true, but the GnuPG agent's extra socket is not available (${src:-none}): no GnuPG agent in the session"
         warn "  it needs the default extra-socket in gpg-agent.conf (not 'extra-socket /dev/null')"
@@ -1153,9 +1220,10 @@ add_agent_binds() {
 
 # --- bwrap arguments -----------------------------------------------------------
 BWRAP=()
-# Set by preflight (absolute); the defaults serve sourced callers.
+# Set by preflight (absolute). bwrap's default serves sourced callers; timeout
+# has none, so nothing runs one preflight did not find (require_timeout).
 BWRAP_BIN="bwrap"
-TIMEOUT_BIN="timeout"
+TIMEOUT_BIN=""
 
 ro_bind() { BWRAP+=(--ro-bind "$1" "$1"); }
 
@@ -1329,12 +1397,26 @@ add_ssh_config_binds() {
 # bubblewrap 0.10+ and a kernel that allows overlayfs in a user namespace;
 # otherwise agent.tmp entries stay plain read-only binds.
 overlay_works() {
+    # Test seam: the read-only fallback of a kernel without overlay support.
+    if [ "$TEST_MODE" = true ] && [ "${PI_GUARD_TEST_NO_OVERLAY:-}" = 1 ]; then
+        return 1
+    fi
     "$BWRAP_BIN" --ro-bind / / --overlay-src "$1" --tmp-overlay "$1" true >/dev/null 2>&1
 }
 rw_bind() { BWRAP+=(--bind "$1" "$1"); }
 
 # Read-only .git entries (project, nested repositories, in-project gitdirs).
 GIT_RO_COUNT=0
+# A path of the project under one of its `hide=` directories (the project
+# itself is never one).
+hidden_in_project() {
+    local p
+    for p in "${HIDE[@]}"; do
+        p=$(canonical "$(expand_tilde "$p")")
+        [ -d "$p" ] && [ "$p" != "$PROJECT" ] && within "$p" "$PROJECT" && within "$1" "$p" && return 0
+    done
+    return 1
+}
 add_git_readonly() {
     [ "$GIT_READONLY" = true ] || return 0
     local entry line target
@@ -1375,6 +1457,10 @@ add_git_readonly() {
         fi
     fi
     while IFS= read -r -d '' src; do
+        # Git metadata under a `hide` directory stays hidden, the project's
+        # own included (hide=.git): binding it would bring the repository's
+        # whole history back.
+        hidden_in_project "$src" && continue
         if [ "$src" = "$top_git" ] || [ "$src" = "$PROJECT/.gitmodules" ] || [ "$src" = "$top_dir" ]; then
             ro_bind "$src"
             GIT_RO_COUNT=$((GIT_RO_COUNT + 1))
@@ -1385,18 +1471,8 @@ add_git_readonly() {
         fi
     done < <(printf '%s\0' "${sources[@]}" | LC_ALL=C sort -z -u)
     add_worktree_common
-    local bound=0 hidden
-    local -a hidden_dirs=()
-    for hidden in "${HIDE[@]}"; do
-        hidden=$(canonical "$(expand_tilde "$hidden")")
-        [ -d "$hidden" ] && hidden_dirs+=("$hidden")
-    done
+    local bound=0
     for src in "${nested_git[@]}" "${modules[@]}"; do
-        # Git metadata under a `hide` directory stays hidden: binding it would
-        # bring the repository's whole history back.
-        for hidden in "${hidden_dirs[@]}"; do
-            within "$src" "$hidden" && continue 2
-        done
         if [ "$bound" -ge "$GIT_MOUNT_MAX" ]; then
             warn "more than $GIT_MOUNT_MAX nested git entries; the rest stay writable (reported at exit)"
             break
@@ -1504,7 +1580,7 @@ prepare_session_cache() {
         chmod 700 "$SESSION_CACHE_BASE" && d=$(mktemp -d "$SESSION_CACHE_BASE/XXXXXXXXXX" 2>/dev/null) ||
         die "$E_GUARD" "cannot make the session cache in $SESSION_CACHE_BASE"
     SESSION_CACHE="$d"
-    trap remove_session_cache EXIT
+    trap launcher_exit EXIT
     printf '%s %s\n' "$(process_id $$)" "$(readlink /proc/self/ns/pid 2>/dev/null)" >"$d/owner"
     for name in "${CACHE_DIRS[@]}"; do
         mkdir -m 700 "$d/${name#.}" || die "$E_GUARD" "cannot make the session cache in $d"
@@ -1517,6 +1593,14 @@ remove_session_cache() {
     [ -n "$d" ] && [ "$DRY_RUN" != true ] || return 0
     remove_session_dir "$d" ||
         warn "the session cache $d could not be removed; the next pi-guarded start removes it"
+}
+# However the launcher ends (the session's own exit, a closed terminal: HUP,
+# a TERM; main traps both into an exit): the Git report of a session that
+# ran, then the session cache goes. Each runs at most once. A SIGKILL leaves
+# the cache to the next start (clean_stale_session_caches).
+launcher_exit() {
+    git_watch_report
+    remove_session_cache
 }
 
 add_home_mounts() {
@@ -1980,7 +2064,9 @@ add_file_masks() {
     [ "$DOTENV" = visible ] && return 0
     find_dotenv_files
     for f in "${DOTENV_FILES[@]}"; do
-        mask_bind "$f"
+        # (One under a `hide=` directory is gone with it: a mask would put an
+        # empty file back on the tmpfs.)
+        hidden_in_project "$f" || mask_bind "$f"
     done
     return 0
 }
@@ -2109,8 +2195,8 @@ signing_unavailable() {
 }
 
 # --- environment -----------------------------------------------------------------
-# The session's environment is built from nothing, as a list of NAME=value
-# words for `env -i`: the pass-through names, the project's .env
+# The session's environment is built from nothing, as the LAUNCH_ENV list that
+# exec_clean hands bwrap on fd 7: the pass-through names, the project's .env
 # (setting.dotenv=env), the env file and the guard's settings. Nothing is
 # exported into this shell on the way: a line `BWRAP_BIN=...` or
 # `SECURITY_POLICY=off` in one of those files would replace the launcher's own
@@ -2227,16 +2313,22 @@ launch_env() {
     return 0
 }
 
-# exec "$@" with exactly the variables of LAUNCH_ENV. `env -i` starts from
-# nothing, so what bash could not unset by name (exported functions,
-# BASH_FUNC_x%%, `odd.name=` entries of the calling environment) is gone too.
+# exec "$@" (a bwrap command line that holds `--args 7`, possibly behind
+# timeout) with an empty environment: `exec -c` drops everything, what bash
+# could not unset by name too (exported functions, BASH_FUNC_x%%, `odd.name=`
+# entries of the calling environment). The session's variables are LAUNCH_ENV,
+# handed to bwrap as `--setenv NAME VALUE` through fd 7: no value is ever on
+# an argv, where any process of the host could read it (/proc/PID/cmdline).
 exec_clean() {
     local name
-    local -a vars=()
+    local -a args=()
     for name in "${!LAUNCH_ENV[@]}"; do
-        vars+=("$name=${LAUNCH_ENV[$name]}")
+        args+=(--setenv "$name" "${LAUNCH_ENV[$name]}")
     done
-    exec /usr/bin/env -i "${vars[@]}" "$@"
+    # bwrap reads at least one argument from fd 7.
+    [ "${#args[@]}" -gt 0 ] || args=(--setenv PI_GUARDED 1)
+    exec 7< <(printf '%s\0' "${args[@]}")
+    exec -c "$@"
 }
 
 # --- post-session git check ----------------------------------------------------
@@ -2756,7 +2848,7 @@ e2e_run() {
         if [ "$MODE" = check ]; then launch_env; else launch_env 2>/dev/null; fi
         # The canaries go to a scratch log, never the session's audit log.
         LAUNCH_ENV[PI_DOCKERIZED_AUDIT_FILE]="$SCRATCH_DIR/.e2e-audit.jsonl"
-        exec_clean "$TIMEOUT_BIN" 120 "$BWRAP_BIN" "${BWRAP[@]}" -- "$node_bin" \
+        exec_clean "$TIMEOUT_BIN" 120 "$BWRAP_BIN" --args 7 "${BWRAP[@]}" -- "$node_bin" \
             "$AGENT_REAL/extensions/pi-security-guard/e2e-check.mjs" \
             --expect-version "$version" --audit "$AUDIT_DIR/$AUDIT_NAME" </dev/null 2>&1
     ) || status=$?
@@ -2832,6 +2924,12 @@ main() {
     setup_ssh_agent
     setup_gpg_agent
     synth_gitconfig
+    # A closed terminal (HUP) or a TERM ends the launcher through its EXIT
+    # trap: the Git report and the session cache cleanup still run.
+    GIT_MARK=""
+    trap launcher_exit EXIT
+    trap 'exit 129' HUP
+    trap 'exit 143' TERM
     build_bwrap_args
     collect_env_pass
     summary
@@ -2844,19 +2942,25 @@ main() {
         info "preflight passed"
         return 0
         ;;
-    shell) cmd=(/bin/bash --noprofile --norc) ;;
+    shell) cmd=(/bin/bash --noprofile --norc "${PI_ARGS[@]}") ;;
     run) cmd=("$AGENT_REAL/bin/pi" "${PI_ARGS[@]}") ;;
     esac
     [ -x "${cmd[0]}" ] || die "$E_CONFIG" "not executable: ${cmd[0]}"
 
     if [ "$DRY_RUN" = true ]; then
-        printf '%q ' bwrap "${BWRAP[@]}" -- "${cmd[@]}"
+        # The environment goes to bwrap through fd 7 (exec_clean), never on
+        # its command line: only the names are shown.
+        printf '%q ' "$BWRAP_BIN" --args 7 "${BWRAP[@]}" -- "${cmd[@]}"
         printf '\n'
+        launch_env 2>/dev/null
+        printf '# environment (fd 7, values not shown): %s\n' "$(printf '%s\n' "${!LAUNCH_ENV[@]}" | LC_ALL=C sort | paste -s -d ' ' -)"
         return 0
     fi
-    e2e_check changed
+    # The end-to-end check guards Pi sessions; --shell is for debugging.
+    if [ "$MODE" = run ]; then
+        e2e_check changed
+    fi
 
-    GIT_MARK=""
     if [ "$GIT_HARDENING" = true ] && mkdir -p "$STATE_DIR" 2>/dev/null && chmod 700 "$STATE_DIR"; then
         # Marks left by sessions that were killed (a closed terminal).
         find "$STATE_DIR" -maxdepth 1 -name 'git-mark.*' -mmin +1440 -delete 2>/dev/null || true
@@ -2870,7 +2974,7 @@ main() {
         exec 9< <(printf '%s' "$GITCONFIG_DATA")
         if [ -n "$GPG_PUBKEY_B64" ]; then exec 8< <(base64 -d <<<"$GPG_PUBKEY_B64"); fi
         launch_env
-        exec_clean "$BWRAP_BIN" "${BWRAP[@]}" -- "${cmd[@]}"
+        exec_clean "$BWRAP_BIN" --args 7 "${BWRAP[@]}" -- "${cmd[@]}"
     ) || status=$?
     trap - INT
     git_watch_report

@@ -23,7 +23,9 @@ step.
   `mount.tool`, `env.pass`, `agent.rw`), write the guard's `site.json`,
   seed/enforce `settings.json` and verify with `pi-guarded --check` and by
   starting Pi in the sandbox. `--dry-run` writes nothing; `--uninstall` removes it;
-  `--print-auto-conf` prints the detection and nothing else (for `autoinstall.sh --diff`).
+  `--print-auto-conf` prints the detection and nothing else (for `autoinstall.sh --diff`);
+  `--check` (alone, or with `--system`) verifies the install read-only and
+  changes nothing (exit 1 on a problem).
 - `autoinstall.sh` — the guided front end of `install.sh` (installs nothing
   itself): lists the missing requirements, asks (mode, floors, settings,
   AGENTS.md) when run without arguments in a terminal, shows a floor change
@@ -87,11 +89,20 @@ step.
   system mode; skips without usable bwrap), `threat-matrix.test.mjs` (the
   docs below against the guard and the tests), `corpus/benign.json` (calls
   that must pass, and the few kept refused with their reason),
-  `corpus/hostile.json` (must be refused, asked about, and known gaps) and
-  `corpus/tools.json` (calls of the installed packages' tools).
-- `docs/` — `THREAT-MODEL.md` (threats, status, evidence) and
-  `GUARD-RULES.md` (every rule id).
-- `README.md`, `SECURITY.md`, `CONTRIBUTING.md`, `CHANGELOG.md`.
+  `corpus/hostile.json` (must be refused, asked about, and known gaps),
+  `corpus/tools.json` (calls of the installed packages' tools) and
+  `corpus/parity.json` (claude-dockerized's guard corpora translated to Pi,
+  every case in every mode; `divergence` cases must still differ).
+  `run-all.sh` runs every suite and lists the skipped ones.
+- `docs/` — `INSTALL.md` (installing, `--check`, update and removal),
+  `PI-GUARDED.md` (the launcher: use, homes, dotenv files, caches, config
+  keys, limits), `POLICY.md` (policy modes, destructive actions, packages,
+  `allow.json`, the audit log), `THREAT-MODEL.md` (threats, status,
+  evidence), `GUARD-RULES.md` (every rule id), `ARCHITECTURE_BLUEPRINT.md`
+  and `blueprint/` (how the code works, with function names; parity with
+  claude-dockerized and the residual risks).
+- `README.md`, `SECURITY.md`, `CONTRIBUTING.md`, `CHANGELOG.md`,
+  `DIVERT.md` (every deliberate difference from claude-dockerized, and why).
 
 ## Secrets: gitleaks
 
@@ -120,14 +131,16 @@ step.
 ./install.sh --system [--policy M] [--git-writable] [--network-none] [--enforce-settings] [--force-agents]
 ./install.sh [--enforce-settings] [--force-agents]   # user-owned, no root
 ./install.sh [--system] --dry-run | --uninstall
+./install.sh [--system] --check                      # verify the install, change nothing
 ./autoinstall.sh [--system|--user] [the install.sh options] [--yes]   # guided without arguments
-./autoinstall.sh --diff | --help
+./autoinstall.sh --diff | --check | --help
 pi-guarded [--check|--shell|--dry-run|--policy M] [PI ARGS]
 
 # Validation
 bash -n install.sh install-system.sh autoinstall.sh bin/pi-guarded scripts/*.sh tests/*.sh
 uvx --from shellcheck-py shellcheck -x -S warning install.sh install-system.sh autoinstall.sh bin/pi-guarded scripts/*.sh tests/*.sh
 for f in extensions/pi-security-guard/*.mjs share/*.mjs; do node --check "$f"; done
+bash tests/run-all.sh            # every suite below; or one by one:
 node tests/security-guard.test.mjs
 node tests/guard-extension.test.mjs
 node tests/ext-agent.test.mjs

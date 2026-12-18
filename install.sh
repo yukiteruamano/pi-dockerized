@@ -12,6 +12,11 @@ set -e # Exit on first error
 #   install.sh [--system] --dry-run   detect and check, write nothing
 #   install.sh --print-auto-conf      print the auto.conf an install would
 #                                     write now, and nothing else
+#   install.sh [--system] --check     verify the install, change nothing:
+#                                     ownership and lock (system), manifest,
+#                                     self-test, site.json, the links, the
+#                                     settings, and every file against this
+#                                     checkout; exit 1 on any problem
 #
 # autoinstall.sh is the guided front end: prerequisite checks, questions,
 # and --diff to compare your ~/.config/pi-guard with the defaults.
@@ -86,6 +91,7 @@ FORCE_AGENTS=false
 UNINSTALL=false
 DRY_RUN=false
 PRINT_AUTO_CONF=false
+CHECK=false
 SYSTEM=false
 FLOOR_POLICY=balanced
 GIT_FLOOR=true
@@ -97,6 +103,7 @@ while [ $# -gt 0 ]; do
     --uninstall) UNINSTALL=true ;;
     --dry-run) DRY_RUN=true ;;
     --print-auto-conf) PRINT_AUTO_CONF=true ;;
+    --check) CHECK=true ;;
     --system) SYSTEM=true ;;
     --policy)
         case "${2:-}" in strict | balanced | off) FLOOR_POLICY="$2" ;;
@@ -116,6 +123,11 @@ while [ $# -gt 0 ]; do
 done
 if [ "$SYSTEM" = false ] && { [ "$FLOOR_POLICY" != balanced ] || [ "$GIT_FLOOR" = false ] || [ "$NETWORK_NONE" = true ]; }; then
     die "--policy, --git-writable and --network-none set system floors: use them with --system"
+fi
+if [ "$CHECK" = true ] && { [ "$UNINSTALL" = true ] || [ "$DRY_RUN" = true ] || [ "$PRINT_AUTO_CONF" = true ] ||
+    [ "$ENFORCE_SETTINGS" = true ] || [ "$FORCE_AGENTS" = true ] || [ "$FLOOR_POLICY" != balanced ] ||
+    [ "$GIT_FLOOR" = false ] || [ "$NETWORK_NONE" = true ]; }; then
+    die "--check only reads the install: use it alone (or with --system)"
 fi
 
 # The lines of log $2 matching $1, indented, on stderr; its last five lines
@@ -169,6 +181,123 @@ if [ "$UNINSTALL" = true ]; then
     fi
     info "kept: $CONFIG_DIR/config, $CONFIG_DIR/env, your AGENTS.md and settings.json"
     exit 0
+fi
+
+# --- check: verify what is installed, change nothing ------------------------------
+CHECK_PROBLEMS=0
+problem() {
+    printf '[install] PROBLEM: %s\n' "$*" >&2
+    CHECK_PROBLEMS=$((CHECK_PROBLEMS + 1))
+}
+# $1 holds exactly what manifest $2 lists, unchanged, and no symlink.
+check_manifest() {
+    local root="$1" manifest="$2" expected actual
+    [ -f "$manifest" ] || {
+        problem "install manifest missing: $manifest"
+        return 0
+    }
+    expected=$(cut -c67- "$manifest" | LC_ALL=C sort)
+    actual=$(cd "$root" && find . -type f ! -path ./manifest.sha256 -printf '%P\n' | LC_ALL=C sort)
+    [ "$expected" = "$actual" ] || problem "$root holds files its manifest does not list, or lacks some (pi-guarded refuses to start)"
+    (cd "$root" && sha256sum --quiet --strict -c "$manifest" >/dev/null 2>&1) ||
+        problem "a file in $root differs from its manifest (pi-guarded refuses to start)"
+    if find "$root" -type l -print -quit | grep -q .; then
+        problem "$root contains a symlink (pi-guarded refuses to start)"
+    fi
+}
+# An installed copy against this checkout: an older or edited install.
+check_same() {
+    cmp -s "$1" "$2" || problem "$2 differs from this checkout's ${1#"$REPO_ROOT"/} (reinstall to update it)"
+}
+# The guard in $1: its self-test in every mode, its site.json names this home,
+# and every file is the checkout's.
+check_guard() {
+    local dir="$1" mode f site_home
+    for mode in strict balanced off; do
+        PI_DOCKERIZED_POLICY="$mode" PI_DOCKERIZED_TEST="" node "$dir/selftest.mjs" >/dev/null 2>&1 ||
+            problem "the guard in $dir fails its self-test in $mode mode"
+    done
+    site_home=$(PI_DOCKERIZED_TEST="" node "$dir/selftest.mjs" --site 2>/dev/null |
+        node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>console.log(JSON.parse(s).agentHome))' 2>/dev/null) ||
+        site_home=""
+    [ "$(readlink -m "${site_home:-/nonexistent}")" = "$HOME_REAL" ] ||
+        problem "$dir/site.json names ${site_home:-no home}, not $HOME_REAL (reinstall from this home)"
+    for f in "$REPO_ROOT"/extensions/pi-security-guard/*.ts "$REPO_ROOT"/extensions/pi-security-guard/*.mjs \
+        "$REPO_ROOT"/extensions/pi-security-guard/*.json; do
+        check_same "$f" "$dir/${f##*/}"
+    done
+    for f in unsafe-tool-patterns.json prompt-injection-patterns.json allow-patterns.json VERSION; do
+        check_same "$REPO_ROOT/policies/$f" "$dir/policies/$f"
+    done
+}
+do_check() {
+    local out support link
+    command -v node >/dev/null 2>&1 || die "node is required"
+    if [ -f "$SYSTEM_DIR/system.conf" ]; then
+        info "checking the system install in $SYSTEM_DIR"
+        # The launcher's own lock check: root-owned, writable by nobody else,
+        # no writable directory above it.
+        # shellcheck source=bin/pi-guarded
+        out=$( (source "$LAUNCHER" && lock_check) 2>&1) || problem "${out##*ERROR:[[:space:]]}"
+        check_manifest "$SYSTEM_DIR" "$SYSTEM_DIR/manifest.sha256"
+        check_guard "$SYSTEM_DIR/guard"
+        check_same "$LAUNCHER" "$SYSTEM_DIR/bin/pi-guarded"
+        check_same "$SHARE_DIR/AGENTS.md" "$SYSTEM_DIR/AGENTS.md"
+        if grep -Evq '^[[:space:]]*(#.*)?$|^setting\.(security_policy=(strict|balanced|off)|git_readonly=true|git_hardening=true|network=none)$' \
+            "$SYSTEM_DIR/system.conf"; then
+            problem "$SYSTEM_DIR/system.conf holds settings install.sh never writes (reinstall)"
+        fi
+        [ "$(readlink "$GUARD_DIR" 2>/dev/null)" = "$SYSTEM_DIR/guard" ] ||
+            problem "$GUARD_DIR is not a link to $SYSTEM_DIR/guard: a plain pi runs without the guard (install.sh --system)"
+        support="$SYSTEM_DIR"
+        link="$SYSTEM_DIR/bin/pi-guarded"
+    elif [ -e "$GUARD_DIR" ] || [ -L "$GUARD_DIR" ]; then
+        [ "$SYSTEM" = true ] && die "no system install in $SYSTEM_DIR"
+        info "checking the user install in $GUARD_DIR"
+        if [ -L "$GUARD_DIR" ] || [ ! -d "$GUARD_DIR" ]; then
+            problem "$GUARD_DIR is not a directory (a link to a removed system install?); reinstall"
+        else
+            check_manifest "$GUARD_DIR" "$DATA_DIR/manifest.sha256"
+            if find "$GUARD_DIR" -writable -print -quit 2>/dev/null | grep -q .; then
+                problem "$GUARD_DIR has writable entries (the installer leaves it read-only)"
+            fi
+            check_guard "$GUARD_DIR"
+        fi
+        check_same "$SHARE_DIR/ext-agent.mjs" "$DATA_DIR/ext-agent.mjs"
+        check_same "$SHARE_DIR/settings.base.json" "$DATA_DIR/settings.base.json"
+        support="$DATA_DIR"
+        link=""
+    else
+        die "pi-guarded is not installed (no $SYSTEM_DIR/system.conf, no $GUARD_DIR)"
+    fi
+    # The launcher on PATH: the system one through its link, or the user copy.
+    if [ -n "$link" ]; then
+        [ "$(readlink -f "$BIN_DIR/pi-guarded" 2>/dev/null)" = "$(readlink -f "$link")" ] ||
+            problem "$BIN_DIR/pi-guarded is not a link to $link (install.sh --system)"
+    elif [ -x "$BIN_DIR/pi-guarded" ] && [ ! -L "$BIN_DIR/pi-guarded" ]; then
+        check_same "$LAUNCHER" "$BIN_DIR/pi-guarded"
+    else
+        problem "$BIN_DIR/pi-guarded is missing or not the installed launcher (install.sh)"
+    fi
+    # The settings the launcher requires.
+    if [ ! -f "$AGENT_DIR/settings.json" ]; then
+        problem "no $AGENT_DIR/settings.json: pi-guarded refuses to start (install.sh creates it)"
+    elif ! node "$support/ext-agent.mjs" --base "$support/settings.base.json" \
+        check "$AGENT_DIR/settings.json" >/dev/null 2>&1; then
+        problem "$AGENT_DIR/settings.json loosens the sandbox: pi-guarded refuses to start (install.sh --enforce-settings)"
+    fi
+    for out in bwrap timeout sha256sum; do
+        command -v "$out" >/dev/null 2>&1 || problem "$out is not installed: pi-guarded cannot start"
+    done
+    if [ "$CHECK_PROBLEMS" -gt 0 ]; then
+        printf '[install] ERROR: %s problem(s) in the installed guard\n' "$CHECK_PROBLEMS" >&2
+        exit 1
+    fi
+    info "the installed guard is intact (guard $(PI_DOCKERIZED_TEST="" node "$GUARD_DIR/selftest.mjs" --version 2>/dev/null || echo '?'))"
+    exit 0
+}
+if [ "$CHECK" = true ]; then
+    do_check
 fi
 
 # --- prerequisites -------------------------------------------------------------

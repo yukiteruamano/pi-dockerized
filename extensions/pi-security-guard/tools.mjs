@@ -94,7 +94,15 @@ export const TOOL_SCRATCH_DIRS = [join(tmpdir(), `pi-subagents-${process.getuid?
 // values over MAX_PATH_VALUE are content (blanks and line ends around a value
 // are dropped first: a server would trim them).
 const PATH_PREFIX = /^(?:\/|~\/|~$|\.\/|\.\.\/|file:\/\/|\$HOME|\$\{HOME\})/;
-const PATH_KEY = /(?:path|file|filename|uri|dir|directory|folder|cwd)$/;
+// A key that names a path: the word alone or after a separator (`path`,
+// `file_path`), after a word that qualifies it (`filepath`, `workdir`), or in
+// camelCase (`sourceFile`). Not a word that only ends in those letters
+// (`profile`).
+const PATH_WORD = "(?:path|file|filename|uri|dir|directory|folder|cwd)s?";
+const PATH_KEY = new RegExp(
+  `(?:^|[_.-]|file|dir|folder|work|working|root|base|src|source|target|dest|output|input|out|in|local|abs|rel|config|log)${PATH_WORD}$`,
+);
+const PATH_KEY_CAMEL = /[a-z0-9](?:Path|File|FileName|Uri|URI|Dir|Directory|Folder|Cwd)s?$/;
 const OTHER_URL = /^[A-Za-z][A-Za-z0-9+.-]*:\/\//;
 const MAX_PATH_VALUE = 4096;
 /** More distinct paths than this in one call are refused: nothing is waved through unjudged. */
@@ -113,7 +121,9 @@ export function localPaths(input, only) {
       let text = value;
       if (text.length <= MAX_PATH_VALUE + 256) text = text.replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, "");
       if (text.length === 0 || text.length > MAX_PATH_VALUE || /[\0-\x1f]/.test(text)) return;
-      const keyed = PATH_KEY.test(key.toLowerCase()) && !OTHER_URL.test(text);
+      // A JSONPath (`$.data.key`, `$[0]`) selects in a document, not a file.
+      if (/^\$[.[]/.test(text)) return;
+      const keyed = (PATH_KEY.test(key.toLowerCase()) || PATH_KEY_CAMEL.test(key)) && !OTHER_URL.test(text);
       if (only || PATH_PREFIX.test(text) || keyed) found.add(text);
     } else if (Array.isArray(value)) {
       for (const item of value) walk(item, key, depth + 1);

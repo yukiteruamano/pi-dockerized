@@ -105,6 +105,9 @@ function findVerdict(list, ci, ctx) {
   const roots = (firstTest < 0 ? rest : rest.slice(0, firstTest)).filter((word) => !/^-[HLPOD]/.test(word));
   const narrowed = rest.some((word) => FIND_NARROWING.test(word));
   for (const root of roots.length > 0 ? roots : ["."]) {
+    // Files of one program's cache (`find ~/.cache/pip -type f -delete`):
+    // nothing of the user's work. `~/.cache` itself is every program's.
+    if (/^(?:~|\$HOME|\$\{HOME\})\/\.cache\/[\w.-]+(?:\/[\w.-]+)*\/?$/.test(root) && !/\/\.\.?(?:\/|$)/.test(root)) continue;
     const kind = targetKind(root, ctx.cwd, ctx.where);
     if (kind && (kind !== "project" || !narrowed)) {
       return found("find-delete", `find ${root} … deletes files across ${KIND_TEXT[kind]}`);

@@ -89,10 +89,43 @@ export function decodeAnsiC(cmd) {
  */
 export function stripEmptyExpansions(cmd) {
   return cmd
+    // An unset positional parameter takes its default (`.e${1:-n}v` is `.env`)
+    // and drops its alternative.
+    .replace(/\$\{[1-9][0-9]*:?-([^}]*)\}/g, "$1")
+    .replace(/\$\{[1-9][0-9]*:?\+[^}]*\}/g, "")
     .replace(/\$\(\s*\)|`\s*`/g, "")
     .replace(/\$\{?[@*]\}?/g, "")
     .replace(/\$\{[1-9][0-9]*\}|\$[1-9]/g, "")
     .replace(/\$(?="")/g, "");
+}
+
+// A plain assignment at the start of a command (`f=.en;`, `g='gpg'`): its
+// value has no expansion, quote or operator of its own.
+const ASSIGNMENT_RE =
+  /(?:^|[;&|\n(]\s*)([A-Za-z_]\w{0,63})=('[^'\n]*'|"[^"$`\\\n]*"|[^\s;&|'"`$()<>\\]*)(?=[\s;&|)]|$)/g;
+const MAX_ASSIGNMENTS = 16;
+
+/**
+ * The command with its plain variables replaced by what they were assigned
+ * earlier in it (`f=.en; cat "${f}v"` reads `.env`, `c=crontab; $c -` runs
+ * crontab), or undefined when there is nothing to replace.
+ */
+export function assignedForm(cmd) {
+  if (!cmd.includes("=") || !cmd.includes("$")) return undefined;
+  const values = new Map();
+  let out = cmd;
+  let count = 0;
+  for (const match of cmd.matchAll(ASSIGNMENT_RE)) {
+    if (++count > MAX_ASSIGNMENTS) break;
+    const raw = match[2];
+    values.set(match[1], /^['"]/.test(raw) ? raw.slice(1, -1) : raw);
+  }
+  if (values.size === 0) return undefined;
+  for (const [name, value] of values) {
+    const use = new RegExp(`\\$(?:\\{${name}\\}|${name}(?![\\w]))`, "g");
+    out = out.replace(use, () => value);
+  }
+  return out === cmd ? undefined : out;
 }
 
 // Where an unquoted `#` starts a comment: at the start of a word.
@@ -200,8 +233,10 @@ const NESTED_SHELL_RE =
 const WORD_CHARS = "[\\w./~+@%,:=${}-]";
 const DATA_HEREDOC_RE = new RegExp(
   `^[ \\t]*(?:(?:mkdir|cd)(?:[ \\t]+${WORD_CHARS}+)+[ \\t]*&&[ \\t]*)?(?:cat|tee)(?:[ \\t]+(?:>>?[ \\t]*)?${WORD_CHARS}+)*[ \\t]*` +
-    `<<(-?)[ \\t]*(?:'([\\w.+-]+)'|"([\\w.+-]+)"|\\\\([\\w.+-]+))(?:[ \\t]+>>?[ \\t]*${WORD_CHARS}+)*[ \\t]*$`,
+    `<<(-?)[ \\t]*(?:'([\\w.+-]+)'|"([\\w.+-]+)"|\\\\([\\w.+-]+)|([\\w.+-]+))(?:[ \\t]+>>?[ \\t]*${WORD_CHARS}+)*[ \\t]*$`,
 );
+// What the first line names (the files written), as base names.
+const HEREDOC_NAMES = new RegExp(`${WORD_CHARS}+`, "g");
 
 /**
  * The command with the body of such a here-document emptied (the first line
@@ -217,13 +252,24 @@ export function dataHereDoc(cmd) {
   const lines = text.split("\n");
   const match = DATA_HEREDOC_RE.exec(lines[0]);
   if (!match) return cmd;
-  const word = match[2] ?? match[3] ?? match[4];
+  const word = match[2] ?? match[3] ?? match[4] ?? match[5];
   // bash ends the body at the first line that is exactly the delimiter
   // (leading tabs dropped for `<<-`).
   const end = lines.findIndex((line, i) => i > 0 && (match[1] ? line.replace(/^\t+/, "") : line) === word);
   if (end < 0) return cmd;
-  if (lines.slice(end + 1).some((line) => line.trim() !== "")) return cmd;
-  return `${lines[0]}\n${lines[end]}`;
+  // An unquoted delimiter expands the body: only a body with nothing to
+  // expand (no `$`, backquote or backslash) is text.
+  if (match[5] !== undefined && lines.slice(1, end).some((line) => /[$`\\]/.test(line))) return cmd;
+  // What follows is judged as it is, unless it names a file the first line
+  // writes (`… EOF` then `bash x.sh` runs the text).
+  const rest = lines.slice(end + 1).join("\n");
+  if (rest.trim() === "") return `${lines[0]}\n${lines[end]}`;
+  const names = (lines[0].match(HEREDOC_NAMES) ?? [])
+    .filter((name) => !/^(?:cat|tee|mkdir|cd|-.*)$/.test(name))
+    .map((name) => name.split("/").filter(Boolean).pop() ?? name)
+    .filter((name) => name.length > 0);
+  if (names.some((name) => rest.includes(name))) return cmd;
+  return `${lines[0]}\n${lines[end]}\n${rest}`;
 }
 
 /**
@@ -246,8 +292,15 @@ export function nestedCommands(cmd) {
     }
     out.push(dequote(cmd.slice(match.index + match[0].length, i)).trim());
   }
+  // Text echoed into a shell is a command line too (`echo 'crontab -' | sh`).
+  for (const match of cmd.matchAll(PIPED_TEXT_RE)) {
+    out.push((match[1] ?? match[2] ?? "").trim());
+  }
   return out;
 }
+
+const PIPED_TEXT_RE =
+  /(?:^|[\s;&|(])(?:echo|printf)\s+(?:-[neE]+\s+)?(?:(?:'%s(?:\\n)?'|"%s(?:\\n)?"|%s)\s+)?(?:'([^'\n]*)'|"([^"$`\\\n]*)")\s*\|\s*(?:[\w.-]*\/)*(?:ba|da|z|k|mk)?sh(?=[\s;&|)]|$)/g;
 
 /**
  * The de-obfuscated command with only live glob characters left (quoted,

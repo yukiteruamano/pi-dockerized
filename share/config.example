@@ -53,7 +53,10 @@ setting.network=host
 #            join the session environment. env.pass and the env file win
 #            over it; names that steer the sandbox, the runtime or where the
 #            agent connects (PATH, NODE_*, GIT_*, proxies, a provider's
-#            *_BASE_URL) are left out and listed at start
+#            *_BASE_URL) are left out and listed at start, and so are the
+#            keys Pi picks its model provider with (OPENAI_API_KEY,
+#            ANTHROPIC_*, GEMINI_API_KEY, ...) and the credentials your
+#            env.pass names: those come from the env file or env.pass only
 #   visible  left as they are; the guard still refuses the model reading them
 # A dotenv file is .env, .env.local, .env-prod, prod.env, app.dev.env ...
 # anywhere in the project (not node_modules and the like); templates

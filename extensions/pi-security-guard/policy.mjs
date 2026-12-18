@@ -16,6 +16,7 @@ import {
   AGENT_DIR,
   AGENT_DIR_RE,
   AGENT_HOME,
+  AGENT_HOMES,
   AGENT_SAFE_ENTRIES,
   ANCESTOR_SWEEP,
   DENY_BASH,
@@ -49,6 +50,8 @@ import {
   secretVarPrint,
   credentialPrint,
   agentDirWrite,
+  guardWrite,
+  persistencePath,
 } from "./backstops.mjs";
 import { auditRedact } from "./audit.mjs";
 import { destructiveAction } from "./destructive.mjs";
@@ -56,6 +59,7 @@ import { shellQuestion, writeQuestion } from "./questions.mjs";
 import { MAX_TOOL_PATHS, TOOL_SCRATCH_DIRS, localPaths, toolModel } from "./tools.mjs";
 import { ENV_FILE_QUOTED, dotenvRead, envFileWord, globSafeSegment, segments, words } from "./words.mjs";
 import {
+  assignedForm,
   compactBlanks,
   dataHereDoc,
   globForm,
@@ -80,7 +84,7 @@ export {
 
 // Bump when guard behavior changes. Single source of truth: the wrapper's
 // `version`/`doctor` read it from the image through selftest.mjs.
-export const GUARD_VERSION = 22;
+export const GUARD_VERSION = 23;
 
 // Longest value evaluated. Several vendored and backstop patterns scan with
 // `[^\n|;&]*`, which is quadratic on long lines. Beyond the cap the call is
@@ -112,6 +116,20 @@ export const RULE_OVERRIDES = {
   interactsh: {
     from: "interactsh|interact\\.sh|oast\\.",
     to: "interactsh|interact\\.sh|\\boast\\.",
+  },
+  // A library path inside the project for one command (`LD_LIBRARY_PATH=./build/lib
+  // ./build/tests/unit`, `=$PWD/target/debug cargo test`) loads the project's
+  // own build; any other value still matches.
+  "ld-library-path": {
+    from: "LD_LIBRARY_PATH",
+    to: "LD_LIBRARY_PATH(?!=(?:\\.\\/|\\$PWD\\/|\\$\\{PWD\\}\\/)(?![^\\s:;&|]*\\.\\.)[\\w./-]*(?=\\s+[\\w./$-]))",
+  },
+  // The completion script a known CLI prints about itself (`source <(kubectl
+  // completion bash)`, `source <(fzf --bash)`); anything else (a download, a
+  // substitution inside) still matches.
+  "source-remote": {
+    from: "\\bsource\\s+<\\(",
+    to: "\\bsource\\s+<\\((?!\\s*(?:[\\w.-]+\\s+(?:completion|completions)\\s+(?:bash|zsh|fish)|fzf\\s+--(?:bash|zsh|fish)|[\\w.-]+\\s+--(?:completion|completions)[= ](?:bash|zsh|fish))\\s*\\))",
   },
 };
 
@@ -462,12 +480,12 @@ const isPayloadKey = (key) => PAYLOAD_KEYS.has(normalizeKey(key));
 // (`write_to_terminal {text}`, `run_command {body}`): a data key there is no
 // exemption. Deeper ones are an app's payload (a Composio action's
 // `arguments.content`), data as anywhere else.
-export function unknownToolValues(obj, exec = false, out = [], depth = 0) {
+export function unknownToolValues(obj, exec = false, out = [], depth = 0, key = "") {
   if (obj == null) return out;
   if (typeof obj === "string") {
-    out.push({ value: obj, exec });
+    out.push({ value: obj, exec, key });
   } else if (Array.isArray(obj)) {
-    for (const v of obj) unknownToolValues(v, exec, out, depth + 1);
+    for (const v of obj) unknownToolValues(v, exec, out, depth + 1, key);
   } else if (typeof obj === "object") {
     for (const [key, v] of Object.entries(obj)) {
       const prose =
@@ -481,7 +499,7 @@ export function unknownToolValues(obj, exec = false, out = [], depth = 0) {
         }
         continue;
       }
-      unknownToolValues(v, exec || EXEC_KEYS.has(normalizeKey(key)), out, depth + 1);
+      unknownToolValues(v, exec || EXEC_KEYS.has(normalizeKey(key)), out, depth + 1, key);
     }
   }
   return out;
@@ -566,6 +584,13 @@ function namesAgentDir(form, operands = form) {
   return plain !== operands && sweeps(plain);
 }
 
+// The command with the text it only carries emptied: plain git/gh messages,
+// and (unless something in it parses text again as code) search patterns
+// and what echo prints.
+function carriedTextBlanked(command, isFile, messages = blankGitMessages(command)) {
+  return REPARSER.test(literalForm(messages)) ? messages : blankDataWords(messages, isFile);
+}
+
 // Built-in backstops for shell commands, covering gaps the pattern sets miss.
 // Also run over every string of tools this policy does not model. Plain-text
 // git commit messages are prose, not targets: they are blanked first.
@@ -575,9 +600,7 @@ function scanShellBackstops(command, opts, depth = 0) {
   // Removing a stale git lock file is no write to git metadata. An empty
   // argument (`grep "" file`) stays a word, so the next one keeps its place.
   const messages = blankGitMessages(command);
-  // A search pattern and what echo prints are text, unless something in the
-  // command parses text again as code.
-  const text = REPARSER.test(literalForm(messages)) ? messages : blankDataWords(messages, opts.isFile);
+  const text = carriedTextBlanked(command, opts.isFile, messages);
   const settle = (cmd) => cmd.replace(GIT_LOCK_RM, "$1true").replace(/(^|\s)(?:""|'')(?=\s|$)/g, "$1_");
   const scanned = settle(text);
   const live = globForm(scanned);
@@ -601,7 +624,10 @@ function scanShellBackstops(command, opts, depth = 0) {
     );
   }
   if (depth < MAX_NESTED_DEPTH) {
-    for (const nested of nestedCommands(scanned)) {
+    // Plain variables replaced by their values (`f=.en; cat "${f}v"`), and
+    // the command lines a shell parses again (`sh -c`, `echo '…' | sh`).
+    const assigned = assignedForm(scanned);
+    for (const nested of [...(assigned ? [assigned] : []), ...nestedCommands(scanned)]) {
       const hit = scanShellBackstops(nested, opts, depth + 1);
       if (hit) return hit;
     }
@@ -641,6 +667,13 @@ function scanShellBackstops(command, opts, depth = 0) {
       return blocked(
         `Blocked by pi-dockerized security policy: later sessions load ${loaded}; the shell does not write it: ${command}`,
         "backstop/agent-dir",
+      );
+    }
+    const guard = guardWrite(form) ?? guardWrite(normalizePathWords(form));
+    if (guard) {
+      return blocked(
+        `Blocked by pi-dockerized security policy: ${guard} belongs to an installed guard; the session does not change it: ${command}`,
+        "backstop/guard-install",
       );
     }
     const config = gitConfigWrite(form);
@@ -737,7 +770,11 @@ function scanShellBackstops(command, opts, depth = 0) {
  * protected target (TARGET_RULES, `.env`, the agent dir) and, for one
  * path-like word, the read deny-list. A program name in prose runs nothing.
  */
-function scanTargets(value) {
+// Keys whose value is a file name (`path`, `file_path`, `sourceFile`), not
+// ones that only end in those letters (`profile`).
+const PATH_VALUE_KEY =
+  /^(?:(?:\w*_)?(?:path|paths|file|files|filename|dir|directory|source|src|target|dest|destination)|[a-z]\w*(?:Path|File|Dir|FileName)s?)$/;
+function scanTargets(value, key = "") {
   // Prose (three words or more: a search query, a question, a prompt) names
   // a target only with a path: "how to load .env in vite" and "rotate the
   // credentials" say a word, "read ~/.pi/agent/auth.json" names a file.
@@ -765,12 +802,47 @@ function scanTargets(value) {
     }
   }
   // One word that reads like a path: the read deny-list (key files, *.pem,
-  // ~/.ssh, ...). An all-caps identifier (`API_KEY`) is a name, not a file.
+  // ~/.ssh, ...). An all-caps identifier (`API_KEY`) is a name, not a file,
+  // and so is a JSONPath (`$.data.key`). A bare word (`prod_key`, a file id
+  // that ends in "key") names a file only under a key that takes one.
   const word = value.trim();
-  if (!/\s/.test(word) && !/^[A-Z0-9_]+$/.test(word) && DENY_READ.test(word)) {
+  const pathLike = /[/~]/.test(word) || /\.[\w-]+$/.test(word) || /^\./.test(word) || PATH_VALUE_KEY.test(key);
+  if (
+    pathLike &&
+    !/\s/.test(word) &&
+    !/^[A-Z0-9_]+$/.test(word) &&
+    !/^\$[.[]/.test(word) &&
+    DENY_READ.test(word)
+  ) {
     return blocked(`Blocked by pi-dockerized security policy: refusing to read ${word}`, "backstop/read");
   }
   return undefined;
+}
+
+// The words a brace expansion makes (`a{b,c}d` gives `abd`, `acd`), nested
+// groups included, bounded; none when there is no group.
+const MAX_BRACE_WORDS = 64;
+function braceAlternatives(value) {
+  if (!value.includes("{") || value.length > 4096) return [];
+  let words = [value];
+  for (let round = 0; round < 8; round++) {
+    let changed = false;
+    const next = [];
+    for (const word of words) {
+      const match = /\{([^{}]*,[^{}]*)\}/.exec(word);
+      if (!match) {
+        next.push(word);
+        continue;
+      }
+      changed = true;
+      for (const part of match[1].split(",")) {
+        next.push(word.slice(0, match.index) + part + word.slice(match.index + match[0].length));
+      }
+    }
+    words = next.slice(0, MAX_BRACE_WORDS);
+    if (!changed) break;
+  }
+  return words.filter((word) => word !== value);
 }
 
 /**
@@ -787,14 +859,16 @@ export function readTargetStrings(tool, obj) {
   }
   if (tool !== "grep") return collectStrings(obj);
   const { pattern, ...rest } = obj;
-  const targets = collectStrings(rest);
+  // A glob's alternatives each name files (`{src/*.ts,.env}` reads `.env`).
+  const targets = collectStrings(rest).flatMap((value) => [value, ...braceAlternatives(value)]);
   // Unknown schema (only a pattern): fail closed by evaluating it.
   return targets.length > 0 ? targets : collectStrings(obj);
 }
 
 // The agent dir and its unlisted entries (see AGENT_DIR_RE); `~` as the tool
-// would expand it. Content search (grep) is refused from any ancestor too.
-function agentDirTarget(path, tool) {
+// would expand it. A search (grep, find) is refused from a root that walks
+// what the session has no business listing (broadSearchRoot).
+function agentDirTarget(path, tool, cwd) {
   const expanded = path.replace(/^~(?=\/|$)/, AGENT_HOME);
   for (const candidate of [expanded, tryRealpath(expanded)]) {
     if (!candidate || !candidate.startsWith("/")) continue;
@@ -804,9 +878,27 @@ function agentDirTarget(path, tool) {
       const entry = p.slice(AGENT_DIR.length + 1).split("/")[0];
       if (!AGENT_SAFE_ENTRIES.includes(entry)) return true;
     }
-    if (tool === "grep" && `${AGENT_DIR}/`.startsWith(p === "/" ? "/" : `${p}/`)) return true;
-    // A search through /proc reads every process's environment and memory maps.
-    if (tool === "grep" && /^\/proc(?:\/(?:\d+|self|thread-self)(?:\/.*)?)?$/.test(p)) return true;
+    if ((tool === "grep" || tool === "find") && broadSearchRoot(p, cwd)) return true;
+  }
+  return false;
+}
+
+// Search roots a grep or find walks too much from: the root, the kernel's and
+// the runtime's trees (/proc holds every process's environment), each home
+// and its ancestors, a directory right below a home (`~/Documents`) and
+// anything inside a hidden one (`~/.local/share`, `~/.config/x`): the agent
+// dir, the key stores and other programs' tokens live there. The project and
+// the agent dir's readable entries (skills, sessions) are not.
+function broadSearchRoot(p, cwd) {
+  if (p === "/") return true;
+  if (/^\/(?:proc|sys|dev)(?:\/|$)|^\/run(?:\/(?:host|user)(?:\/.*)?)?$|^\/var\/run(?:\/|$)/.test(p)) return true;
+  if (cwd && withinRoots(p, [cwd])) return false;
+  if (p.startsWith(`${AGENT_DIR}/`)) return false;
+  for (const home of AGENT_HOMES) {
+    if (p === home || home.startsWith(`${p}/`)) return true;
+    if (!p.startsWith(`${home}/`)) continue;
+    const rest = p.slice(home.length + 1);
+    if (rest.startsWith(".") || rest.includes("/.") || !rest.includes("/")) return true;
   }
   return false;
 }
@@ -870,7 +962,7 @@ function scanReadTargets(strings, tool, cwd) {
     // is never judged as a file. The agent-dir check judges where it lands.
     const named = [...new Set([written, piToolPath(written)])].filter(Boolean);
     const landed = piToolPath(written, cwd);
-    if (agentDirTarget(landed, tool)) {
+    if (agentDirTarget(landed, tool, cwd)) {
       return blocked(
         `Blocked by pi-dockerized security policy: refusing to read ${written}`,
         "backstop/read",
@@ -882,7 +974,7 @@ function scanReadTargets(strings, tool, cwd) {
         DENY_READ.test(path) ||
         (real && DENY_READ.test(real)) ||
         foreignNpmrc(path, real, cwd) ||
-        agentDirTarget(path, tool)
+        agentDirTarget(path, tool, cwd)
       ) {
         return blocked(
           `Blocked by pi-dockerized security policy: refusing to read ${written}`,
@@ -1111,6 +1203,15 @@ function scanToolPaths(tool, strings, base, roots, exists) {
   const expanded = strings.map((path) => path.replace(/^(?:\$HOME|\$\{HOME\})(?=\/|$)/, "~"));
   const secret = scanReadTargets(expanded, "read", base);
   if (secret) return secret;
+  // Whether such a tool reads or writes cannot be told: a start-up file, an
+  // autostart entry or a guard is refused as the file tools refuse it.
+  const persistent = expanded.find((path) => persistencePath(path) || persistencePath(piToolPath(path, base)));
+  if (persistent) {
+    return blocked(
+      `Blocked by pi-dockerized security policy: the tool ${tool} is given ${persistent}, which runs at the next login or session`,
+      "backstop/tool-persistence",
+    );
+  }
   for (const written of expanded) {
     const landed = piToolPath(written, base);
     if (!landed.startsWith("/")) continue; // no project directory to resolve against
@@ -1124,7 +1225,10 @@ function scanToolPaths(tool, strings, base, roots, exists) {
     }
     if ([landed, real].every((path) => withinRoots(path, roots))) continue;
     const parent = landed.slice(0, landed.lastIndexOf("/")) || "/";
-    if (exists(landed) || (parent !== "/" && exists(parent))) {
+    // Under a home a path is a file whether it exists yet or not (a tool may
+    // create it); elsewhere only one that exists here is asked about.
+    const homed = AGENT_HOMES.some((home) => landed.startsWith(`${home}/`)) || /^(?:~|\$HOME|\$\{HOME\})\//.test(written);
+    if (homed || exists(landed) || (parent !== "/" && exists(parent))) {
       return {
         ask: true,
         rule: "ask/tool-path-outside",
@@ -1242,6 +1346,10 @@ export function evaluateToolCall({
   exists = existsSync,
 }) {
   const obj = input ?? {};
+  // A tool is called by its name: anything else cannot be told apart.
+  if (typeof tool !== "string" || tool === "") {
+    return blocked("Blocked by pi-dockerized security policy: a tool call without a tool name", "backstop/tool-name");
+  }
 
   // Writable roots: the session working directory plus the scratch dir. Never
   // treat "/" as a writable root (a session whose directory is "/" must not
@@ -1325,8 +1433,26 @@ export function evaluateToolCall({
   // The vendored sets are command patterns: for an unknown tool only the
   // values that may run (a search query that says "sudo" or "nmap" runs
   // nothing).
+  const shellOpts = {
+    gitHardening: gitHardening !== false,
+    // Whether a word of the command is a file of the project (yq's filter).
+    // Without a project directory nothing can be told: it counts as one.
+    isFile: (word) => {
+      if (base === undefined || word.includes("\0")) return true;
+      try {
+        return exists(normalizeLexical(word.startsWith("/") ? word : `${base}/${word}`));
+      } catch {
+        return true;
+      }
+    },
+  };
+  // What a shell command only carries as text (a commit message, a search
+  // pattern, what echo writes to a file) names no command for the vendored
+  // sets either: `git commit -m "crontab -e is refused"` runs git.
   const vendoredStrings = known
-    ? strings
+    ? isShell
+      ? strings.map((value) => (typeof value === "string" ? carriedTextBlanked(value, shellOpts.isFile) : value))
+      : strings
     : toolValues.filter(({ exec }) => exec).map(({ value }) => compactBlanks(value));
   if ((TOOL_ACTIONS.has(tool) || !known) && unsafePatterns.length > 0) {
     const hit = scanVendored({ shellLike, strings: vendoredStrings, unsafePatterns, allowPatterns });
@@ -1347,19 +1473,6 @@ export function evaluateToolCall({
     }
   }
 
-  const shellOpts = {
-    gitHardening: gitHardening !== false,
-    // Whether a word of the command is a file of the project (yq's filter).
-    // Without a project directory nothing can be told: it counts as one.
-    isFile: (word) => {
-      if (base === undefined || word.includes("\0")) return true;
-      try {
-        return exists(normalizeLexical(word.startsWith("/") ? word : `${base}/${word}`));
-      } catch {
-        return true;
-      }
-    },
-  };
   // The strings of the call that may run in a shell (destructive.mjs).
   const commands = [];
   if (SHELL_TOOLS.has(tool)) {
@@ -1370,11 +1483,11 @@ export function evaluateToolCall({
     // Full shell backstops for what may run (a command-like key, or a tool
     // whose name says it executes); the target rules for everything else,
     // and only the address of a remote URL.
-    for (const { value, exec, data, payload } of toolValues) {
+    for (const { value, exec, data, payload, key } of toolValues) {
       if (value === "" || data || payload) continue;
       const form = compactBlanks(value);
       const remote = !exec && !/\s/.test(form.trim()) && OTHER_URL.test(form.trim());
-      const hit = exec ? scanShellBackstops(form, shellOpts) : remote ? scanUrl(form.trim()) : scanTargets(form);
+      const hit = exec ? scanShellBackstops(form, shellOpts) : remote ? scanUrl(form.trim()) : scanTargets(form, key);
       if (hit) return hit;
       if (exec) commands.push(form);
     }

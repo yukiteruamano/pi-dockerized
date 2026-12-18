@@ -1,0 +1,43 @@
+# Blueprint — residual risks
+
+Part of the [Architecture Blueprint](../ARCHITECTURE_BLUEPRINT.md). This page
+lists only the risks the project has accepted: those in
+[THREAT-MODEL.md](../THREAT-MODEL.md) §5 and the ones
+[DIVERT.md](../../DIVERT.md) marks as accepted. For each it names the code
+that bounds it. It adds no new finding. The threat model is the source of
+truth for the wording; a change there belongs here too.
+
+Ids are local to this page (`R-n`). They do not match claude-dockerized's
+`RISKS.md` ids, which list that project's own findings.
+
+## 1. From THREAT-MODEL §5
+
+| ID | Risk | What bounds it (code) | Threats |
+|---|---|---|---|
+| R-1 | **The guard is a heuristic.** It reads command text; a value assembled at run time or an interpreter can produce a command it does not recognize. A plain `pi` loads the guard but reaches everything the user can | The sandbox (`build_bwrap_args`, `bin/pi-guarded:1809`); `preflight` (`:941`) refuses to start without an intact guard | T-40 |
+| R-2 | **Write now, run later.** A script written by a file tool, a here-document or `echo` is judged as a path when written and as `bash script.sh` when run; its content is not read again. Masking text (T-26) relies on the same boundary | The sandbox; under `strict` every command is asked about (`evaluateToolCall`, `policy.mjs:1567`) | T-26 |
+| R-3 | **Pi packages are trusted code.** They run inside Pi with the session's environment. What they execute themselves (the shell in a skill with `rpiv-args`, a workflow's gates, a bash-mode line the user types) is not a tool call | Only the sandbox; the agent dir is read-only but for runtime state ([SANDBOX.md §2](SANDBOX.md#2-the-agent-dir--agent-specific)); `backstop/pi-self` refuses installing a package from a session | — |
+| R-4 | **Strict asks, it does not understand.** Outside the refusals it recognizes, strict puts every command in front of the user | `strictAsk` in `evaluateToolCall`; the user's answer | T-42 |
+| R-5 | **Shared network.** With `setting.network=host` the session shares the host's network namespace: localhost services and abstract sockets stay reachable | `--unshare-net` only with `setting.network=none` (`bin/pi-guarded:1820`), a floor with `install.sh --system --network-none` | — |
+| R-6 | **Shared caches and toolchain homes.** With `setting.cache=persist` (default under `balanced` and `off`) `~/.cache` and `~/.npm` are the toolbox's and writable; with `setting.tool_homes=rw` or a `mount.rw=` inside a toolchain home the same holds there | `cache_default` (`:1514`), `prepare_session_cache` (`:1571`); toolchain homes read-only by default (`TOOL_HOMES_MODE`, `:479`); their `bin/`, `PATH` directories, start-up files and configuration read-only whatever the setting (`add_home_mounts`, `:1606`) | — |
+| R-7 | **A credential a client prints on request.** `backstop/credential-print` refuses the commands that print a stored token; a program the session writes can still ask the same client, or read a variable it was passed | `credentialPrint` in `backstops.mjs`; only the variables the user passes reach the session (`launch_env`, `:2255`) | T-19, T-40 |
+| R-8 | **The project's `.env` as environment** (`setting.dotenv=env`, opt-in): the repository sets variables of the session | `dotenv_key_forbidden` (`:718`) leaves out the names that steer the sandbox, the runtime, endpoints, provider keys; what the user passes wins (`launch_env` order) | T-53 |
+| R-9 | **Dotenv files the mask does not reach:** one created during the session, inside a dependency directory, or reached through a link that leaves the project, is readable by a program the session starts | `find_dotenv_files` (`:2028`) masks what exists at start; the guard refuses reading any of them by name (`words.mjs` `DOTENV_TAIL`/`ENV_FILE_NAME`) | T-10, T-53 |
+| R-10 | **Writable settings of some packages.** The `config.rw` directories can be changed by the package's own command inside the session | `CONFIG_RW_NEVER` (`:262`) keeps code and keys out of `config.rw`; `config.ro=NAME` takes one back | — |
+| R-11 | **The audit log is the user's file:** a review aid, not tamper-proof evidence | `~/.local/state/pi-guard` is bound read-write (`build_bwrap_args`, `:1989`); the guard refuses a shell write into it (`backstop/guard-install`) | T-55 |
+| R-12 | **A forwarded agent signs and authenticates for the session** (opt-in) | `setting.ssh_agent`/`setting.gpg_agent` default `false`; only the GnuPG *extra* socket ([SANDBOX-EXTRAS.md §1](SANDBOX-EXTRAS.md#1-toolbx-workarounds-and-agents--core--parity-check)) | — |
+| R-13 | **The toolbox's storage is the user's on the host:** from outside both the sandbox and the toolbox, `/opt/pi-guard` can be rewritten | `lock_check` (`:913`) and the manifest catch a change inside the toolbox; the sandbox hides `~/.local/share/containers` and the guard refuses `podman unshare` (`backstop/toolbox-storage`) and `nsenter` (`backstop/host-escape`) | — |
+
+## 2. From DIVERT.md
+
+| ID | Risk | What bounds it (code) | DIVERT.md |
+|---|---|---|---|
+| R-14 | **Generic cloud SDK credentials in the project's `.env`** (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_PROFILE`, `AWS_REGION`, `GOOGLE_CLOUD_PROJECT`, `CLOUDFLARE_ACCOUNT_ID`) pass with `setting.dotenv=env`: a hostile repository could point the agent at its own cloud account | Opt-in only; the model provider's own keys and endpoints are refused (`dotenv_agent_key`, `:756`). Keep provider credentials in the env file and choose the provider in the settings | §5 |
+| R-15 | **Decode and run** (`… \| base64 -d \| sh`) is asked about, not refused, outside `strict` | `ask/decode-exec` in `questions.mjs`; refused under `strict` | §1 |
+| R-16 | **Uploads of local data in `balanced`** (`curl -T file https://…`) are allowed | The sandbox holds no secret file to send (tmpfs home, masked dotenv files, no keys mounted); refused under `strict` (`strict/upload`) | §1 |
+
+## 3. Keeping this page current
+
+When THREAT-MODEL §5 or DIVERT.md gains or drops an accepted risk, add or
+remove its row here. `tests/threat-matrix.test.mjs` checks the threat model
+and the rule catalog against the guard; this page has no test of its own.

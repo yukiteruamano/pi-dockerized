@@ -25,9 +25,10 @@ export const DOTENV_TEMPLATES = "example|sample|template|dist|defaults";
 // (the `.local` or `-prod` kind). Not a longer word (direnv's rc file, an
 // `oy.yaml` or `ironment` ending), not a directory of that name (a Python
 // virtualenv), not a template: a suffix with one of the words above
-// (`.local.example`, `.sample`, `-template`).
+// (`.local.example`, `.sample`, `-template`), nor a glob that only matches
+// templates (`.env.*example`).
 export const DOTENV_TAIL =
-  `(?![a-z0-9/])(?!(?:[._-][a-z0-9]+)*[._-](?:${DOTENV_TEMPLATES})(?![a-z0-9]))`;
+  `(?![a-z0-9/])(?!(?:[._-][a-z0-9]+)*(?:[._-]|[._-]?[a-z0-9]*[*?]+)(?:${DOTENV_TEMPLATES})(?![a-z0-9*?]))`;
 // The other spelling of a dotenv file, the one Compose's `env_file:` names:
 // `prod.env`, `docker/app.dev.env`. A base name that ends in `.env`
 // (`prod.env.example` is a template) and holds no template word
@@ -337,7 +338,12 @@ export function secretFileKind(word) {
   const credentials = /^credentials((?:\.[\w-]+)*)$/i.exec(base);
   if (credentials) return CODE_TAIL.test(credentials[1]) || TEMPLATE_TAIL.test(credentials[1]) ? undefined : "named";
   const key = KEY_STEM.exec(base);
-  if (!key || CODE_TAIL.test(key[2])) return undefined;
+  if (!key) {
+    // A key-like name with a suffix (`api_key_backup`, `server-key-old`).
+    const suffixed = /^.*(?:_key|-key|_priv)[_-][\w-]*((?:\.[\w-]+)*)$/i.exec(base);
+    return suffixed && !CODE_TAIL.test(suffixed[1]) ? "named" : undefined;
+  }
+  if (CODE_TAIL.test(key[2])) return undefined;
   if (SAFE_KEY_RE.test(key[1])) return undefined;
   return /(?:_key|-key|_priv)$|^id_/i.test(key[1]) ? "named" : "bare";
 }

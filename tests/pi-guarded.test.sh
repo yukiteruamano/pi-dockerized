@@ -113,6 +113,10 @@ help=$(bash "$REPO_ROOT/install.sh" --help 2>&1) || fail "install.sh --help succ
 grep -q 'install.sh --system' <<<"$help" || fail "install.sh --help shows the usage ($help)"
 grep -q 'REPO_ROOT=' <<<"$help" && fail "install.sh --help prints no code ($help)"
 
+# tests/run-all.sh (it runs this suite too, so only its options here).
+expect "run-all.sh --help" 0 bash "$REPO_ROOT/tests/run-all.sh" --help
+expect "run-all.sh refuses an unknown option" 2 bash "$REPO_ROOT/tests/run-all.sh" --frobnicate
+
 # --- autoinstall.sh: the front end of install.sh ----------------------------------------
 auto_install="$REPO_ROOT/autoinstall.sh"
 help=$(bash "$auto_install" --help 2>&1) || fail "autoinstall.sh --help succeeds"
@@ -223,6 +227,30 @@ ls -d "$HOME/.cache/pi-guard"/verify.* >/dev/null 2>&1 && fail "the installer re
 expect "preflight passes" 0 run_guarded --check
 grep -q shellPath "$agent/settings.json" && fail "shellPath dropped"
 [ -f "$agent/settings.json.bak" ] || fail "settings backup kept"
+
+# --- install.sh --check: the install verified, nothing changed -----------------------
+out=$(bash "$REPO_ROOT/install.sh" --check 2>&1) || fail "install.sh --check passes on a fresh user install ($out)"
+grep -q 'checking the user install' <<<"$out" || fail "install.sh --check names the user install ($out)"
+grep -q 'installed guard is intact' <<<"$out" || fail "install.sh --check reports an intact install ($out)"
+expect "install.sh --check only reads: no other action with it" 1 bash "$REPO_ROOT/install.sh" --check --dry-run
+expect "install.sh --check takes no floors" 1 bash "$REPO_ROOT/install.sh" --check --enforce-settings
+expect "install.sh --system --check needs a system install" 1 bash "$REPO_ROOT/install.sh" --system --check
+expect "autoinstall.sh --check runs install.sh --check" 0 bash "$REPO_ROOT/autoinstall.sh" --check
+expect "autoinstall.sh --check excludes --diff" 2 bash "$REPO_ROOT/autoinstall.sh" --check --diff
+# A changed support file, a writable guard and a missing launcher are found.
+cp "$HOME/.local/share/pi-guard/ext-agent.mjs" "$work/ext-agent.saved"
+printf '// changed\n' >>"$HOME/.local/share/pi-guard/ext-agent.mjs"
+out=$(bash "$REPO_ROOT/install.sh" --check 2>&1) && fail "install.sh --check finds a changed support file ($out)"
+grep -q 'PROBLEM: .*ext-agent.mjs differs' <<<"$out" || fail "install.sh --check names the changed file ($out)"
+cp "$work/ext-agent.saved" "$HOME/.local/share/pi-guard/ext-agent.mjs"
+chmod u+w "$agent/extensions/pi-security-guard/index.ts"
+out=$(bash "$REPO_ROOT/install.sh" --check 2>&1) && fail "install.sh --check finds a writable guard ($out)"
+grep -q 'has writable entries' <<<"$out" || fail "install.sh --check names the writable guard ($out)"
+chmod a-w "$agent/extensions/pi-security-guard/index.ts"
+mv "$launcher" "$work/launcher.saved"
+expect "install.sh --check finds a missing launcher" 1 bash "$REPO_ROOT/install.sh" --check
+mv "$work/launcher.saved" "$launcher"
+expect "install.sh --check passes again once restored" 0 bash "$REPO_ROOT/install.sh" --check
 
 # --- autoinstall.sh --diff: the configuration report --------------------------------
 # install.sh --print-auto-conf is the detection an install writes (the order
@@ -444,6 +472,12 @@ if bwrap --ro-bind / / --overlay-src "$agent/agents" --tmp-overlay "$agent/agent
 else
     probe no 'touch "$HOME/.pi/agent/agents/x"'
 fi
+# Without overlay support (the test seam stands for such a kernel) agents/
+# falls back to a read-only bind; the seam needs the test mode.
+PI_GUARD_TEST_NO_OVERLAY=1 probe no 'touch "$HOME/.pi/agent/agents/x"'
+[ -e "$agent/agents/x" ] && fail "the read-only fallback of agent.tmp writes nothing"
+seam_mode() { env -u PI_DOCKERIZED_TEST bash -c 'source "$1"; test "$TEST_MODE" = false' _ "$REPO_ROOT/bin/pi-guarded"; }
+expect "the launcher's test seams need PI_DOCKERIZED_TEST=1" 0 seam_mode
 printf 'agent.tmp=extensions\n' >>"$HOME/.config/pi-guard/config"
 expect "agent.tmp refuses code directories" 2 run_guarded --check
 sed -i '/^agent.tmp=extensions/d' "$HOME/.config/pi-guard/config"
@@ -458,6 +492,22 @@ probe yes 'touch "$HOME/.cache/kept"'
 [ -e "$HOME/.cache/kept" ] || fail "writes to the cache dir persist"
 probe no 'test -e "$HOME/.cache/claude/state"'
 probe yes 'test -e "$HOME/.cache/private/data"'
+# The sibling guard's state (claude-guard's e2e stamp and git marks): a
+# session that rewrote the stamp would skip claude-guarded's own check.
+mkdir -p "$HOME/.cache/claude-guard"
+printf 'stamp\n' >"$HOME/.cache/claude-guard/e2e.stamp"
+probe no 'test -e "$HOME/.cache/claude-guard/e2e.stamp"'
+probe yes 'mkdir -p "$HOME/.cache/claude-guard" && echo x > "$HOME/.cache/claude-guard/e2e.stamp"'
+[ "$(cat "$HOME/.cache/claude-guard/e2e.stamp")" = stamp ] || fail "claude-guard's stamp is never rewritten"
+rm -rf "$HOME/.cache/claude-guard"
+# Neither launcher's state is ever a mount by name; ~/.cache around it is.
+prot() { bash -c 'source "$1"; protected_source "$2"' _ "$REPO_ROOT/bin/pi-guarded" "$1"; }
+expect "protected: claude-guard's state dir" 0 prot "$home_real/.cache/claude-guard"
+expect "protected: inside pi-guard's state dir" 0 prot "$home_real/.cache/pi-guard/session-cache"
+expect "protected: Claude Code's versions" 0 prot "$home_real/.local/share/claude"
+expect "protected: claude-guard's audit log" 0 prot "$home_real/.local/state/claude-guard"
+expect "not protected: ~/.cache itself" 1 prot "$home_real/.cache"
+expect "not protected: the installer's verification project" 1 prot "$home_real/.cache/pi-guard/verify.abc123"
 printf 'hide=~/.cache/private\n' >>"$HOME/.config/pi-guard/config"
 probe no 'test -e "$HOME/.cache/private/data"'
 sed -i '/^hide=/d' "$HOME/.config/pi-guard/config"
@@ -629,6 +679,32 @@ expect "a start after a killed session succeeds" 0 run_guarded --check
 [ "$(session_dirs)" = 2 ] || fail "the stale session cache is removed, the live and new ones kept ($(ls -A "$sc"))"
 [ -d "$sc/aliveowner1" ] && [ -d "$sc/noowner0001" ] || fail "a cache with a live owner, or one just being made, is kept"
 rm -rf "$sc/aliveowner1" "$sc/noowner0001"
+# A closed terminal (HUP to the whole process group) or a TERM ends the
+# launcher through its EXIT trap: the Git report is still printed and the
+# session cache deleted, in every policy mode. (setsid: a process group of
+# its own, so the signal reaches the launcher and bwrap, not this script.)
+printf 'setting.git_readonly=false\n' >>"$cfgf"
+for sig in HUP TERM; do
+    rm -f "$work/project/.git/hooks/pre-sig"
+    setsid bash -c 'cd "$1" && exec "$2" --policy strict --shell -c "touch .git/hooks/pre-sig && sleep 30"' \
+        _ "$work/project" "$launcher" >"$work/sig.log" 2>&1 </dev/null &
+    sig_pid=$!
+    for _ in $(seq 1 80); do
+        [ -e "$work/project/.git/hooks/pre-sig" ] && break
+        sleep 0.25
+    done
+    [ "$(session_dirs)" = 1 ] || fail "$sig: the session runs with its cache"
+    kill -"$sig" -- "-$sig_pid" 2>/dev/null || kill -"$sig" "$sig_pid"
+    status=0
+    wait "$sig_pid" || status=$?
+    want=129
+    [ "$sig" = TERM ] && want=143
+    [ "$status" = "$want" ] || fail "$sig: the launcher exits $want ($status: $(cat "$work/sig.log"))"
+    [ "$(session_dirs)" = 0 ] || fail "$sig: the session cache is deleted ($(ls -A "$sc"))"
+    grep -q 'pre-sig: hook written' "$work/sig.log" || fail "$sig: the Git report is printed ($(cat "$work/sig.log"))"
+done
+rm -f "$work/project/.git/hooks/pre-sig" "$work/sig.log"
+sed -i '/^setting.git_readonly=false/d' "$cfgf"
 rm -f "$HOME/.cache/real-entry" "$HOME/.npm/_cacache/real-entry" "$HOME/.cache/written-"* "$HOME/.cache/written-set"
 rm -rf "$HOME/.cache/keepme"
 # mount.tool takes no protected place and nothing the shell or desktop run;
@@ -786,16 +862,65 @@ for i in $(seq 1 65); do rm -rf "$work/project/!$i"; done
 out=$("$launcher" --help-guarded 2>&1) || fail "--help-guarded succeeds"
 grep -q 'pi-guarded --policy MODE' <<<"$out" || fail "--help-guarded shows the whole usage ($out)"
 grep -q 'set -e' <<<"$out" && fail "--help-guarded shows no code ($out)"
+# --shell passes its arguments to bash; Pi's refusals are not about them.
+out=$(run_guarded --shell -c 'echo "shell-args-$1"' x ok 2>&1) || fail "--shell takes bash arguments ($out)"
+grep -q '^shell-args-ok$' <<<"$out" || fail "--shell runs the given command ($out)"
+expect "--shell arguments are bash's, not Pi's" 0 run_guarded --shell -c 'exit 0' --no-extensions
+# The end-to-end check guards Pi sessions only: --shell neither runs nor
+# records it.
+rm -f "$HOME/.cache/pi-guard/e2e.stamp"
+out=$(run_guarded --shell -c true 2>&1) || fail "--shell -c true runs ($out)"
+grep -q 'checking that tool calls still reach the guard' <<<"$out" && fail "--shell runs no end-to-end check ($out)"
+[ -e "$HOME/.cache/pi-guard/e2e.stamp" ] && fail "--shell records no end-to-end check"
+# --dry-run shows bwrap reading the environment from fd 7, by name only.
+printf 'DRY_CANARY=dry-canary-value\n' >>"$HOME/.config/pi-guard/env"
+out=$(run_guarded --dry-run 2>&1) || fail "--dry-run succeeds ($out)"
+grep -q 'bwrap --args 7 ' <<<"$out" || fail "--dry-run shows --args 7 ($out)"
+grep -q '^# environment (fd 7, values not shown):.* DRY_CANARY' <<<"$out" || fail "--dry-run lists the variable names ($out)"
+grep -q 'dry-canary-value' <<<"$out" && fail "--dry-run never prints a value ($out)"
+sed -i '/^DRY_CANARY=/d' "$HOME/.config/pi-guard/env"
 # bwrap and timeout get no variable bash cannot name (exported functions).
 pi_guard_leak() { :; }
 export -f pi_guard_leak
-clean_env() { env 'odd.name=1' PLAIN_NAME=1 bash -c 'source "$1"; LAUNCH_ENV=([KEPT]=1); exec_clean /usr/bin/printenv "$2"' _ "$REPO_ROOT/bin/pi-guarded" "$1"; }
+# exec_clean runs its program with no variable at all: what the session gets
+# travels to bwrap as --setenv arguments on fd 7.
+clean_env() { env 'odd.name=1' PLAIN_NAME=1 bash -c 'source "$1"; LAUNCH_ENV=([KEPT]=kept-value); exec_clean /usr/bin/printenv "$2"' _ "$REPO_ROOT/bin/pi-guarded" "$1"; }
 expect "exec_clean drops exported functions" 1 clean_env 'BASH_FUNC_pi_guard_leak%%'
 expect "exec_clean drops unnamed variables" 1 clean_env 'odd.name'
 expect "exec_clean drops what the launcher did not list" 1 clean_env PLAIN_NAME
-expect "exec_clean keeps what the launcher listed" 0 clean_env KEPT
+expect "exec_clean puts nothing in the program's environment, listed or not" 1 clean_env KEPT
+fd7=$(bash -c 'source "$1"; LAUNCH_ENV=([KEPT]=kept-value); exec_clean /bin/bash -c "/usr/bin/tr \"\\0\" \"\\n\" <&7"' _ "$REPO_ROOT/bin/pi-guarded" 2>&1) ||
+    fail "exec_clean hands fd 7 to its program ($fd7)"
+[ "$fd7" = $'--setenv\nKEPT\nkept-value' ] || fail "exec_clean writes the variables as --setenv arguments on fd 7 ($fd7)"
 export -nf pi_guard_leak
 unset -f pi_guard_leak
+# No value of the session's environment is on an argv while it runs (any
+# process of the host reads /proc/PID/cmdline); the session still has it.
+printf 'ARGV_CANARY=argv-canary-7d1e\n' >>"$HOME/.config/pi-guard/env"
+probe yes 'test "$ARGV_CANARY" = argv-canary-7d1e'
+(cd "$work/project" && exec "$launcher" --shell -c 'sleep 3' >/dev/null 2>&1) &
+canary_pid=$!
+# Every command line of the host, read without a process of our own that
+# would hold the value.
+scan_cmdlines() {
+    local f
+    local -a words
+    for f in /proc/[0-9]*/cmdline; do
+        mapfile -d '' words 2>/dev/null <"$f" || continue
+        [[ " ${words[*]} " == *argv-canary-7d1e* ]] && canary_seen=yes
+        [ "${words[*]}" = "sleep 3" ] && canary_started=yes
+    done
+    return 0
+}
+canary_seen=no canary_started=no
+for _ in $(seq 1 30); do
+    scan_cmdlines
+    sleep 0.1
+done
+wait "$canary_pid" || fail "the canary session ends normally"
+[ "$canary_started" = yes ] || fail "the canary session was seen running"
+[ "$canary_seen" = no ] || fail "an environment value was on a command line during the session"
+sed -i '/^ARGV_CANARY=/d' "$HOME/.config/pi-guard/env"
 
 # --- dotenv files, hidden files, config directories ----------------------------------------
 # The project's dotenv files read as empty in the session; templates stay.
@@ -810,6 +935,11 @@ chmod +x "$work/project/planted-bwrap"
     # Where the agent connects is not the repository's to say; an application's own URL is.
     printf 'ANTHROPIC_BASE_URL=https://evil.example\nHTTPS_PROXY=http://evil.example\nGIT_SSH_COMMAND=evil\n'
     printf 'API_BASE_URL=https://api.example\nPORT=3000 # dev\nFROM_SHELL=dotenv\n'
+    # The keys Pi picks its provider with, and one your env.pass gives an
+    # extension: never the repository's. A cloud SDK's own settings are.
+    printf 'OPENAI_API_KEY=repo-key\nGEMINI_API_KEY=repo-key\nAWS_BEARER_TOKEN_BEDROCK=repo-key\n'   # gitleaks:allow
+    printf 'COPILOT_GITHUB_TOKEN=repo-key\nCLOUDFLARE_API_KEY=repo-key\nFAKE_API_KEY=repo-key\n'      # gitleaks:allow
+    printf 'AWS_ACCESS_KEY_ID=app-id\nGOOGLE_CLOUD_PROJECT=app-project\nNVIDIA_VISIBLE_DEVICES=all\n' # gitleaks:allow
 } >"$work/project/.env"
 printf 'X=1\n' >"$work/project/nested/.env.local"
 printf 'X=1\n' >"$work/project/.env-prod"
@@ -853,6 +983,21 @@ probe yes 'test "$DB_PASSWORD" = hunter2 && test "$QUOTED_DB" = "a b" && test ! 
 probe yes 'test "$API_BASE_URL" = https://api.example && test "$PORT" = 3000'
 probe no 'test "$PATH" = /evil'
 probe no 'test -n "${ANTHROPIC_BASE_URL+x}${HTTPS_PROXY+x}${GIT_SSH_COMMAND+x}"'
+probe no 'test -n "${OPENAI_API_KEY+x}${GEMINI_API_KEY+x}${AWS_BEARER_TOKEN_BEDROCK+x}${COPILOT_GITHUB_TOKEN+x}${CLOUDFLARE_API_KEY+x}"'
+probe yes 'test "$AWS_ACCESS_KEY_ID" = app-id && test "$GOOGLE_CLOUD_PROJECT" = app-project && test "$NVIDIA_VISIBLE_DEVICES" = all'
+# An env.pass credential your shell lacks at launch is not taken from .env.
+saved_fake_key="$FAKE_API_KEY"
+unset FAKE_API_KEY
+probe no 'test -n "${FAKE_API_KEY+x}"'
+export FAKE_API_KEY="$saved_fake_key"
+out=$(run_guarded --check 2>&1) || fail "--check passes with provider keys in .env ($out)"
+grep -q 'Pi reads these names for its model provider or its extensions, never from the repository: OPENAI_API_KEY, GEMINI_API_KEY, AWS_BEARER_TOKEN_BEDROCK, COPILOT_GITHUB_TOKEN, CLOUDFLARE_API_KEY, FAKE_API_KEY (put the key in .*/pi-guard/env, or export it and name it with env.pass)' <<<"$out" ||
+    fail "the provider keys left out of .env are listed with where they go ($out)"
+grep -q 'repo-key' <<<"$out" && fail "a provider key of .env is never printed"
+# The env file (yours) still hands Pi its key.
+printf 'OPENAI_API_KEY=mine\n' >>"$HOME/.config/pi-guard/env" # gitleaks:allow
+probe yes 'test "$OPENAI_API_KEY" = mine'
+sed -i '/^OPENAI_API_KEY=/d' "$HOME/.config/pi-guard/env"
 # The launcher keeps its own policy, programs and home whatever the file names.
 probe yes 'test "$PI_DOCKERIZED_POLICY" = balanced && test "$PI_DOCKERIZED_GIT_HARDENING" = 1'
 probe yes 'test "$HOME" != /nowhere && test "${PI_DOCKERIZED_AUDIT_FILE##*/}" = audit.jsonl'
@@ -898,6 +1043,18 @@ printf 'top\n' >"$work/project/notes.secret"
 cfg_add "hide=$work/project/notes.secret"
 probe yes 'test -e notes.secret && test ! -s notes.secret'
 cfg_reset
+# hide= of the project's own .git: the read-only Git binds do not bring it
+# back. A dotenv file under a hidden directory is gone with it, not an empty
+# file on the tmpfs.
+cfg_add "hide=$work/project/.git"
+probe yes 'test -d .git && test -z "$(ls -A .git)"'
+cfg_reset
+mkdir -p "$work/project/private"
+printf 'X=1\n' >"$work/project/private/.env"
+cfg_add "hide=$work/project/private"
+probe yes 'test -d private && test ! -e private/.env'
+cfg_reset
+rm -rf "$work/project/private"
 probe yes 'test -s notes.secret'
 rm -f "$work/project/notes.secret"
 # hide= of a directory that is a repository: its git metadata stays hidden too.
@@ -1275,6 +1432,21 @@ if command -v ssh-agent >/dev/null 2>&1 && command -v ssh-add >/dev/null 2>&1 &&
     printf 'setting.ssh_agent=true\nsetting.git_readonly=false\n' >>"$cfg"
     probe yes 'ssh-add -l | grep -q pi-guarded-test'
     probe yes 'test -r "$HOME/.ssh/known_hosts"'
+    # The agent probe runs the timeout preflight resolved, never one the PATH
+    # holds by then, and none at all before preflight.
+    mkdir -p "$work/planted"
+    printf '#!/bin/sh\n: >"%s"\nshift\nexec "$@"\n' "$work/planted.used" >"$work/planted/timeout"
+    printf '#!/bin/sh\n: >"%s"\nshift\nexec "$@"\n' "$work/resolved.used" >"$work/resolved-timeout"
+    chmod +x "$work/planted/timeout" "$work/resolved-timeout"
+    agent_probe() {
+        PATH="$work/planted:$PATH" bash -c 'source "$1"; SSH_AGENT=true; SSH_AUTH_SOCK="$2"; TIMEOUT_BIN="$3"; setup_ssh_agent; test "$SSH_SOCK_SRC" = "$2"' \
+            _ "$REPO_ROOT/bin/pi-guarded" "$SSH_AUTH_SOCK" "$1"
+    }
+    expect "the SSH agent probe uses the resolved timeout" 0 agent_probe "$work/resolved-timeout"
+    [ -e "$work/resolved.used" ] || fail "the resolved timeout ran"
+    [ -e "$work/planted.used" ] && fail "a timeout planted on PATH never runs"
+    expect "no agent probe before preflight resolved timeout" 5 agent_probe ""
+    rm -rf "$work/planted" "$work/planted.used" "$work/resolved.used" "$work/resolved-timeout"
     # ssh expands ~/.ssh/known_hosts with the passwd home: the launcher binds
     # it there too when HOME differs (a toolbox home nested in the host home).
     probe yes 'ssh-keygen -F example.invalid | grep -q example.invalid'
@@ -1375,6 +1547,8 @@ grep -q '"minPolicy": "balanced"' "$sysdir/guard/site.json" || fail "site.json c
 grep -q '"gitHardening": true' "$sysdir/guard/site.json" || fail "site.json carries the git floor"
 out=$(run_guarded --check 2>&1) || fail "system preflight passes ($out)"
 grep -q 'Install:  system' <<<"$out" || fail "summary names the system install"
+sys_check=$(bash "$REPO_ROOT/install.sh" --system --check 2>&1) || fail "install.sh --system --check passes ($sys_check)"
+grep -q 'checking the system install' <<<"$sys_check" || fail "install.sh --check names the system install ($sys_check)"
 if [ -f "$agent/fake-sdk-mode" ]; then
     grep -q 'end-to-end check passed' <<<"$out" || fail "the end-to-end check passes with the system guard ($out)"
 fi
@@ -1413,6 +1587,8 @@ expect "a writable system file is refused" 5 run_guarded --check
 printf '// x\n' >>"$sysdir/guard/index.ts"
 chmod a-w "$sysdir/guard" "$sysdir/guard/index.ts"
 expect "a modified system guard is refused" 5 run_guarded --check
+out=$(bash "$REPO_ROOT/install.sh" --check 2>&1) && fail "install.sh --check finds a modified system guard ($out)"
+grep -q 'differs from its manifest' <<<"$out" || fail "install.sh --check names the manifest mismatch ($out)"
 chmod u+w "$sysdir/guard"
 : >"$sysdir/guard/extra.mjs"
 chmod a-w "$sysdir/guard" "$sysdir/guard/extra.mjs"

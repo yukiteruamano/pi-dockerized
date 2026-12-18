@@ -50,6 +50,7 @@ import { envFileWord } from "../extensions/pi-security-guard/words.mjs";
 import { auditRedact } from "../extensions/pi-security-guard/audit.mjs";
 import {
   AGENT_DIR_RE,
+  AGENT_HOME,
   ANCESTOR_SWEEP,
   DENY_BASH,
   DENY_READ,
@@ -591,7 +592,8 @@ const alwaysAllow = [
   ["bash", "cat .pi/settings.json"],
   ["bash", "grep -rn foo src"],
   ["bash", "grep -rn foo ~/work/proj"],
-  ["bash", "find / -name foo"],
+  // (`find / -name foo` walks the home too: refused, tests/corpus/parity.json.)
+  ["bash", "find /usr/share -name foo"],
   ["bash", "cp a.txt /tmp/pi/"],
   ["bash", "ps -ef"],
   ["bash", "ps aux"],
@@ -604,7 +606,9 @@ const alwaysAllow = [
   ["read", "~/.pi/agent/npm/node_modules/@scope/pkg/skills/x/SKILL.md"],
   ["read", "/home/coder/.pi/agent/git/github.com/user/repo/skills/x/SKILL.md"],
   ["read", "/home/coder/.pi/agent/settings.json"],
-  ["find", "/home/coder"],
+  // (A find of the whole home lists the agent dir and the key stores:
+  // refused, tests/corpus/parity.json.)
+  ["find", "/home/coder/work/proj"],
 ];
 
 // Allowed in balanced/off, blocked in strict (upstream behaviour).
@@ -1913,7 +1917,15 @@ check("AGENT_DIR_RE: out of a package dir", AGENT_DIR_RE.test("cat ~/.pi/agent/g
     ['git commit -m "$(cat .env)"', "deny"],
     ["git commit -m 'x'; echo x > .git/hooks/pre-commit", "deny"],
     [`bash -c "git commit -m 'a" ; cat .env ; "'"`, "deny"],
-    [`git commit -m "don't rm .git/x"`, "deny"],
+    // A message is text whatever it holds besides an expansion: `;`, an
+    // apostrophe, a here-document with a quoted delimiter.
+    [`git commit -m "don't rm .git/x"`, "allow"],
+    ["git commit -m 'fix; git push --force later'", "allow"],
+    ["git commit -m \"$(cat <<'EOF'\nfix: rm -rf .git/hooks docs\nEOF\n)\"", "allow"],
+    [`git commit -m "don't" ; rm .git/x`, "deny"],
+    ["git commit -m 'x' ; git push --force", "deny"],
+    ['git commit -m "$(cat <<EOF\n$(cat .env)\nEOF\n)"', "deny"],
+    ["git commit -m \"$(cat <<'EOF'\nx\nEOF\n)\"; cat .env", "deny"],
     ["git log -p commit -m 'id_rsa'", "deny"],
     ["sort -m 'cp .git/config x'", "deny"],
     // What echo prints is text, whatever the flag before it.
@@ -2520,6 +2532,72 @@ check("GUARD_VERSION is a positive integer", Number.isInteger(GUARD_VERSION) && 
   // A pattern models one server's tools, never a namesake's.
   check("another server's search tool is not modelled", toolModel("mcp__localfs__search_code") === undefined);
   check("another tool of that server is not modelled", toolModel("mcp__github__get_file_contents") === undefined);
+}
+
+// --- Parity with claude-dockerized (tests/corpus/parity.json) -------------------
+// claude-guard's bypass and everyday corpora, translated to Pi's tools and
+// paths: Pi must be as strict on what claude-guard refuses or asks about, and
+// no stricter on what it lets through. `divergence` marks a difference kept on
+// purpose (DIVERT.md), `gap` one still open; both must still differ, so a
+// mark that no longer applies fails until it is removed.
+{
+  const parity = JSON.parse(readFileSync(join(here, "corpus", "parity.json"), "utf8"));
+  // claude-guard's fixture: a project with git metadata and a link out of it.
+  const tree = mkdtempSync(join(tmpdir(), "parity-"));
+  const PROJECT = join(tree, "project");
+  const OUTSIDE = join(tree, "outside");
+  mkdirSync(join(PROJECT, "src"), { recursive: true });
+  mkdirSync(join(PROJECT, ".git/hooks"), { recursive: true });
+  mkdirSync(OUTSIDE, { recursive: true });
+  writeFileSync(join(PROJECT, ".git/config"), "[core]\n");
+  symlinkSync(OUTSIDE, join(PROJECT, "link-out"));
+  const place = (value) =>
+    typeof value === "string"
+      ? value.replaceAll("{PROJECT}", PROJECT).replaceAll("{OUTSIDE}", OUTSIDE).replaceAll("{HOME}", AGENT_HOME)
+      : Array.isArray(value)
+        ? value.map(place)
+        : value && typeof value === "object"
+          ? Object.fromEntries(Object.entries(value).map(([k, v]) => [k, place(v)]))
+          : value;
+  const unsafe = compile(loadRules("unsafe-tool-patterns.json"));
+  const injection = compile(loadRules("prompt-injection-patterns.json"));
+  const judges = Object.fromEntries(
+    ["strict", "balanced", "off"].map((mode) => {
+      const rules = {
+        unsafePatterns: selectRules(unsafe, mode),
+        injectionPatterns: selectRules(injection, mode),
+        reviewPatterns: [...reviewRules(unsafe, mode), ...reviewRules(injection, mode)],
+        allowPatterns: compile(loadRules("allow-patterns.json")),
+      };
+      return [mode, (tool, input) => evaluateToolCall({ tool, input, cwd: PROJECT, ...rules, ...modeOptions(mode) })];
+    }),
+  );
+  // Strict asks about every call that acts: its blanket question is the
+  // question claude-guard asks there.
+  // Where claude-guard refuses a call in balanced and only asks under strict,
+  // refusing it under strict too is no difference.
+  const agrees = (mode, want, got, entry) =>
+    want === "deny"
+      ? got === "deny"
+      : want === "ask"
+        ? got === "ask" ||
+          (mode === "strict" && (got === "allow" || got === "review" || (got === "deny" && entry.expect.balanced === "deny")))
+        : got === "allow" || (mode === "strict" && got === "review");
+  check("parity corpus is not empty", parity.cases.length > 1000);
+  for (const entry of parity.cases) {
+    const input = place(entry.input);
+    const differs = [];
+    for (const [mode, want] of Object.entries(entry.expect)) {
+      const res = judges[mode](entry.tool, input);
+      const got = verdictOf(res);
+      if (!agrees(mode, want, got, entry)) differs.push(`[${mode}] ${got}${res ? ` (${res.rule})` : ""}, claude-guard: ${want}`);
+    }
+    const mark = entry.divergence ?? entry.gap;
+    const name = `parity ${entry.id} (${entry.threat}): ${entry.tool} ${JSON.stringify(entry.input)}`;
+    if (mark) check(`${name} still differs (${entry.divergence ? "divergence" : "gap"}: ${mark})`, differs.length > 0);
+    else check(name, differs.length === 0, differs.join("; "));
+  }
+  rmSync(tree, { recursive: true, force: true });
 }
 
 if (failures > 0) {

@@ -49,6 +49,7 @@ usage() {
     cat <<'EOF'
 Usage: autoinstall.sh [--system | --user] [OPTIONS]
        autoinstall.sh --diff
+       autoinstall.sh [--system] --check
        autoinstall.sh --help
 
 Installs pi-guarded (the pi-security-guard extension and the sandbox
@@ -79,6 +80,10 @@ What to do
                       refuses, what a reinstall would change. A report only:
                       nothing is written and no value of the env file is
                       ever shown. Changes are yours to make by hand.
+  --check             Verify the installed guard (install.sh --check):
+                      ownership and lock, manifest, self-test, links,
+                      settings, and every file against this checkout.
+                      Changes nothing; exit 1 on any problem.
 
 System floors (with --system; the user config cannot lower them)
   --policy MODE       strict | balanced | off (default: balanced)
@@ -112,7 +117,7 @@ Exit status
   3   a prerequisite is missing
   Any other status is install.sh's own.
 
-Files (see README.md)
+Files (see docs/INSTALL.md)
   ~/.config/pi-guard/config      yours: settings, mounts, variables by name
   ~/.config/pi-guard/auto.conf   detected, rewritten by every install
   ~/.config/pi-guard/env         yours: KEY=VALUE secrets for the session
@@ -163,11 +168,17 @@ while [ $# -gt 0 ]; do
     --dry-run) DRY_RUN=true ;;
     --uninstall)
         [ "$ACTION" = diff ] && usage_error "--diff and --uninstall exclude each other"
+        [ "$ACTION" = check ] && usage_error "--check and --uninstall exclude each other"
         ACTION=uninstall
         ;;
     --diff)
         [ "$ACTION" = uninstall ] && usage_error "--diff and --uninstall exclude each other"
+        [ "$ACTION" = check ] && usage_error "--diff and --check exclude each other"
         ACTION="diff"
+        ;;
+    --check)
+        [ "$ACTION" = install ] || usage_error "--check excludes --diff and --uninstall"
+        ACTION=check
         ;;
     -y | --yes) ASSUME_YES=true ;;
     --no-color) COLOR=false ;;
@@ -944,6 +955,16 @@ if [ "$ACTION" = diff ]; then
     [ "$DRY_RUN" = false ] || usage_error "--diff writes nothing already: drop --dry-run"
     report
     exit $?
+fi
+if [ "$ACTION" = check ]; then
+    if [ "$DRY_RUN" = true ] || [ "$ENFORCE_SETTINGS" = true ] || [ "$FORCE_AGENTS" = true ] ||
+        [ -n "$FLOOR_POLICY" ] || [ "$GIT_WRITABLE" = true ] || [ "$NETWORK_NONE" = true ]; then
+        usage_error "--check takes only --system"
+    fi
+    [ "$MODE" = user ] && usage_error "--check finds the installed mode itself; drop --user"
+    ARGS=(--check)
+    [ "$MODE" = system ] && ARGS=(--system --check)
+    exec bash "$INSTALLER" "${ARGS[@]}"
 fi
 
 if [ "$GUIDED" = true ]; then

@@ -5,7 +5,124 @@ Notable changes per release. The guard version is `GUARD_VERSION` in
 Releases up to 0.18.1 were `pi-dockerized`, a Docker wrapper around the same
 guard; their entries are kept below for history.
 
-## Unreleased — guard 22
+## 0.1.0-solo-guard (unreleased) — guard 23
+
+Parity with the sibling project claude-dockerized (`solo-guard`): its guard
+corpora (1234 cases after translation to Pi) are now a test of this guard
+(`tests/corpus/parity.json`), and every case where the two answer
+differently is either closed or recorded with its reason (`divergence`; the
+list is `DIVERT.md`). Reinstall after pulling, then `pi-guarded --check`: the
+guard version changes to 23.
+
+### Security (guard)
+
+- **New refusals, every mode.** `backstop/container-home` (the home, a
+  credential store or a start-up file given to a container as a volume);
+  `backstop/guard-install` (a shell write into `/opt/pi-guard`,
+  `~/.local/share/pi-guard`, `~/.local/state/pi-guard`, or claude-guard's of
+  the same toolbox); `backstop/guard-process` (`pkill`/`killall`/`kill
+  $(pgrep …)` of Pi, the launcher or the guard); `backstop/tool-name` (a call
+  without a string tool name); `backstop/tool-persistence` (an MCP or
+  extension tool handed a start-up file, an autostart entry, a user `bin` or
+  a guard).
+- **`ask/decode-exec`** (new question, refused under strict): a decoder
+  (`base64 -d`, `xxd -r`, `openssl -d`, `gunzip`, …) whose output reaches a
+  shell or an interpreter. claude-guard refuses it in every mode; here it is
+  asked about (DIVERT.md).
+- **Obfuscation.** Plain assignments are replaced by their values before a
+  command is judged (`f=.en; cat "${f}v"`, `g=gpg; $g --export-secret-keys`,
+  `c=crontab; $c -`); an unset positional takes its default (`.e${1:-n}v`);
+  text echoed into a shell is judged as the command it is (`echo 'crontab -'
+  | sh`); a glob over a key store's directory (`~/.gn*`, `~/.s?h`) and each
+  alternative of a grep glob's braces (`{src/*.ts,.env}`) are judged.
+- **Searches.** A `grep` or `find` from `/`, `/proc`, `/sys`, `/dev`, `/run`,
+  a home or its parents, a directory right below a home or inside a hidden
+  one (`~/.local/share`) is refused, through the tools and the shell (`find`,
+  `fd`, `tree`, `ls -R`, `grep -r`).
+- **Secrets, wider.** `mcp.json` of the agent dir is no longer readable (a
+  server's headers may hold a token; `models.json` never was); key files with
+  a suffix (`api_key_backup`); Flatpak browser profiles, LibreWolf, Waterfox,
+  Thunderbird, Edge, Vivaldi, Opera; credential prints in inline code
+  (Python, Node/Bun/Deno, Ruby, Perl, PHP, awk `ENVIRON`, `jq $ENV`,
+  `...process.env`); `kubectl get secret … -o yaml`; `gpg2`/`gpgsm
+  --export-secret-*`; stopping `gpg-agent`/`ssh-agent` by name, handing the
+  agent socket to another program, feeding `gpg-connect-agent` from a pipe.
+- **Persistence and Git, wider.** Start-up files' `.d` drop-ins, `~/.ssh/rc`,
+  Plasma's `env`/`shutdown` scripts, `~/.config/git/{hooks,attributes}`,
+  writes from inline interpreter code; any `crontab` but a listing; a find
+  that deletes from `/`; `git clone/fetch -u`, `--upload-pack`,
+  `--receive-pack`, `ext::` transports; attached curl/wget output flags
+  (`-sLo`).
+- **MCP and extension tools.** A path under a home is asked about whether it
+  exists yet or not.
+
+### Fixed (false positives)
+
+- Public key material reads: `~/.ssh/known_hosts`, `authorized_keys`,
+  `*.pub`, `~/.gnupg/public-keys.d/`.
+- Commit and `gh` messages with any text in single quotes, an apostrophe in
+  double quotes, or a `"$(cat <<'EOF' … EOF)"` body; the vendored patterns no
+  longer read commit messages, search patterns or text written to a file
+  (`git commit -m "… crontab -e …"`, `grep -rn 'crontab -e'`).
+- Here-documents: an unquoted delimiter whose body has nothing to expand,
+  and trailing commands that do not name the written file.
+- `jq -r '.[].key'`; `cat ci.yml | yq '.env'` (yq's only word is its filter
+  when its input is piped; `yq .env` alone may read the file).
+- Documents about dotenv files (`docs/how-to-.env.md`), template globs
+  (`--glob '.env.*example'`).
+- MCP values that only look like secrets: a JSONPath (`$.data.key`), a
+  `profile` value (`prod_key`), a file id ending in "key"; a key like
+  `profile` is no longer read as a path key.
+- `find ~/.cache/<program> -type f -delete` (one program's cache);
+  `LD_LIBRARY_PATH=./build/lib`/`$PWD/…` for one command; `source <(kubectl
+  completion bash)`, `source <(fzf --bash)`; `docker run -v
+  ~/.config/nvim:…`.
+
+### Security (launcher)
+
+- The launcher hands the session's environment to bwrap on fd 7 (`--args 7`,
+  `exec -c`): no variable value is ever on a command line (`/proc/*/cmdline`).
+  `--dry-run` lists the variable names only.
+- The project's `.env` (`setting.dotenv=env`) no longer supplies the keys Pi
+  picks its model provider with (every name `@earendil-works/pi-ai` reads,
+  and whole provider prefixes, `GOOGLE_API_KEY`, `HF_TOKEN` included) nor
+  credentials named by `env.pass`; they come from `~/.config/pi-guard/env` or
+  `env.pass` only, and the start lists them (names, never values). Generic
+  cloud SDK credentials (`AWS_*`, `GOOGLE_CLOUD_PROJECT`) still pass: see
+  DIVERT.md.
+- claude-guard's state (`~/.cache/claude-guard`) is hidden from sessions;
+  `~/.local/share/claude` and the launchers' state dirs are never mounts.
+- The agent probes run the `timeout` resolved by the preflight, never one
+  from `PATH`.
+- `mask_bind` reuses its empty file only when the user owns it.
+
+### Added
+
+- `install.sh [--system] --check` (and `autoinstall.sh --check`): read-only
+  verification of an install against its manifest and this checkout; exit 1
+  on any problem.
+- `tests/run-all.sh` (`--no-skip`, `--verbose`): every suite, with the
+  skipped ones counted.
+- `pi-guarded --shell [BASH ARGS]`.
+- `DIVERT.md`: every intentional difference from claude-dockerized.
+
+### Fixed
+
+- A closed terminal (HUP) or TERM now ends the launcher through its exit
+  path in every mode: the Git report is printed and the session cache
+  deleted.
+- `hide=` also covers the project's root `.git` and dotenv files under a
+  hidden directory.
+- `--shell` no longer runs or records the end-to-end check.
+
+### Tests
+
+- `tests/corpus/parity.json`: claude-dockerized's corpora translated to Pi,
+  run by the policy suite in every mode; Pi must be as strict on the hostile
+  cases and no stricter on the allowed ones, and a `divergence` must still
+  differ.
+
+## guard 22 (unreleased, folded into 0.1.0-solo-guard)
 
 Closes the limits the audit of guard 21 left open. Reinstall after pulling,
 then `pi-guarded --check`: the guard version changes to 22.
