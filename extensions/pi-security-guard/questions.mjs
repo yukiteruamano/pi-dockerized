@@ -18,8 +18,8 @@
 // A push through an alias configured earlier (`git config alias.p push`)
 // still evades it.
 
-import { cdResolvedForm, freshForms, literalForm, nestedCommands, newNest } from "./shell.mjs";
-import { baseName, commandIndex, gitSubcommand, piped, segments, words } from "./words.mjs";
+import { cdParts, freshForms, literalForm, nestedCommands, newNest } from "./shell.mjs";
+import { baseName, commandIndex, gitSubcommand, piped, sedWriteFiles, segments, words, writtenTargets } from "./words.mjs";
 
 const found = (rule, reason, strict = "ask") => ({ rule: `ask/${rule}`, reason, strict });
 
@@ -55,24 +55,37 @@ export function writeQuestion(path) {
   return projectPiPath(path) ? found("project-pi", `${PROJECT_PI_REASON} (${path})`, "deny") : undefined;
 }
 
-// Commands that write, link or remove the file they name.
-const WRITE_VERBS = new Set([
-  "cp", "mv", "tee", "ln", "link", "install", "sed", "perl", "truncate", "dd", "touch", "rm", "mkdir",
-  "rmdir", "patch", "unzip", "rsync", "sponge", "tar", "git",
-]);
-const REDIRECT_OUT = /^\d*>>?$/;
+// The directories that hold those resources: a write right into one may
+// create any of them (`cp settings.json .pi/`, `cd .pi && tar xf x.tar`).
+const PROJECT_PI_ROOT = /(?:^|\/)(?:\.pi|\.agents|\.rpiv(?:\/workflows)?)\/*$/;
 
-function projectPiVerdict(list, ci) {
-  const name = baseName(list[ci]);
-  for (let i = ci + 1; i < list.length; i++) {
-    if (!projectPiPath(list[i])) continue;
-    const redirected = REDIRECT_OUT.test(list[i - 1] ?? "");
-    // `git add .pi/skills/x` records what is there; `git checkout`/`restore`/`rm`/`mv` change it.
-    const writes =
-      name === "git"
-        ? ["checkout", "restore", "rm", "mv", "apply", "stash"].includes(gitSubcommand(list))
-        : WRITE_VERBS.has(name);
-    if (redirected || writes) return found("project-pi", `${PROJECT_PI_REASON} (${list[i]})`, "deny");
+/** The resource (or its directory) a written path reaches, run in `dir` (undefined: the session's). */
+function projectPiTarget(target, dir) {
+  const path = dir === undefined || /^[/~$]/.test(target) ? target : target === "." ? dir : `${dir}/${target}`;
+  // `DIR/.` (writtenTargets): names chosen by an archive, a server or a repository.
+  const folded = lexical(path).replace(/(?:^|\/)\.$/, "") || ".";
+  return projectPiPath(path) || PROJECT_PI_ROOT.test(folded) ? path : undefined;
+}
+
+// What a command writes (writtenTargets: redirections, `cp`'s last operand,
+// `sed -i`, `tar x`, `curl -o`, …) that later sessions load. Reading is not
+// asked about: `sed -n`, `cp .agents/skills/x/t.md /tmp/claude/`, `tar t`.
+function projectPiVerdict(list, ci, dir) {
+  for (const target of writtenTargets(list, ci)) {
+    const path = projectPiTarget(target, dir);
+    if (path) return found("project-pi", `${PROJECT_PI_REASON} (${path})`, "deny");
+  }
+  return undefined;
+}
+
+// A sed script in quotes with a blank is one masked word in literalForm: its
+// `w FILE` commands are read from the command as written.
+function sedScriptVerdict(text, dir) {
+  if (!/(?:^|[\s;&|({/])sed\s/.test(text)) return undefined;
+  // A quote starts a script like a new line does (`sed -n 'w FILE'`).
+  for (const file of sedWriteFiles(text.replace(/['"]/g, "\n"))) {
+    const path = projectPiTarget(file, dir);
+    if (path) return found("project-pi", `${PROJECT_PI_REASON} (${path})`, "deny");
   }
   return undefined;
 }
@@ -441,11 +454,15 @@ function commandQuestion(command, opts, depth, nest = newNest()) {
   }
   // Names written after a `cd` are that directory's (`cd .pi && echo x >
   // extensions/x.ts`).
-  const moved = question ? undefined : cdResolvedForm(command);
-  for (const segment of moved ? segments(literalForm(moved)) : []) {
-    const list = words(segment.text);
-    const [name, ci] = program(list);
-    if (name !== undefined) question ??= projectPiVerdict(list, ci);
+  question ??= sedScriptVerdict(command);
+  for (const part of question ? [] : (cdParts(command) ?? [])) {
+    if (part.dir === undefined) continue;
+    question ??= sedScriptVerdict(part.text, part.dir);
+    for (const segment of segments(literalForm(part.text))) {
+      const list = words(segment.text);
+      const [name, ci] = program(list);
+      if (name !== undefined) question ??= projectPiVerdict(list, ci, part.dir);
+    }
   }
   return question;
 }

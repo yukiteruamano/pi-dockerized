@@ -5,7 +5,65 @@ Notable changes per release. The guard version is `GUARD_VERSION` in
 Releases up to 0.18.1 were `pi-dockerized`, a Docker wrapper around the same
 guard; their entries are kept below for history.
 
-## 0.1.0-solo-guard (unreleased) — guard 24
+## 0.1.1-solo-guard — guard 25
+
+From a review of a real audit log: 11 of its 14 questions were
+`ask/project-pi` about commands that only read a skill (`cd
+.agents/skills/x/scripts && sed -n 150,270p lint.py`), and `strict` refused
+them. Reinstall after pulling: the guard version changes to 25.
+
+### Fixed (false positives)
+
+- **`ask/project-pi` reads what a command writes, not which program runs.**
+  `sed`, `perl`, `cp`, `tar`, `rsync`, `install` and `dd` were writers
+  whatever their arguments. Now `writtenTargets` (`words.mjs`) gives the
+  paths a command writes: `sed -i`/`perl -i` (and a sed script's `w FILE`),
+  the last operand of `cp`/`install`/`ln`/`rsync` or their `-t DIR`, `tar
+  x`/`unzip` into `-C`/`-d` or the directory they run in, `dd of=`. `sed -n`,
+  `perl -ne`, copying a skill out, `tar t`, `unzip -l`, `gzip -dc` and `git
+  stash list` are no longer asked about (`tests/corpus/benign.json`).
+- **The write backstops read too.** `backstop/git-metadata`,
+  `persistence`, `extension-settings` and `guard-install` refused a command
+  when a writer's name (`cp`, `sed`, `tar`, `dd`, even the `ed` of
+  `docs/ed-notes.md`) came before the path: `sed -n 1p .git/HEAD`, `cp
+  ~/.bashrc /tmp/pi/`, `tar czf /tmp/pi/g.tgz .git`, `sed -n` of
+  `~/.config/qmd/config.json`, `tar czf … /opt/pi-guard` and `dd if=` were
+  refused. The verb rules stay, so a writer behind a program the guard does
+  not read (`fakeroot cp …`, a `$(…)`) is still refused; where nothing
+  parses text again, a command the guard reads whole and that writes none of
+  those paths is excused (`writeRuleExcused`, `backstops.mjs`). `ln`, `cp
+  -l`/`-s`, `rsync --link-dest`, `perl`, editors, `sed -f` and sed's `e`
+  never are. `agentDirWrite`/`guardWrite` read writes the same way.
+- **A walk of `/` names itself.** `find / -name x` was refused as "the agent
+  directory holds credentials: find …"; it now says that it walks the home or
+  the root. Neither reason puts `credentials:` before the command any more:
+  the audit redaction took the next word for a secret and logged
+  `credentials: *** /home/…` for an `ls`.
+
+### Security (guard)
+
+Writes to what later sessions load that were not asked about (each in
+`tests/corpus/hostile.json`): `dd of=`, `sort -o`, `cp
+--target-directory=`, `curl -o`/`--output`/`-O`, `wget -O`/`-P`/by default,
+`sed 'w FILE'`, `git clone` into or under `.agents/skills`, `git pull` and the
+other work-tree commands run there (also `git -C dir`), `find … -exec sed -i
+{} +`, `find -delete`, `patch`, `gzip` in place, `pandoc -o`, `--outfile=`
+and the like. A write right into `.pi/`, `.agents/` or `.rpiv/workflows/`
+(`cp settings.json .pi/`, `mkdir -p .pi/extensions`, `cd .pi && tar xf x.tar`)
+is asked about too. After a `cd`, every writer's names are that directory's,
+not only those of the programs `cdResolvedForm` lists. Known gaps, with
+their reason: inline code (`python3 -c "open(…,'w')"`) and an archive
+unpacked in the project root.
+
+The same writers no backstop read before are refused into git metadata,
+start-up files and `~/.local/bin`, the extensions' settings and the installed
+guards (`protectedWrite`): `sort -o .git/hooks/pre-commit`, `gunzip`/`7z x
+-o` there, `gcc -o`/`go build -o ~/.local/bin/git`, `unzip -d ~/.local/bin`,
+`git clone … ~/.config/autostart`, `pandoc -o …/autostart/x.desktop`, `cd
+~/.config/autostart && sort -o x.desktop …`, `sort -o /opt/pi-guard/…`,
+`tar xf … -C /opt/pi-guard`.
+
+## 0.1.0-solo-guard — guard 24
 
 Parity with the sibling project claude-dockerized (`solo-guard`): its guard
 corpora (1234 cases after translation to Pi) are now a test of this guard

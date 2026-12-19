@@ -1003,6 +1003,29 @@ for (const [input, kept] of [
 ]) {
   check(`redact keeps ${kept}`, redact(input).includes(kept), redact(input));
 }
+// The guard's own reasons keep the command readable once redacted (the audit
+// log once showed `credentials: *** /home/…` for an `ls`), and a walk of the
+// root says it is a walk.
+for (const [command, said] of [
+  ["ls ~/.pi/agent", "holds credentials"],
+  ["find / -maxdepth 6 -type d -name x", "walks the home or the root"],
+]) {
+  const res = evaluateToolCall({
+    tool: "bash",
+    input: { command },
+    cwd: PROJECT,
+    unsafePatterns: [],
+    injectionPatterns: [],
+    allowPatterns: [],
+    ...modeOptions("balanced"),
+  });
+  const shown = auditRedact(res?.reason ?? "");
+  check(
+    `agent-dir reason survives the redaction: ${command}`,
+    res?.rule === "backstop/agent-dir" && shown.includes(command) && shown.includes(said),
+    shown,
+  );
+}
 // A value larger than any payload is refused before it is transformed.
 check(
   "an oversized command is refused before the here-document pass",

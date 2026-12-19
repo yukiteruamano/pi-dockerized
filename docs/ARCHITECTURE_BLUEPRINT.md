@@ -7,8 +7,8 @@
 
 | Item | Value |
 |---|---|
-| Branch / tree analysed | `solo-guard`, release 0.1.0-solo-guard (see [CHANGELOG.md](../CHANGELOG.md)) |
-| Guard | `extensions/pi-security-guard/`, `GUARD_VERSION = 24` (`policy.mjs`; the value at release is in CHANGELOG.md) |
+| Branch / tree analysed | `solo-guard`, release 0.1.1-solo-guard (see [CHANGELOG.md](../CHANGELOG.md)) |
+| Guard | `extensions/pi-security-guard/`, `GUARD_VERSION = 25` (`policy.mjs`; the value at release is in CHANGELOG.md) |
 | Policy data | `policies/VERSION` = `2` (vendored opencode-policy, `.upstream-version`; `unsafe-tool-patterns.json` 255 rules, `prompt-injection-patterns.json` 27, local `allow-patterns.json` 2) |
 | Launcher | `bin/pi-guarded`, 3381 lines, 109 functions |
 | Sibling compared | `claude-dockerized` `solo-guard` @ `de275c6` (code of `2a72ae3`: bash hook v22, file hook v16) |

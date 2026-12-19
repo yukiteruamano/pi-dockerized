@@ -59,6 +59,8 @@ import {
   agentDirWrite,
   guardWrite,
   persistencePath,
+  protectedWrite,
+  writeRuleExcused,
 } from "./backstops.mjs";
 import { auditRedact } from "./audit.mjs";
 import { destructiveAction } from "./destructive.mjs";
@@ -96,7 +98,7 @@ export {
 // Bump when guard behavior changes (CI requires it to increase with any change
 // to the guard or policies/). Single source of truth: pi-guarded and the
 // installer read it through `selftest.mjs --version`; refusals carry it.
-export const GUARD_VERSION = 24;
+export const GUARD_VERSION = 25;
 
 // Longest value evaluated. Several vendored and backstop patterns scan with
 // `[^\n|;&]*`, which is quadratic on long lines. Beyond the cap the call is
@@ -653,14 +655,34 @@ const MAX_NESTED_DEPTH = 3;
 // `operands` is the text whose words are the reader's operands: the form
 // itself where text is parsed again, else the command's literal form, where a
 // quoted phrase (a grep pattern that ends in "/") is no path.
+// "named" (the command names the agent dir), "sweep" (it walks an ancestor
+// of it: `find /`, `grep -r x ~`), else undefined.
 function namesAgentDir(form, operands = form) {
   const sweeps = (text) => ANCESTOR_SWEEP.some((re) => re.test(text));
-  if (AGENT_DIR_RE.test(form) || sweeps(operands)) return true;
+  if (AGENT_DIR_RE.test(form)) return "named";
   const normal = normalizePathWords(form);
-  if (normal !== form && AGENT_DIR_RE.test(normal)) return true;
+  if (normal !== form && AGENT_DIR_RE.test(normal)) return "named";
+  if (sweeps(operands)) return "sweep";
   const plain = normalizePathWords(operands);
-  return plain !== operands && sweeps(plain);
+  return plain !== operands && sweeps(plain) ? "sweep" : undefined;
 }
+
+// Why a protected path may not be written (protectedWrite).
+const PROTECTED_WHY = {
+  "backstop/guard-install": "belongs to an installed guard; the session does not change it",
+  "backstop/persistence": "runs outside the sandbox at the next login",
+  "backstop/git-metadata": "is git metadata, which runs on the host",
+  "backstop/extension-settings": "is what an extension loads at its next start; change it with the extension's own commands",
+};
+const protectedReason = ({ rule, path }, command) =>
+  `Blocked by pi-dockerized security policy: the command writes ${path}, which ${PROTECTED_WHY[rule]}: ${command}`;
+
+// The reason of an agent-dir refusal. Not `credentials: <command>`: the audit
+// redaction (audit.mjs) takes a word after `credentials:` for a secret.
+const agentDirReason = (kind, text) =>
+  kind === "sweep"
+    ? `Blocked by pi-dockerized security policy: this walks the home or the root, the agent directory (which holds credentials) included; search the project or name the directory: ${text}`
+    : `Blocked by pi-dockerized security policy: the agent directory holds credentials; it is not named: ${text}`;
 
 // The command with the text it only carries emptied: plain git/gh messages,
 // and (unless something in it parses text again as code) search patterns
@@ -761,13 +783,16 @@ function scanShellBackstops(command, opts, depth = 0, nest = newNest()) {
   // another language's (`node -e`, `awk`).
   const shellText = SHELL_REPARSER.test(literal) || ansiC || redefined;
   const forms = shellVariants(scanned);
+  // A protected path written by any writer the guard reads (`sort -o`, `gcc
+  // -o`, `git clone`, after a `cd` too): the literal form, or every form where
+  // text is parsed again.
+  for (const form of reparsed ? forms : [literal]) {
+    const written = protectedWrite(form, reparsed ? form : scanned) ?? protectedWrite(normalizePathWords(form));
+    if (written) return blocked(protectedReason(written, command), written.rule);
+  }
   for (const form of forms) {
-    if (namesAgentDir(form, reparsed ? form : literal)) {
-      return blocked(
-        `Blocked by pi-dockerized security policy: the agent directory holds credentials: ${command}`,
-        "backstop/agent-dir",
-      );
-    }
+    const agentDir = namesAgentDir(form, reparsed ? form : literal);
+    if (agentDir) return blocked(agentDirReason(agentDir, command), "backstop/agent-dir");
     const loaded = agentDirWrite(form) ?? agentDirWrite(normalizePathWords(form));
     if (loaded) {
       return blocked(
@@ -806,7 +831,11 @@ function scanShellBackstops(command, opts, depth = 0, nest = newNest()) {
     if (reparsed && envDump(form)) return refuse("backstop/env-dump");
     for (const pattern of DENY_BASH) {
       if (!reparsed && VERB_RULES.has(pattern)) continue;
-      if (pattern.test(form)) return refuse(ruleId(pattern));
+      if (!pattern.test(form)) continue;
+      // A writer's name before a protected path, where every command naming
+      // it only reads it (`sed -n 1p .git/HEAD`, `cp ~/.bashrc /tmp/pi/`).
+      if (!reparsed && writeRuleExcused(pattern, form)) continue;
+      return refuse(ruleId(pattern));
     }
     // Where text is parsed again as code, naming a dotenv file anywhere counts.
     if (everyForm && DENY_SECRET_PATH.some((pattern) => pattern.test(form))) {
@@ -888,10 +917,7 @@ function scanTargets(value, key = "") {
   const subjects = parts.length >= 3 ? parts.filter((part) => /\/|^~/.test(part)) : [value];
   for (const form of subjects.flatMap((subject) => shellVariants(subject))) {
     if (AGENT_DIR_RE.test(form) || AGENT_DIR_RE.test(normalizePathWords(form))) {
-      return blocked(
-        `Blocked by pi-dockerized security policy: the agent directory holds credentials: ${value}`,
-        "backstop/agent-dir",
-      );
+      return blocked(agentDirReason("named", value), "backstop/agent-dir");
     }
     if (npmrcOutsideProject(form)) {
       return blocked(`Blocked by pi-dockerized security policy: ${value}`, "backstop/npmrc");

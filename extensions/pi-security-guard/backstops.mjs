@@ -8,7 +8,7 @@
 // optional site.json once, at load).
 
 import { SITE } from "./site.mjs";
-import { expandBraces } from "./shell.mjs";
+import { commandWrites, expandBraces } from "./shell.mjs";
 import {
   CODE_EXTENSIONS,
   DOTENV_TAIL,
@@ -22,9 +22,11 @@ import {
   grepPatternIndex,
   piped,
   secretFileKind,
+  sedWriteFiles,
   segments,
   splitCommands,
   words,
+  writtenTargets,
 } from "./words.mjs";
 
 // Secret file names/paths referenced from a shell command (any tool).
@@ -350,6 +352,109 @@ const gated = (gate, re) =>
 /** The rule id of a DENY_BASH (or TARGET_RULES) pattern. */
 export const ruleId = (pattern) => `backstop/${RULE_IDS.get(pattern) ?? "bash"}`;
 
+// --- writes, judged by what a command writes ----------------------------------
+// The GIT_WRITE_VERB rules find a writer's name anywhere before a protected
+// path, so a write through a program the guard does not read (`fakeroot cp x
+// .git/hooks/y`, a `$(…)`) is still refused. Where nothing parses text again,
+// a segment the guard reads whole (writeExcusable) that writes no protected
+// path is excused (writeRuleExcused): `sed -n 1p .git/HEAD`, `cp ~/.bashrc
+// /tmp/pi/`, `tar czf /tmp/pi/g.tgz .git`. protectedWrite is the other side:
+// a writer the verb list does not name (`sort -o`, `gcc -o`, `git clone`).
+export const WRITE_RULES = new Map();
+const writeRule = (re, isProtected) => (WRITE_RULES.set(re, isProtected), re);
+// A written path with its trailing `/.` (writtenTargets: names chosen elsewhere) folded.
+const folded = (path) => path.replace(/\/+\.$/, "") || path;
+const EXT_CONFIG_RE = new RegExp(EXT_CONFIG, "i");
+const GUARD_PATH_RE = new RegExp(GUARD_TARGET, "i");
+const gitMetadataPath = (path) => /(?:^|\/)\.git(?:\/|$)/i.test(folded(path));
+const gitmodulesPath = (path) => /\.gitmodules\b/i.test(path);
+const extConfigPath = (path) => EXT_CONFIG_RE.test(folded(path));
+
+// Programs whose writes writtenTargets reads whole. Not here: `ln`/`link`
+// (a link aliases what it names), editors and `perl`/`ruby`/`awk` (they run
+// code), `find`, `git`.
+const WRITE_EXCUSABLE = new Set([
+  "cat", "head", "tail", "less", "more", "wc", "diff", "cmp", "file", "stat", "ls", "xxd", "od",
+  "hexdump", "strings", "nl", "tac", "sha1sum", "sha256sum", "sha512sum", "md5sum", "b2sum", "cksum",
+  "grep", "egrep", "fgrep", "rg", "realpath", "readlink", "sed", "cp", "mv", "install", "rsync", "scp",
+  "tar", "bsdtar", "unzip", "dd", "sort", "shuf", "uniq", "tee", "touch", "rm", "rmdir", "mkdir",
+  "truncate", "chmod", "chown", "chgrp", "sponge", "gzip", "gunzip", "bzip2", "bunzip2", "xz", "unxz",
+  "zstd", "unzstd",
+]);
+const WRITE_VERB_WORD = new RegExp(`^(?:[\\w.-]*\\/)*(?:${GIT_WRITE_VERB})$`, "i");
+// sed commands that run a shell: `e`, the `e` flag of `s///`.
+const SED_EXEC = /(?:^|[;{}\d$\n])\s*e(?:\s|;|$)|\/[gpiImMw\d]*e(?:[\s;}]|$)/;
+
+/** True when a segment is read whole and writes no path `isProtected` accepts. */
+function writeExcusable(text, isProtected) {
+  const list = words(text);
+  const ci = commandIndex(list);
+  if (ci < 0 || !WRITE_EXCUSABLE.has(baseName(list[ci]))) return false;
+  const name = baseName(list[ci]);
+  // Another writer as a word of its own may be what a program runs.
+  if (list.some((word, i) => i !== ci && WRITE_VERB_WORD.test(word))) return false;
+  // Hard and symbolic links alias their source (`cp -al .git x`).
+  if (name === "cp" && list.some((word) => /^-[a-zA-Z]*[ls]|^--(?:link|symbolic-link)$/.test(word))) return false;
+  if (name === "rsync" && list.some((word) => /^--(?:link|copy|compare)-dest\b/.test(word))) return false;
+  if (name === "sed") {
+    // A script file is not read; a quoted script is read as written.
+    const raw = text.replace(/['"]/g, "\n");
+    if (list.some((word) => /^(?:-[a-zA-Z]*f|--file\b)/.test(word)) || SED_EXEC.test(raw)) return false;
+    if (sedWriteFiles(raw).some(isProtected)) return false;
+  }
+  return !writtenTargets(list, ci).some(isProtected);
+}
+
+/**
+ * True when every segment of `form` a WRITE_RULES pattern matches is
+ * excusable and the form with those segments blanked no longer matches (a
+ * match across a `$(…)` or a brace is never excused). Only where nothing
+ * parses the text again (the caller's REPARSER test).
+ */
+export function writeRuleExcused(pattern, form) {
+  const isProtected = WRITE_RULES.get(pattern);
+  if (!isProtected) return false;
+  // The text segments() reads, so that its segments are substrings of it.
+  const clean = form.replace(/\d*[<>]&(?:\d+|-)/g, " ").replace(/&>>?/g, ">").replace(/>\|/g, ">");
+  let rest = clean;
+  let from = 0;
+  let excused = false;
+  for (const segment of segments(clean)) {
+    const at = rest.indexOf(segment.text, from);
+    if (at >= 0) from = at + segment.text.length;
+    if (!pattern.test(segment.text)) continue;
+    if (at < 0 || !writeExcusable(segment.text, isProtected)) return false;
+    rest = rest.slice(0, at) + " ".repeat(segment.text.length) + rest.slice(at + segment.text.length);
+    excused = true;
+  }
+  return excused && !pattern.test(rest);
+}
+
+/** The backstop a written path breaks, else undefined. */
+function protectedRule(path) {
+  const p = folded(path);
+  if (GUARD_PATH_RE.test(p)) return "guard-install";
+  if (persistencePath(p)) return "persistence";
+  if (gitMetadataPath(p) || gitmodulesPath(p)) return "git-metadata";
+  if (EXT_CONFIG_RE.test(p)) return "extension-settings";
+  return undefined;
+}
+
+/**
+ * A protected path (an installed guard, a start-up file, git metadata, an
+ * extension's settings) a command writes, by any writer writtenTargets reads
+ * and after a `cd`: `{ rule, path }`, else undefined. `literal` is the
+ * literalForm of the command; `raw` its text, for a quoted sed script.
+ */
+export function protectedWrite(literal, raw = literal) {
+  const scripts = /(?:^|[\s;&|({/])sed\s/.test(raw) ? sedWriteFiles(raw.replace(/['"]/g, "\n")) : [];
+  for (const path of [...commandWrites(literal), ...scripts]) {
+    const rule = protectedRule(path);
+    if (rule) return { rule: `backstop/${rule}`, path };
+  }
+  return undefined;
+}
+
 const GUARD_PROCESS =
   "(?:pi-security-guard|pi-guarded|pi-guard|claude-guard[\\w.-]*|claude-guarded|(?:policy|process|selftest|e2e-check)\\.mjs|pi-coding-agent|(?<![\\w.-])pi(?![\\w.-]))";
 
@@ -519,9 +624,12 @@ export const DENY_BASH = [
     // writes are checked separately (gitConfigWrite).
     />{1,2}\|?\s*['"]?(?:[^\s'"|;&<>]*\/)?\.git(?:\/|['"\s;|&)]|$)/i,
     // `--exclude=.git` (tar, rsync) names it only to leave it out.
-    new RegExp(
-      `\\b(?:${GIT_WRITE_VERB})\\b[^\\n|;&]*(?:^|[\\s'"=\\/])(?<!--exclude(?:-dir)?[= ]['"]?)\\.git(?:\\/|['"\\s]|$)`,
-      "i",
+    writeRule(
+      new RegExp(
+        `\\b(?:${GIT_WRITE_VERB})\\b[^\\n|;&]*(?:^|[\\s'"=\\/])(?<!--exclude(?:-dir)?[= ]['"]?)\\.git(?:\\/|['"\\s]|$)`,
+        "i",
+      ),
+      gitMetadataPath,
     ),
     /\b(?:python[0-9.]*|node|deno|bun|ruby|php)\b[^\n|;&]*(?:^|[\s'"=(\/])\.git\//i,
     // The same code handed as a here-document (`node <<'EOF'`).
@@ -537,7 +645,7 @@ export const DENY_BASH = [
       "i",
     ),
     /(?:>|>>)\s*['"]?[^\s'"|;&]*\.gitmodules\b/i,
-    new RegExp(`\\b(?:${GIT_WRITE_VERB})\\b[^\\n|;&]*\\.gitmodules\\b`, "i"),
+    writeRule(new RegExp(`\\b(?:${GIT_WRITE_VERB})\\b[^\\n|;&]*\\.gitmodules\\b`, "i"), gitmodulesPath),
   ),
   ...named("git-config",
     // Config-defined programs, also through `git -c` (inline config).
@@ -615,7 +723,7 @@ export const DENY_BASH = [
     // Persistence: start-up files, autostart, user units, authorized_keys and
     // ~/.local/bin, by redirect or by a command that writes what it names.
     new RegExp(`>{1,2}\\|?\\s*['"]?[^\\s'"|;&<>]*${PERSIST_TARGET}`, "i"),
-    new RegExp(`\\b(?:${GIT_WRITE_VERB})\\b[^\\n|;&]*(?:^|[\\s'"=\\/])${PERSIST_TARGET}`, "i"),
+    writeRule(new RegExp(`\\b(?:${GIT_WRITE_VERB})\\b[^\\n|;&]*(?:^|[\\s'"=\\/])${PERSIST_TARGET}`, "i"), (path) => persistencePath(path)),
     // A downloader writes the file it names without a redirect or a verb:
     // `curl -o ~/.bashrc`, `wget -O .config/autostart/x.desktop`. `curl -O`
     // takes no path, and neither rule above sees the flag. Lazy, so the scan
@@ -653,7 +761,7 @@ export const DENY_BASH = [
   // session changes them with those commands, never with the shell.
   ...named("extension-settings",
     new RegExp(`>{1,2}\\|?\\s*['"]?[^\\s'"|;&<>]*${EXT_CONFIG}`, "i"),
-    new RegExp(`\\b(?:${GIT_WRITE_VERB})\\b[^\\n|;&]*(?:^|[\\s'"=\\/])${EXT_CONFIG}`, "i"),
+    writeRule(new RegExp(`\\b(?:${GIT_WRITE_VERB})\\b[^\\n|;&]*(?:^|[\\s'"=\\/])${EXT_CONFIG}`, "i"), extConfigPath),
   ),
   ...named("scheduled-jobs",
     verb(/\bsystemctl\b(?=[^\n|;&]*\s--user\b)[^\n|;&]*\s(?:enable|start|restart|link|edit|revert|preset|daemon-reload|import-environment|set-environment|add-wants|add-requires)\b/),
@@ -1838,10 +1946,6 @@ const LOADED_WORD = new RegExp(
   `${AGENT_REF}${SEP}(?:${AGENT_LOADED_ENTRIES.map(escapeRe).join("|")})(?:\\/|${ENTRY_END})`,
 );
 const AGENT_ENTRY_WORD = new RegExp(`${AGENT_REF}${SEP}[^\\s'"|;&<>]`);
-const WRITES_LAST = /^(?:cp|mv|install|rsync|scp)$/;
-const WRITES_NAMED = /^(?:tee|touch|rm|rmdir|mkdir|truncate|chmod|chown|chgrp|patch|sponge|dd|unzip|tar|shred|unlink)$/;
-const WRITES_IN_PLACE = /^(?:sed|perl|ruby)$/;
-const EDITORS = /^(?:vi|vim|nvim|nano|ex|ed|emacs)$/;
 
 /** The loaded agent-dir entry a (de-obfuscated) command writes, else undefined. */
 export const agentDirWrite = (command) => namedWrite(command, LOADED_WORD, AGENT_ENTRY_WORD);
@@ -1853,40 +1957,26 @@ const GUARD_WORD = new RegExp(`(?:^|[\\s'"])(?:[^\\s'"|;&<>]*)${GUARD_TARGET}`, 
 /** The guard file a (de-obfuscated) command writes, links or removes, else undefined. */
 export const guardWrite = (command) => namedWrite(command, GUARD_WORD, GUARD_WORD);
 
-// What a command writes among the words `target` matches: a redirection into
-// one, a link made where `linked` matches, or the file a writing command
-// changes (cp and its kind write their last operand).
+// What a command writes among the paths `target` matches (writtenTargets:
+// a redirection, `cp`'s last operand or `-t DIR`, `sed -i`, `tar x -C`, `dd
+// of=`, `sort -o`, …; copying out, `tar c` of it and `dd if=` read), or a
+// link made where `linked` matches.
 function namedWrite(command, target, linked) {
   if (!linked.test(command)) return undefined;
   for (const segment of segments(command)) {
     const list = words(segment.text);
-    for (const [i, word] of list.entries()) {
-      if (/^\d*>>?$/.test(list[i - 1] ?? "") && target.test(word)) return word;
-    }
     const ci = commandIndex(list);
-    if (ci < 0) continue;
-    const name = baseName(list[ci]);
+    const name = ci < 0 ? "" : baseName(list[ci]);
     // A link made anywhere in the agent dir (its data entries too) can point
     // back at what the directory keeps from being named.
     if (/^(?:ln|link)$/.test(name)) {
       const inside = list.slice(ci + 1).find((word) => linked.test(word));
       if (inside) return inside;
     }
-    const rest = list.slice(ci + 1).filter((word, i, all) => !/^\d*(?:>>?|<<?<?)$/.test(word) && !/^\d*>>?$/.test(all[i - 1] ?? ""));
-    const named = rest.filter((word) => target.test(word));
-    if (named.length === 0) continue;
-    if (WRITES_NAMED.test(name) || EDITORS.test(name)) return named[0];
-    if (WRITES_IN_PLACE.test(name) && rest.some((word) => /^-[A-Za-z]*i|^--in-place/.test(word))) return named[0];
-    if (WRITES_LAST.test(name)) {
-      const operands = rest.filter((word) => !word.startsWith("-"));
-      const last = operands[operands.length - 1];
-      const option = rest.find((word) => word.startsWith("-") && target.test(word));
-      if (option) return option;
-      if (last !== undefined && target.test(last)) return last;
-      // `cp -t DIR file…`: the directory follows the flag.
-      const flag = rest.findIndex((word) => /^(?:-[A-Za-z]*t|--target-directory)$/.test(word));
-      if (flag >= 0 && target.test(rest[flag + 1] ?? "")) return rest[flag + 1];
-    }
+    const written = writtenTargets(list, ci);
+    if (name === "sed") written.push(...sedWriteFiles(segment.text.replace(/['"]/g, "\n")));
+    const hit = written.find((path) => target.test(path));
+    if (hit) return hit;
   }
   return undefined;
 }

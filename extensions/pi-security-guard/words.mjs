@@ -395,3 +395,340 @@ export function secretFileKind(word) {
   if (key[2] !== "" && (TEMPLATE_TAIL.test(key[2]) || DATA_KEY_STEM.test(key[1]))) return undefined;
   return /(?:_key|-key|_priv)$|^id_/i.test(key[1]) ? "named" : "bare";
 }
+
+// --- what a command writes ---------------------------------------------------
+// The files and directories a simple command writes, creates, removes or
+// links, as written: relative names stay relative, and `DIR/.` (or `.`, the
+// directory the command runs in) stands for names chosen elsewhere, by an
+// archive (`tar x`, `unzip`), a server (`curl -O`, `wget`) or a repository
+// (`git pull`). Reading is not writing: `sed -n` and `perl -ne` without `-i`,
+// the sources of `cp`/`install`/`ln`/`rsync`, `tar t`, `unzip -l`, `gzip -c`.
+// A catalog of ordinary programs, not a proof: inline code (`python3 -c
+// "open(…,'w')"`), a program's own script, names that come from stdin
+// (`xargs`) and a quoted phrase masked by literalForm are not read.
+
+const REDIRECT_OUT_WORD = /^\d*>>?$/;
+const REDIRECT_WORD = /^\d*(?:>>?|<<?<?)$/;
+
+// GNU-style options: `short` lists the letters that take a value (glued or the
+// next word), `long` the long options that take the next word (`--name=value`
+// always does). Returns the options as [name, value | true] and the operands.
+function parseArgs(args, short = "", long = []) {
+  const opts = [];
+  const ops = [];
+  for (let i = 0; i < args.length; i++) {
+    const word = args[i];
+    if (word === "--") {
+      ops.push(...args.slice(i + 1));
+      break;
+    }
+    if (word.startsWith("--")) {
+      const eq = word.indexOf("=");
+      if (eq >= 0) opts.push([word.slice(2, eq), word.slice(eq + 1)]);
+      else if (long.includes(word.slice(2)) && i + 1 < args.length) opts.push([word.slice(2), args[++i]]);
+      else opts.push([word.slice(2), true]);
+      continue;
+    }
+    if (word.length > 1 && word.startsWith("-")) {
+      for (let j = 1; j < word.length; j++) {
+        if (!short.includes(word[j])) {
+          opts.push([word[j], true]);
+          continue;
+        }
+        const glued = word.slice(j + 1);
+        opts.push([word[j], glued !== "" ? glued : (args[++i] ?? "")]);
+        break;
+      }
+      continue;
+    }
+    ops.push(word);
+  }
+  return { opts, ops };
+}
+
+const optValues = (opts, ...names) =>
+  opts.filter(([name, value]) => names.includes(name) && typeof value === "string").map(([, value]) => value);
+const hasOpt = (opts, ...names) => opts.some(([name]) => names.includes(name));
+const lastOf = (ops) => (ops.length >= 2 ? [ops[ops.length - 1]] : []);
+const inside = (dir) => (dir === "." ? "." : `${dir.replace(/\/+$/, "")}/.`);
+
+// `cp`, `install`, `ln`: the last operand, or the directory of `-t`.
+function copyTargets(args, short, long, all = false) {
+  const { opts, ops } = parseArgs(args, short, long);
+  const dirs = optValues(opts, "t", "target-directory").map(inside);
+  return [...dirs, ...(all ? ops : dirs.length > 0 ? [] : lastOf(ops))];
+}
+
+const COPY_SHORT = "tS";
+const COPY_LONG = ["target-directory", "suffix"];
+const RSYNC_LONG = [
+  "exclude", "include", "filter", "rsh", "temp-dir", "partial-dir", "files-from", "exclude-from",
+  "include-from", "log-file", "backup-dir", "compare-dest", "link-dest", "copy-dest", "chmod", "chown",
+  "rsync-path", "password-file", "out-format", "timeout", "bwlimit", "max-size", "min-size", "suffix",
+  "port", "write-batch", "only-write-batch", "read-batch", "remote-option", "usermap", "groupmap",
+];
+const TAR_LONG = [
+  "file", "directory", "files-from", "exclude-from", "exclude", "blocking-factor", "listed-incremental",
+  "format", "label", "newer", "use-compress-program", "owner", "group", "mode", "transform", "xform",
+];
+const CURL_WRITES = [
+  "o", "output", "c", "cookie-jar", "D", "dump-header", "trace", "trace-ascii", "stderr", "etag-save",
+  "libcurl", "hsts", "alt-svc",
+];
+const CURL_LONG = [...CURL_WRITES.filter((name) => name.length > 1), "output-dir"];
+const COMPRESSORS = new Set([
+  "gzip", "gunzip", "pigz", "unpigz", "bzip2", "bunzip2", "xz", "unxz", "lzma", "unlzma", "zstd",
+  "unzstd", "lz4", "lzip", "compress", "uncompress", "brotli",
+]);
+// Programs whose `-o FILE` is their output (compilers, converters).
+const DASH_O_OUTPUT = new Set(["gcc", "g++", "cc", "c++", "clang", "clang++", "rustc", "pandoc", "go"]);
+// Long options that name an output in most programs (`--outfile=x`, `--out-dir x`).
+const OUTPUT_LONG = ["output", "out", "outfile", "out-file", "output-file", "outdir", "out-dir", "output-dir", "outDir", "dest", "destination"];
+const EDITORS = new Set(["vi", "vim", "nvim", "nano", "ex", "ed", "emacs"]);
+// git: subcommands that change the work tree (`git -C dir pull` writes dir),
+// and their path operands.
+const GIT_WORKTREE = new Set([
+  "checkout", "switch", "restore", "merge", "pull", "am", "apply", "cherry-pick", "revert", "clean",
+  "stash", "rm", "mv", "checkout-index",
+]);
+
+// The script words of a sed command and whether it edits in place.
+function sedTargets(args) {
+  const { opts, ops } = parseArgs(args, "efl", ["expression", "file", "line-length"]);
+  const given = hasOpt(opts, "e", "f", "expression", "file");
+  const scripts = [...optValues(opts, "e", "expression"), ...(given ? [] : ops.slice(0, 1))];
+  const files = given ? ops : ops.slice(1);
+  const out = hasOpt(opts, "i", "in-place") ? [...files] : [];
+  for (const script of scripts) out.push(...sedWriteFiles(script));
+  return out;
+}
+
+// The files a sed script writes (`w FILE`, `W FILE`, `s/a/b/w FILE`).
+const SED_W = /(?:^|[;{}/\d$\n])\s*[wW]\s+([^\s;}]+)/g;
+export function sedWriteFiles(script) {
+  return [...script.matchAll(SED_W)].map((match) => match[1]);
+}
+
+function tarTargets(args) {
+  // Old-style keys (`tar xzf a.tar`) read like a cluster of short options.
+  const first = args[0] ?? "";
+  const list = /^[a-zA-Z]+$/.test(first) && /[xcrutAd]/.test(first) ? [`-${first}`, ...args.slice(1)] : args;
+  const { opts } = parseArgs(list, "fCbTXgFHKLNVI", TAR_LONG);
+  const out = optValues(opts, "g", "listed-incremental");
+  if (hasOpt(opts, "x", "extract", "get")) {
+    const dirs = optValues(opts, "C", "directory");
+    out.push(...(dirs.length > 0 ? dirs.map(inside) : ["."]));
+  }
+  if (hasOpt(opts, "c", "r", "u", "A", "create", "append", "update", "catenate", "concatenate", "delete")) {
+    out.push(...optValues(opts, "f", "file"));
+  }
+  return out;
+}
+
+function gitTargets(args) {
+  // git's own options: `-C dir` moves it, `--work-tree` is where it writes.
+  let base;
+  let i = 0;
+  for (; i < args.length && args[i].startsWith("-"); i++) {
+    const word = args[i];
+    const value = (name) => (word === name ? args[++i] : word.startsWith(`${name}=`) ? word.slice(name.length + 1) : undefined);
+    const dir = value("-C") ?? value("--work-tree");
+    if (dir !== undefined) base = base === undefined || /^[/~$]/.test(dir) ? dir : `${base}/${dir}`;
+    else if (["-c", "--git-dir", "--namespace"].includes(word)) i++;
+  }
+  const sub = args[i] ?? "";
+  const rest = args.slice(i + 1);
+  let out = [];
+  if (sub === "clone") {
+    const { opts, ops } = parseArgs(rest, "bocuj", [
+      "branch", "origin", "config", "upload-pack", "depth", "reference", "separate-git-dir", "template",
+      "jobs", "filter", "shallow-since", "shallow-exclude", "server-option", "bundle-uri",
+    ]);
+    const repo = (ops[0] ?? "").replace(/\/+$/, "");
+    out = [ops[1] ?? baseName(repo).replace(/\.git$/, ""), ...optValues(opts, "separate-git-dir")];
+  } else if (sub === "init") {
+    out = [parseArgs(rest, "b", ["initial-branch", "template", "separate-git-dir"]).ops[0] ?? "."];
+  } else if (sub === "worktree" && rest[0] === "add") {
+    out = parseArgs(rest.slice(1), "bB", ["reason"]).ops.slice(0, 1);
+  } else if (sub === "submodule" && rest.includes("add")) {
+    const { ops } = parseArgs(rest.slice(rest.indexOf("add") + 1), "b", ["branch", "name", "reference", "depth"]);
+    out = [ops[1] ?? baseName((ops[0] ?? "").replace(/\/+$/, "")).replace(/\.git$/, "")];
+  } else if (sub === "archive") {
+    out = optValues(parseArgs(rest, "o", ["output", "format", "prefix", "remote"]).opts, "o", "output");
+  } else if (sub === "reset") {
+    if (rest.some((word) => /^--(?:hard|merge|keep)$/.test(word))) out = ["."];
+  } else if (
+    GIT_WORKTREE.has(sub) &&
+    !(sub === "stash" && /^(?:list|show|create)$/.test(rest[0] ?? "")) &&
+    !(sub === "apply" && rest.some((word) => /^--(?:check|stat|numstat|summary)$/.test(word))) &&
+    !(sub === "clean" && rest.some((word) => /^(?:-[a-zA-Z]*n|--dry-run)$/.test(word)))
+  ) {
+    // `git checkout -- .pi/x`, `git stash`: the paths named, and the tree it runs in.
+    const { ops } = parseArgs(rest, "bBmX", ["message", "strategy", "strategy-option", "source", "conflict"]);
+    out = [...ops, "."];
+  }
+  if (base === undefined) return out;
+  return out.map((target) => (target === "." ? inside(base) : /^[/~$]/.test(target) ? target : `${base}/${target}`));
+}
+
+// find: its roots, when it deletes them or runs a writer on them.
+function findTargets(args) {
+  let end = 0;
+  while (end < args.length && !/^(?:-|\(|!|,)/.test(args[end])) end++;
+  const roots = args.slice(0, end);
+  const out = [];
+  for (let i = end; i < args.length; i++) {
+    const word = args[i];
+    if (word === "-delete") out.push(...roots);
+    else if (/^-(?:fprint0?|fprintf|fls)$/.test(word)) out.push(args[i + 1] ?? "");
+    else if (/^-(?:exec|execdir|ok|okdir)$/.test(word)) {
+      let stop = i + 1;
+      while (stop < args.length && !/^(?:\\?;|\+)$/.test(args[stop])) stop++;
+      const sub = args.slice(i + 1, stop);
+      for (const root of roots.length > 0 ? roots : ["."]) {
+        // segments() may have cut `{}` off as braces: the name goes last.
+        const filled = sub.includes("{}") ? sub.map((part) => part.replaceAll("{}", root)) : [...sub, root];
+        const ci = commandIndex(filled);
+        if (ci >= 0) out.push(...writtenTargets(filled, ci));
+      }
+      i = stop;
+    }
+  }
+  return out;
+}
+
+const WRITERS = {
+  cp: (args) => copyTargets(args, COPY_SHORT, COPY_LONG),
+  mv: (args) => copyTargets(args, COPY_SHORT, COPY_LONG, true),
+  install: (args) => {
+    const parsed = parseArgs(args, "tSmog", [...COPY_LONG, "mode", "owner", "group", "strip-program"]);
+    return hasOpt(parsed.opts, "d", "directory") ? parsed.ops : copyTargets(args, "tSmog", [...COPY_LONG, "mode", "owner", "group"]);
+  },
+  ln: (args) => {
+    const { opts, ops } = parseArgs(args, COPY_SHORT, COPY_LONG);
+    const dirs = optValues(opts, "t", "target-directory").map(inside);
+    if (dirs.length > 0) return dirs;
+    return ops.length === 1 ? ["."] : lastOf(ops);
+  },
+  link: (args) => lastOf(args),
+  rsync: (args) => {
+    const { opts, ops } = parseArgs(args, "eTfBM", RSYNC_LONG);
+    const logs = optValues(opts, "log-file", "backup-dir", "write-batch", "only-write-batch");
+    return [...logs, ...(hasOpt(opts, "remove-source-files") ? ops : lastOf(ops))];
+  },
+  scp: (args) => lastOf(parseArgs(args, "cFiJlPoSDX").ops),
+  sed: sedTargets,
+  perl: (args) => inPlaceTargets(args, "eE"),
+  ruby: (args) => inPlaceTargets(args, "eE"),
+  dd: (args) => args.filter((word) => word.startsWith("of=")).map((word) => word.slice(3)),
+  tar: tarTargets,
+  bsdtar: tarTargets,
+  unzip: (args) => {
+    const { opts } = parseArgs(args, "dPx");
+    if (hasOpt(opts, "l", "t", "p", "v", "z", "Z", "c")) return [];
+    const dirs = optValues(opts, "d");
+    return dirs.length > 0 ? dirs.map(inside) : ["."];
+  },
+  curl: (args) => {
+    const { opts } = parseArgs(args, "AbcCdDeEFHKmoPQrtTuUwxXyYz", CURL_LONG);
+    const out = optValues(opts, ...CURL_WRITES);
+    if (hasOpt(opts, "O", "remote-name", "remote-name-all")) {
+      const dirs = optValues(opts, "output-dir");
+      out.push(...(dirs.length > 0 ? dirs.map(inside) : ["."]));
+    }
+    return out;
+  },
+  wget: (args) => {
+    const { opts } = parseArgs(args, "OoaPeiBTtwQUlADRIX", ["output-document", "output-file", "append-output", "directory-prefix"]);
+    const out = optValues(opts, "o", "output-file", "a", "append-output");
+    const docs = optValues(opts, "O", "output-document");
+    if (docs.length > 0) return [...out, ...docs];
+    if (hasOpt(opts, "spider")) return out;
+    const dirs = optValues(opts, "P", "directory-prefix");
+    return [...out, ...(dirs.length > 0 ? dirs.map(inside) : ["."])];
+  },
+  sort: (args) => optValues(parseArgs(args, "kotTS", ["output", "key", "field-separator", "temporary-directory", "buffer-size"]).opts, "o", "output"),
+  shuf: (args) => optValues(parseArgs(args, "noi", ["output", "head-count", "input-range", "random-source"]).opts, "o", "output"),
+  uniq: (args) => parseArgs(args, "fsw", ["skip-fields", "skip-chars", "check-chars"]).ops.slice(1, 2),
+  split: (args) => {
+    const { ops } = parseArgs(args, "abClnt", ["suffix-length", "bytes", "line-bytes", "lines", "number", "separator", "additional-suffix", "filter"]);
+    return [ops[1] ?? "."];
+  },
+  csplit: (args) => {
+    const prefix = optValues(parseArgs(args, "fbn", ["prefix", "suffix-format", "digits"]).opts, "f", "prefix");
+    return prefix.length > 0 ? prefix : ["."];
+  },
+  patch: (args) => {
+    const { opts, ops } = parseArgs(args, "iodrpDFzBVYg", ["input", "output", "directory", "reject-file", "strip", "suffix"]);
+    const dir = optValues(opts, "d", "directory")[0];
+    const at = (name) => (dir === undefined || /^[/~$]/.test(name) ? name : `${dir}/${name}`);
+    const out = optValues(opts, "o", "output", "r", "reject-file");
+    // `patch FILE < diff` patches FILE; `patch -p1 < diff` the files the diff names.
+    out.push(ops[0] !== undefined ? at(ops[0]) : inside(dir ?? "."));
+    return out;
+  },
+  chmod: (args) => metadataTargets(args),
+  chown: (args) => metadataTargets(args),
+  chgrp: (args) => metadataTargets(args),
+  find: findTargets,
+  git: gitTargets,
+  "7z": (args) => sevenZipTargets(args),
+  "7za": (args) => sevenZipTargets(args),
+  "7zr": (args) => sevenZipTargets(args),
+};
+for (const name of ["tee", "touch", "rm", "rmdir", "mkdir", "truncate", "shred", "unlink", "sponge", ...EDITORS]) {
+  const short = { touch: "rdt", truncate: "sr", mkdir: "m", shred: "ns" }[name] ?? "";
+  WRITERS[name] = (args) => parseArgs(args, short, ["reference", "date", "size", "mode", "iterations"]).ops;
+}
+
+function inPlaceTargets(args, codeShort) {
+  const { opts, ops } = parseArgs(args, codeShort);
+  if (!hasOpt(opts, "i")) return [];
+  return hasOpt(opts, ...codeShort) ? ops : ops.slice(1);
+}
+
+// chmod MODE FILE…: the files (a mode like `-x` reads as an option).
+function metadataTargets(args) {
+  const { opts, ops } = parseArgs(args, "", ["reference"]);
+  return hasOpt(opts, "reference") || ops.length < 2 ? ops : ops.slice(1);
+}
+
+function sevenZipTargets(args) {
+  const { ops } = parseArgs(args.filter((word) => !/^-o/.test(word)));
+  const out = args.filter((word) => /^-o./.test(word)).map((word) => inside(word.slice(2)));
+  if (/^[xe]$/.test(ops[0] ?? "")) return out.length > 0 ? out : ["."];
+  return /^(?:a|u|d|rn)$/.test(ops[0] ?? "") && ops[1] !== undefined ? [ops[1]] : [];
+}
+
+function compressorTargets(args) {
+  const { opts, ops } = parseArgs(args, "oST", ["suffix", "threads"]);
+  const out = optValues(opts, "o");
+  if (hasOpt(opts, "c", "stdout", "to-stdout", "l", "list", "t", "test")) return out;
+  return [...out, ...ops];
+}
+
+/**
+ * The paths a simple command writes, creates, removes or links (see above):
+ * redirection targets and the outputs of the programs in WRITERS.
+ * @param {string[]} list the words of one segment (words())
+ * @param {number} ci the index of its command word (commandIndex())
+ */
+export function writtenTargets(list, ci) {
+  const out = [];
+  const args = [];
+  for (let i = 0; i < list.length; i++) {
+    if (REDIRECT_WORD.test(list[i])) {
+      if (REDIRECT_OUT_WORD.test(list[i]) && list[i + 1] !== undefined) out.push(list[i + 1]);
+      i++;
+    } else if (i > ci) args.push(list[i]);
+  }
+  const name = ci >= 0 ? baseName(list[ci]) : "";
+  const writer = Object.hasOwn(WRITERS, name) ? WRITERS[name] : COMPRESSORS.has(name) ? compressorTargets : undefined;
+  if (writer) out.push(...writer(args));
+  else if (ci >= 0) {
+    const { opts } = parseArgs(args, DASH_O_OUTPUT.has(name) ? "o" : "", OUTPUT_LONG);
+    out.push(...optValues(opts, ...OUTPUT_LONG, ...(DASH_O_OUTPUT.has(name) ? ["o"] : [])));
+  }
+  // `-` is stdin/stdout; a masked phrase (literalForm) is no name.
+  return out.filter((target) => target !== "" && target !== "-" && !target.includes("\x02"));
+}

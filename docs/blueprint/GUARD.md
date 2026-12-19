@@ -98,12 +98,12 @@ Verdicts: `undefined` (allow), `{ block, reason, rule }` (refuse), or
 
 | Module | Lines | Main exports | Role |
 |---|---|---|---|
-| `policy.mjs` | 1739 | `GUARD_VERSION` (`:99`), `modeOptions`, `compile` (`linearDotStars`), `selectRules`, `reviewRules`, `isAllowed`, `allowRemainder`, `evaluateToolCall` | Evaluation, rule loading, path rules, size limits |
-| `backstops.mjs` | 1999 | `named()` groups in `DENY_BASH`, `RULE_IDS`/`ruleId` (`:342`), `credentialPrint` (`:1050`), `gitDestructive` (`:1230`), `blankGitMessages` (`:1335`), `blankDataWords` (`:1459`), `AGENT_HOMES`/`AGENT_DIR` (`:1782`), `secretNamed` | Mode-independent deny-lists; `pi-self` (`:562`) **[AGENT]** |
-| `words.mjs` | 397 | `segments`, `words`, `commandIndex`, `grepPatternIndex`, `DOTENV_TAIL`, `ENV_FILE_NAME`, `envFileWord`, `secretFileKind` (key and secrets-store names) | Word-level reading of a command, wrappers, dotenv names |
-| `shell.mjs` | 714 | `normalizeShell`, `decodeAnsiC`, `stripEmptyExpansions`, `assignedForm`, `expansionForms`, `cdResolvedForm`, `dequote`, `expandBraces`, `shellVariants`, `dataHereDoc`, `nestedCommands`, `freshForms`, `literalForm` | De-obfuscation |
+| `policy.mjs` | 1765 | `GUARD_VERSION` (`:99`), `modeOptions`, `compile` (`linearDotStars`), `selectRules`, `reviewRules`, `isAllowed`, `allowRemainder`, `evaluateToolCall` | Evaluation, rule loading, path rules, size limits |
+| `backstops.mjs` | 2089 | `named()` groups in `DENY_BASH`, `RULE_IDS`/`ruleId` (`:353`), `WRITE_RULES`/`writeRuleExcused`/`protectedWrite` (what a command writes into git metadata, start-up files, extension settings, a guard), `credentialPrint` (`:1158`), `gitDestructive` (`:1338`), `blankGitMessages` (`:1443`), `blankDataWords` (`:1567`), `AGENT_HOMES`/`AGENT_DIR` (`:1890`), `secretNamed` | Mode-independent deny-lists; `pi-self` (`:670`) **[AGENT]** |
+| `words.mjs` | 734 | `segments`, `words`, `commandIndex`, `grepPatternIndex`, `DOTENV_TAIL`, `ENV_FILE_NAME`, `envFileWord`, `secretFileKind` (key and secrets-store names), `writtenTargets` (the paths a command writes), `sedWriteFiles` | Word-level reading of a command, wrappers, dotenv names, outputs of writers |
+| `shell.mjs` | 763 | `normalizeShell`, `decodeAnsiC`, `stripEmptyExpansions`, `assignedForm`, `expansionForms`, `cdResolvedForm`, `cdParts`, `commandWrites`, `dequote`, `expandBraces`, `shellVariants`, `dataHereDoc`, `nestedCommands`, `freshForms`, `literalForm` | De-obfuscation |
 | `destructive.mjs` | 338 | `targetKind`, `destructiveAction` | Deletes, overwrites, container prunes, destructive Git |
-| `questions.mjs` | 462 | `projectPiPath`, `writeQuestion`, `shellQuestion` (pipe-to-shell and decode-exec read through `readsProgram`) | Questions; strict's upload refusals |
+| `questions.mjs` | 479 | `projectPiPath`, `writeQuestion`, `shellQuestion` (`ask/project-pi` through `writtenTargets`, per `cd` through `cdParts`) (pipe-to-shell and decode-exec read through `readsProgram`) | Questions; strict's upload refusals |
 | `tools.mjs` | 142 | `TOOL_MODELS` (kinds `data`, `sandbox`, `agent`, `network`), `TOOL_PATTERNS` (GitHub MCP search tools), `SPAWN_TOOLS`, `TOOL_SCRATCH_DIRS`, `localPaths` | **[AGENT]** the tools of Pi and its packages |
 | `scope.mjs` | 145 | `normalizeLexical`, `allowedScope`, `inScope` | `allowed_tools` scopes |
 | `site.mjs` | 108 | `SITE`, `effectivePolicy`, `effectiveGitHardening` | `site.json`: agent home and aliases, scratch dir, floors |

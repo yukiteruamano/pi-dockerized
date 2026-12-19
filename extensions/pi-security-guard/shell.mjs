@@ -21,6 +21,8 @@
 // run as code is a question (questions.mjs). The sandbox is the boundary for
 // the rest.
 
+import { baseName, commandIndex, segments, words, writtenTargets } from "./words.mjs";
+
 /** Normalize `${IFS}`/`$IFS` and tab/newline ANSI-C escapes back to spaces. */
 export function normalizeShell(cmd) {
   return cmd
@@ -278,17 +280,10 @@ const OPERAND_NAME = /(\s|\b(?:of|--output(?:-document)?)=)(?![/~$-])([\w.][^\s;
  * the write rules: the names it reads are judged as written as well.
  */
 export function cdResolvedForm(cmd) {
-  if (!/(?:^|[\s;&|({])(?:cd|pushd)\s/.test(cmd)) return undefined;
-  let dir;
+  const parts = cdParts(cmd);
+  if (!parts) return undefined;
   let changed = false;
-  const out = cmd.split(CD_SEPARATOR).map((part) => {
-    if (CD_SEPARATOR.test(part) && part.length <= 2) return part;
-    const cd = CD_PART.exec(part);
-    if (cd) {
-      const to = cd[1] ?? cd[2] ?? cd[3];
-      dir = to === "-" ? undefined : /^[/~$]/.test(to) || dir === undefined ? to : `${dir}/${to}`;
-      return part;
-    }
+  const out = parts.map(({ text: part, dir }) => {
     if (dir === undefined) return part;
     let next = part.replace(REDIRECT_NAME, (_, op, space, name) => `${op}${space}${dir}/${name}`);
     const writer = WRITER_PART.exec(next);
@@ -297,6 +292,60 @@ export function cdResolvedForm(cmd) {
     return next;
   });
   return changed ? out.join("") : undefined;
+}
+
+/**
+ * The command split at its operators, each part with the directory a
+ * `cd`/`pushd` before it moved to (`dir`, as written), or undefined when the
+ * command has no `cd`. Joined, the parts' text is the command.
+ * @returns {{ text: string, dir: string | undefined }[] | undefined}
+ */
+export function cdParts(cmd) {
+  if (!/(?:^|[\s;&|({])(?:cd|pushd)\s/.test(cmd)) return undefined;
+  let dir;
+  return cmd.split(CD_SEPARATOR).map((part) => {
+    if (CD_SEPARATOR.test(part) && part.length <= 2) return { text: part, dir: undefined };
+    const cd = CD_PART.exec(part);
+    if (cd) {
+      const to = cd[1] ?? cd[2] ?? cd[3];
+      dir = to === "-" ? undefined : /^[/~$]/.test(to) || dir === undefined ? to : `${dir}/${to}`;
+      return { text: part, dir: undefined };
+    }
+    return { text: part, dir };
+  });
+}
+
+/**
+ * Every path a command writes (writtenTargets, words.mjs), per segment and,
+ * after a `cd`/`pushd`, resolved against that directory: `cd docs && sort -o
+ * a.txt b` writes `docs/a.txt`, `cd out && tar xf x.tar` writes `out/.`
+ * (names the archive chooses). Give it literalForm: a quoted phrase is no
+ * name.
+ * @returns {string[]}
+ */
+export function commandWrites(command) {
+  const out = [];
+  const collect = (text, dir) => {
+    for (const segment of segments(text)) {
+      const list = words(segment.text);
+      let ci = commandIndex(list);
+      // Multi-call binaries: `busybox cp` is cp.
+      if (ci >= 0 && /^(?:busybox|toybox)$/.test(baseName(list[ci])) && list[ci + 1] !== undefined) ci++;
+      for (const target of writtenTargets(list, ci)) out.push(resolveIn(target, dir));
+    }
+  };
+  collect(command, undefined);
+  for (const part of cdParts(command) ?? []) {
+    if (part.dir !== undefined) collect(part.text, part.dir);
+  }
+  return out;
+}
+
+/** A written path as seen from where the command started (`dir`: after a `cd`). */
+export function resolveIn(target, dir) {
+  if (dir === undefined || /^[/~$]/.test(target)) return target;
+  const base = dir.replace(/\/+$/, "");
+  return target === "." ? `${base}/.` : `${base}/${target}`;
 }
 
 // A parameter expansion in the middle of a word (`.e${X}nv`, `.e$Xnv`): an
