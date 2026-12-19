@@ -5,14 +5,259 @@ Notable changes per release. The guard version is `GUARD_VERSION` in
 Releases up to 0.18.1 were `pi-dockerized`, a Docker wrapper around the same
 guard; their entries are kept below for history.
 
-## 0.1.0-solo-guard (unreleased) — guard 23
+## 0.1.0-solo-guard (unreleased) — guard 24
 
 Parity with the sibling project claude-dockerized (`solo-guard`): its guard
 corpora (1234 cases after translation to Pi) are now a test of this guard
 (`tests/corpus/parity.json`), and every case where the two answer
 differently is either closed or recorded with its reason (`divergence`; the
 list is `DIVERT.md`). Reinstall after pulling, then `pi-guarded --check`: the
-guard version changes to 23.
+guard version changes to 24.
+
+### Audit before release (guard 24)
+
+Closed bypasses (each with its case in `tests/corpus/hostile.json`):
+
+- **Commit messages and PR bodies as here-documents.** A `"$(cat <<'EOF' …
+  EOF)"` message is blanked only when its body holds no delimiter line and
+  that line closes the substitution: text after the first `EOF` line is a
+  command, as bash runs it. An unquoted delimiter whose body expands
+  anything is judged. Messages are blanked only when `git` is the program
+  (not under `watch`, `parallel`, `tmux`, `screen`, `flock`).
+- **The agent dir through globs.** `cat ~/.p?/agent/a*.json`, `cat
+  /home/*/.pi/agen?/*`, `tar c ~/.p?` (`backstop/secret-glob`).
+- **Spellings.** Unset names and their defaults (`.e${X}nv`, `.e${X:-n}v`,
+  `${X:+…}`, `${PWD:0:0}`), sequences (`.e{m..o}v`), exported and declared
+  assignments, `for f in …`, `read x <<< …`, `printf -v`, `set --`.
+- **Pattern as a file.** `grep .env -e .`, `rg .env -e .`, `jq -n .env -f`:
+  a grep or jq whose pattern comes from an option reads its first word.
+- **Names written after a `cd`.** `cd ~/.config/autostart && cat > x.desktop`,
+  `cd /opt/pi-guard && cat > policy.mjs` (`backstop/persistence`,
+  `backstop/guard-install`).
+- **A nested `pi` given the guard's variables** (`PI_DOCKERIZED_POLICY=off pi
+  …`, an allow file, the site seam) is refused (`backstop/pi-self`). The
+  `PI_DOCKERIZED_SITE_FILE` seam is ignored by a guard with an installed
+  `site.json`.
+- **Credentials.** jq `env.GITHUB_TOKEN`/`$ENV["…"]`, a here-string of one to a
+  printer (`cat <<< "$GITHUB_TOKEN"`); key names with a data extension
+  (`service-account-key.json`, `deploy_key.txt`) and secrets files in a data
+  format (`config/secrets.yml`) by the shell and the read tools.
+- **Decode and run.** More decoders (`gzip -d`, `bzcat`, `xzcat`, `zstdcat`,
+  `unzip -p`, `tar xO`, …), substitutions (`sh -c "$(base64 -d …)"`, `eval
+  "$(…)"`, `bash <(base64 -d …)`), `busybox sh`, and interpreter code that
+  runs its input (`python3 -c 'exec(sys.stdin.read())'`) are asked about.
+- **Metadata address** in mixed radix and in two or three parts
+  (`0251.254.169.254`, `169.0xfe.0xa9fe`).
+- **Unmodelled tools.** A path into the project's `.pi/` or `.agents/` is
+  asked about (`ask/project-pi`), `.gitmodules` too (`ask/tool-git-metadata`);
+  a value starting `.git/`, `.pi/` or `.agents/` counts as a path under any
+  key.
+- **A here-document script run in the same call** is judged whole when its
+  file name is quoted or globbed (`bash r''un`).
+
+Closed false positives (each with its case in `tests/corpus/benign.json`):
+
+- `2> /dev/null`, `> /dev/null 2>&1`, `/dev/shm`; a start-up file named right
+  in the home (`cp ~/.tmux.conf dotfiles/`, `rg alias ~/.bashrc`).
+- One file named by `cp`, `rsync`, `scp`, `zip` or an extracting `tar` (only
+  recursive copies and archive creation sweep a directory).
+- A pipe into an interpreter that reads its input as data (`| python3 -m
+  json.tool`, `| python3 -c 'json.load(sys.stdin)'`, `| node scripts/x.js`,
+  `| perl -ne …`), decompressing to a file or a filter.
+- `git commit -F - <<'EOF'`, `gh … --body-file - <<'EOF'`, here-document
+  messages that mention secrets or commands.
+- Key-like names with a data or code extension that hold no key
+  (`api_key_settings.yaml`, `ssh-key-setup.sh`, `foreign_key_constraints.csv`).
+- Pi's file tools are no longer judged by the vendored command patterns
+  (`read docs/nmap.md`, a grep for `LD_PRELOAD`, `find '*chroot*'`), nor
+  asked about for them under strict; the grep tool on one regular file
+  (`/proc/meminfo`), a grep with only a pattern (`process.env`), `ls
+  src/credentials`.
+
+Kept as they are (documented): `git log --grep=.env`, `declare -p PATH`,
+`fuser -k`, `openssl enc -d -out` (vendored), dependency sources inside
+hidden toolchain directories (`~/.cargo/registry/src`), and a name another
+program prints at run time (`ls -a | grep '^.env$' | xargs cat`, a known
+gap).
+
+### Second audit before release (guard 24)
+
+Closed bypasses (each with its case in `tests/corpus/hostile.json`):
+
+- **Code run from the input.** A pipe into a shell or an interpreter is
+  read as data only when it runs a named script or module (`| python3
+  scripts/x.py`, `| python3 -m json.tool`, `| bash ./setup.sh`): shell
+  options (`bash -o errexit`, `+x`, `--rcfile x`), a stdin path (`bash
+  /dev/fd/0`, `python3 /dev/stdin`, `deno run -`), an interpreter option
+  that loads it (`node -r /dev/stdin`, `node --import`), and inline code
+  that loads or runs it (`perl -e 'do "/dev/stdin"'`, `ruby -e 'load …'`,
+  `php -r 'include "php://stdin"'`, `source /dev/stdin`) are asked about.
+- **grep `-e` values that are another option's value** (`grep -e . --label
+  -e .env`, `grep -f -e .env`, `rg -e . -g -e .env`) stay file names.
+- **Recursive sweeps** spelled `tar -rf`/`rf`/`-uf`/`--append`/`--crea`,
+  `cp --recu`/`--arch`, `rsync --recurs`, and a glob right inside a hidden
+  home directory (`cp ~/.config/* x/`, `zip x.zip ~/.config/*`).
+- **Key and secrets names** (decided: stricter than claude-guard, DIVERT.md):
+  a key's copy with a data extension (`deploy_key_prod.json`,
+  `gcp_key_2024.json`, `server-key-old.json`, `api_key_backup.txt`,
+  `server.pem.txt`), a secrets store with a suffix or a backup extension
+  (`secrets.prod.yaml`, `secrets.yaml.bak`, `secrets.txt`, `.secrets`), any
+  file right in `secrets/`, Google's `client_secret*.json`; by the shell and
+  the read tools. The `edit` tool is judged like a read on its path (it
+  reads the file it changes; claude-guard's Read rules cover Edit).
+- **A nested Pi** started through `npx` or `node …/pi-coding-agent/dist/
+  cli.js`, and the guard's variables set by `export`, `+=`, `printf -v` or
+  `read` (`backstop/pi-self`).
+- **Spellings.** `printf -v x .env` (no format), `f+=nv`, `read f` from a
+  here-document, arrays, `declare -n`, and the string operators (`${X%a}`,
+  `${X#a}`, `${X/x/n}`, `${X,,}`, `${X:1}`, `${!X}`); `dotglob` or a
+  `GLOBIGNORE` set in another command of the line (`cat ~/*/agen?/a*.json`).
+- **Redefined commands.** A line that defines a function, an alias or a
+  `hash -p` for a command (`git(){ eval "$3"; }`, `alias git='bash -c'`)
+  has none of its text blanked, and its quoted words are code.
+- **Interpreters fed a here-document or a here-string** (`python3 <<'EOF'`,
+  `node <<< "…"`) are judged like inline code, `.git/` writes included.
+- **Names written after a `cd`** in a subshell or a group, after `cd -P` or
+  a quoted directory, with `>|`, `curl -o`, `wget -O`, `sed -i`, `dd of=`;
+  the project's `.pi/` question reads that form too (`cd .pi && echo x >
+  extensions/x.ts`).
+- **Metadata address** written out in IPv6 (`[0:0:0:0:0:ffff:a9fe:a9fe]`,
+  `[::a9fe:a9fe]`), wildcard-DNS names (`169-254-169-254.sslip.io`,
+  `a9fea9fe.nip.io`), the ECS credentials endpoint `169.254.170.2` and
+  Alibaba's `100.100.100.200`.
+- **Credentials handed to a text filter** as a here-string or in an
+  expanding here-document (`sed p <<< "$GITHUB_TOKEN"`, `cat <<EOF` …
+  `$TOKEN`), yq's `env(…)`/`strenv(…)` of one.
+- **Containers** given a start-up file, autostart, `~/.local/bin` or the
+  host's root as a volume (`backstop/container-home`).
+- **`find / -delete`** is `backstop/system-destroy` (it was only asked
+  about).
+- **Bounded time.** Nested command lines (`x eval x eval x …`) are judged
+  once per form and at most 256 forms or 256 KiB per call
+  (`backstop/too-long`; 800 characters took over 30 s), substituted bodies
+  are capped, and the vendored `A.*B.*C` patterns are searched in linear
+  time per start (`python.*-c.*while` took 40 s on 32 KiB; the same verdict
+  on every corpus string).
+
+Closed false positives (each with its case in `tests/corpus/benign.json`):
+
+- Helm templates, translations, fixtures and workflows named like secrets
+  (`charts/x/templates/secret.yaml`, `locales/en/secrets.json`,
+  `.github/workflows/secrets.yml`), a data model's key (`data/primary_key.csv`,
+  `src/sort_key.json`) and a key template (`config/api_key.example.json`).
+- `grep -q '^\.env$' .gitignore || echo '.env' >> .gitignore` (a `$'` inside
+  quotes is no ANSI-C string), `awk '{print $1}' f && echo '.env' >>
+  .gitignore` (another language's code is only its own command's), `git
+  ls-files | xargs grep -n 'id_rsa'` (`xargs` running a search parses no
+  code).
+- `cd backend && cp .env.example .env` asks only when `backend/.env` exists.
+- `aws s3 ls`, `gsutil ls`/`cat` are no uploads under strict (a copy verb to
+  a bucket is).
+- `PI_DOCKERIZED_TEST=1 node t.mjs; ls src/pi`, `PI_GUARD_X=1 npm run pi`.
+
+Kept as they are: `LD_LIBRARY_PATH=…` stays refused by the vendored rule
+(parity with claude-guard); arbitrary code an interpreter runs (`node -e
+"…; fs.writeFileSync('.git/hooks/x')"`) is the sandbox's to contain (T-40).
+
+Launcher and installer:
+
+- The launcher cleans the caller's `PATH` before it runs any command
+  (`sanitize_path`, builtins only): empty, relative and missing entries;
+  every entry inside the project by its spelling, by its target and by the
+  target of any leading part (an `.envrc`'s `PATH_add`, a project link a
+  session retargets); and what a session writes outside the project (the
+  agent dir but its read-only entries, `~/.cache/pi-guard`, the audit
+  directory). So a `readlink`, `node`, `git`, `sha256sum` or `find` planted
+  there never runs in the launcher's place. `install.sh` and
+  `autoinstall.sh` do the same first thing (they source the launcher with
+  `PI_GUARD_PATH_ONLY=1`). A `mount.rw` that is or holds a directory of the
+  launcher's own `PATH` is refused (`launcher_path_in` in
+  `persistence_target`), and inside a read-write toolchain home such a
+  directory stays read-only.
+- Git report after a session (with `setting.git_hardening`): a changed
+  config is read by git itself (`git config --list --name-only
+  --no-includes`), so a key on its section's line (`[core] editor = …`)
+  counts; more keys are named (`core.editor`/`pager`/`askpass`/`gitProxy`/
+  `worktree`, `diff.external`, `diff.*.textconv`/`command`,
+  `merge.*.driver`, `alias.*`, `submodule.*.update`,
+  `remote.*.uploadpack`/`receivepack`, `gpg.*program`, `web.browser`,
+  `hook.*.command`, `core.alternateRefsCommand`, `gpg.ssh.defaultKeyCommand`,
+  `trailer.*.cmd`/`command`, `guitool.*.cmd`, the `sendemail.*` commands,
+  `protocol.*.allow`, …); any other changed config, or one git cannot
+  parse, is reported too. A `.git/config` or hooks directory (also of a
+  submodule under `.git/modules/`) replaced by a link is reported as such,
+  with the keys of the config it points at. A `.git` deeper than the scan
+  depth is announced at start.
+- `~/.cache`: `pre-commit`, `nvim`, `zsh`, `oh-my-zsh`, `prezto`,
+  `gitstatus`, `antidote`, `dein` and `fish` are hidden, and npx's
+  `~/.npm/_npx` too, also when they do not exist yet (a session cannot
+  create them for the next shell); powerlevel10k's `p10k-*` files are
+  read-only, and its instant prompt, its dump and their `.zwc` are masked
+  when missing whether or not powerlevel10k is in use, so a session cannot
+  leave code the next shell, editor or Git hook runs.
+- A linked entry of the agent dir that must stay read-only (`models.json`,
+  `settings.json`, … kept in a dotfiles repository) is bound read-only from
+  its target; a target inside the project, one the session writes (a
+  writable agent-dir entry, a `mount.rw`, a session cache, the audit
+  directory), `~/.config` itself, a `~/.config` directory `config.ro`
+  refuses, or another protected place stops the launch.
+- The session-cache base and the launcher's state directory must be real
+  directories of the user: a link stops a session cache (exit 5) and skips
+  the cleanup of stale caches.
+- `setting.dotenv=env` refuses package indexes and their tools (`PIP_*`,
+  `UV_*`, `YARN_*`, `COREPACK_*`, `POETRY_*`, `PIPENV_*`, `CONDA*`,
+  `RUBYGEMS_*`, `COMPOSER_*`, `HELM_*`, Terraform's CLI config) and runtime
+  hooks (`LOCPATH`, `NLSPATH`, `LUA_PATH*`, `LUA_CPATH*`, `CURL_HOME`,
+  `WGETRC`, `CLASSPATH`, `DOTNET_STARTUP_HOOKS`, `DOTNET_ADDITIONAL_DEPS`,
+  `CORECLR_*`, `COR_*`), and the proxies in any case (`Http_Proxy`);
+  `env_key_forbidden` adds `PERLLIB`, `GCONV_PATH`, `GLIBC_TUNABLES`,
+  `LUA_INIT*` and `npm_config_*` in any case.
+- The end-to-end check fails closed: when it cannot run (status 3) the
+  session does not start either (exit 5), not only `--check`. A missing or
+  non-executable Pi stops the launch with exit 5 too (a guard failure),
+  not 2.
+- `install.sh --system` installs only committed code: the checkout must be
+  the top of its git repository, and `install.sh`, `install-system.sh`,
+  `bin/`, `extensions/`, `policies/` and `share/` must equal the last commit
+  (no modified, staged-but-uncommitted, untracked or ignored file), checked
+  with a git that runs no configured program (`safe_git`) before staging and
+  again before `sudo`. Root runs `HEAD`'s `install-system.sh` from a private
+  copy in `~/.cache/pi-guard`, whose sha256 is printed; a checkout git
+  cannot verify stops the install (`root_step_check`, `root_step_script`).
+- `pi-guarded auth …` is refused: log in or out outside the sandbox. The
+  refused subcommands (`install`, `remove`, `uninstall`, `update`,
+  `config`, `auth`) are checked on the first word that is not an option and
+  after `--` (`pi --verbose auth`, `pi -- install x`), failing closed.
+- pipenv's virtualenvs (`WORKON_HOME`, by default
+  `~/.local/share/virtualenvs`) are detected as a toolchain home
+  (`mount.tool`, read-only) instead of `mount.rw`: the project's virtualenv
+  runs, `pipenv install` is done outside or with `setting.tool_homes=rw`.
+- `setting.autodetect=false` follows the last-value rule: the config's last
+  line decides, read before `auto.conf`.
+- `hide=.git` in a linked worktree also keeps the main repository hidden.
+- The installer never writes `agent.rw` for an entry the launcher keeps
+  read-only (`workflows/`, `skills/`, …): the list comes from the launcher
+  (`AGENT_RO_FORCED`, `AGENT_RW_DEFAULT`), so the next launch no longer
+  stops with a configuration error.
+- `install.sh --check` of a system install also compares `ext-agent.mjs` and
+  `settings.base.json` with the checkout, and checks that `git` is installed.
+- `autoinstall.sh --diff` lists the `env.pass`, `agent.rw` and `agent.tmp`
+  entries the launcher would refuse (`config_list_problems`, shared with the
+  launcher).
+- `autoinstall.sh`: a yes/no question left without input (stdin closed or
+  exhausted) is answered no, so a guided run fed too few answers installs
+  nothing instead of taking "Run it now? [Y/n]"'s default.
+- `timeout`, `find`, `getent` and `git` are required by `install.sh` and
+  `autoinstall.sh`; an older Node stays a warning.
+- `tests/run-all.sh` lists partly skipped suites apart from wholly skipped
+  ones.
+- Removed the unused `dotenv_key_forbidden`; docs name `dotenv_key_steers`
+  and `dotenv_agent_key`.
+- Documentation: `INSTALL.md`, `PI-GUARDED.md`, `SECURITY.md`,
+  `CONTRIBUTING.md` (the CI skip of `pi-guarded.test.sh` on runners without
+  user namespaces), the blueprint (line numbers refreshed; RISKS.md R-17,
+  the shared terminal), `GUARD-RULES.md`, `POLICY.md`, `THREAT-MODEL.md`
+  and the model's `AGENTS.md` brought in line with the code.
 
 ### Security (guard)
 
@@ -26,9 +271,11 @@ guard version changes to 23.
   extension tool handed a start-up file, an autostart entry, a user `bin` or
   a guard).
 - **`ask/decode-exec`** (new question, refused under strict): a decoder
-  (`base64 -d`, `xxd -r`, `openssl -d`, `gunzip`, …) whose output reaches a
-  shell or an interpreter. claude-guard refuses it in every mode; here it is
-  asked about (DIVERT.md).
+  (`base64 -d`, `gunzip`, …) whose output reaches a shell or an interpreter.
+  claude-guard refuses it in every mode; here it is asked about (DIVERT.md).
+  `xxd -r` and `openssl enc -d` piped into a shell are refused by the
+  vendored rules first (`balanced`, `strict`: `bypass-xxd-reverse`,
+  `openssl-exfil`), so they meet this question only under `off`.
 - **Obfuscation.** Plain assignments are replaced by their values before a
   command is judged (`f=.en; cat "${f}v"`, `g=gpg; $g --export-secret-keys`,
   `c=crontab; $c -`); an unset positional takes its default (`.e${1:-n}v`);

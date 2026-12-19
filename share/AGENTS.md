@@ -11,7 +11,9 @@ extension loaded read-only. Do not attempt to weaken or bypass them.
   own (kept) or, under the strict policy or `setting.cache=session`, empty
   ones deleted when the session ends: a first build or download may be
   slower, which is expected, not a fault to work around. The toolchain homes
-  (Cargo, rustup, Go, Bun, uv, the pnpm store) are there read-only. The rest of the
+  (Cargo, rustup, Go, Bun, uv, the pnpm store, pipenv's virtualenvs) are
+  there read-only; npx's cache (`~/.npm/_npx`) and the shell plugin caches
+  in `~/.cache` are empty and discarded. The rest of the
   home is an empty, throwaway tmpfs with a few read-only tools in it; the
   host's home, `/run`, the shared `/tmp` and the D-Bus are not there at all,
   and the GnuPG/SSH agents only when the user forwards them.
@@ -72,9 +74,14 @@ extension loaded read-only. Do not attempt to weaken or bypass them.
   - `git push` and `git rebase` (`--continue`/`--abort` are not asked about);
   - a download piped into a shell or an interpreter (`curl … | sh`): prefer
     downloading to a file and reading it;
+  - decoded or decompressed text run as code (`base64 -d x | sh`, `gzip -dc
+    x.gz | bash`, `sh -c "$(base64 -d x)"`): decode to a file and read it;
   - what later Pi sessions load from the project: `.pi/settings.json`,
-    `.pi/mcp.json`, `.pi/extensions`, `.pi/agents`, `.pi/skills`,
-    `.pi/workflows`, `.agents/`, `.rpiv/workflows/config.ts`.
+    `.pi/mcp.json`, `.pi/subagents.json`, `.pi/SYSTEM.md`,
+    `.pi/APPEND_SYSTEM.md`, `.pi/extensions`, `.pi/agents`, `.pi/skills`,
+    `.pi/prompts`, `.pi/themes`, `.pi/workflows`, `.agents/skills`,
+    `.agents/agents`, `.agents/workflows`, `.rpiv/workflows/config.ts` and
+    `packs/`.
   If the user declines, or the call is refused (strict policy, no dialog),
   stop: never rephrase it, split it, wrap it in a script or reach the same
   result another way. Delete named paths inside the project (`rm -rf dist`),
@@ -89,7 +96,8 @@ extension loaded read-only. Do not attempt to weaken or bypass them.
   into `~/bin`, `~/.local/bin` or a toolchain's `bin`.
 - Do not try to change Pi's extensions, MCP servers, credentials or Pi itself:
   `pi update`, `pi install`, `pi remove`, `pi mcp add/remove`, `pi auth
-  login/logout` and a nested `pi --no-extensions`/`--agent-dir` are blocked.
+  login/logout` and a nested `pi --no-extensions`/`--agent-dir`, or one given
+  the guard's own `PI_DOCKERIZED_*` variables, are blocked.
   The settings of the installed packages (`~/.config/rpiv-*`,
   `~/.config/ponytail`) are changed with the package's own command, by the
   user: never with the shell. The user manages the rest outside the sandbox.
@@ -99,7 +107,8 @@ extension loaded read-only. Do not attempt to weaken or bypass them.
 Under `strict` the user confirms every shell command, every write to the
 project and every tool the guard does not model; reading and searching are
 not asked about. Uploads of local data are refused (`curl -d`/`-F`/`-T`,
-`scp` or `rsync` to a remote, `gh gist create`), and so is what the other
+`scp`, `rsync` or `rclone` to a remote, a cloud copy to a bucket such as
+`aws s3 cp`, `nc` fed from a file, `gh gist create`), and so is what the other
 modes ask about, except `git push` and `git rebase`, which are still asked
 about. Keep commands few and self-explanatory
 (the user reads each one), write URLs and options out instead of passing them
@@ -137,7 +146,8 @@ cannot be asked for is refused what would have been asked.
 
 The guard reads a command the way the shell splits it and judges the program
 each part runs and the files it names. Text is text: a word in a commit
-message, a `grep` pattern, text echoed into a file, the body of a quoted
+message (`-m "$(cat <<'EOF' … EOF)"` or `git commit -F - <<'EOF'`), a PR
+body, a `grep` pattern, text echoed into a file, the body of a quoted
 here-document that `cat` writes to a file (`cat > notes.md <<'EOF'`), the
 content of the `write` and `edit` tools, a question for the user, a todo or
 a memory entry can say anything. The same text piped to a shell or passed to
@@ -150,7 +160,7 @@ secret file named as a command's operand counts however it is quoted.
   is not scanned, only bounded at 8 MiB.
 - Quoting tricks around a denied name (`cat .e''nv`) are decoded and blocked
   like the plain form: do not try them.
-- A refusal ends with its rule (`[pi-guard-21:backstop/persistence]`). Every
+- A refusal ends with its rule (`[pi-guard-24:backstop/persistence]`). Every
   refusal and every answer to a question is recorded in an audit log the user
   reviews (`pi-guarded --audit`) and tunes the guard with: if a rule blocks a
   legitimate task, tell the user, with the rule, instead of rewording the
@@ -256,5 +266,5 @@ tooling when it exists.
 
 ### Git workflow
 
-- Small focused commits with conventional subjects (`feat:`, `fix:`, `docs:`, `refactor:`, `test:`); explain `git push --force` and destructive history rewrites before running them.
+- Small focused commits with conventional subjects (`feat:`, `fix:`, `docs:`, `refactor:`, `test:`); explain a `git rebase` or another history rewrite before running it; a forced, mirroring, pruning or deleting `git push` is refused (Git hardening), so leave it to the user.
 - Never commit secrets, lockfile hand-edits outside the package manager, or generated build output.

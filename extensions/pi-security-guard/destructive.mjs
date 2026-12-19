@@ -8,9 +8,9 @@
 // Pi's confirm dialog; refused where there is no dialog), in "strict" they are
 // refused.
 //
-// Also here: installing or changing a program in a toolchain's bin directory
-// that pi-guarded mounts read-write (`go install`, `cargo install`, `bun add
-// -g`): what lands there runs outside the sandbox too.
+// Installing into a toolchain's bin directory (`go install`, `cargo install`,
+// `bun add -g`) is not listed: pi-guarded mounts those directories read-only
+// in every policy mode, so the install fails in the sandbox.
 //
 // A catalog, not a proof. Targets are judged as written (`rm -rf "$dir"` with
 // an unknown variable is not flagged), and a script the session runs can do
@@ -19,7 +19,7 @@
 import { existsSync } from "node:fs";
 import { AGENT_HOME, gitDestructive, isDotenv } from "./backstops.mjs";
 import { normalizeLexical } from "./scope.mjs";
-import { dequote, literalForm, nestedCommands } from "./shell.mjs";
+import { dequote, freshForms, literalForm, nestedCommands, newNest } from "./shell.mjs";
 import { SITE } from "./site.mjs";
 import { baseName, commandIndex, commandName, dotenvOverwrite, gitSubcommand, segments, words } from "./words.mjs";
 
@@ -182,8 +182,11 @@ function chmodVerdict(list, ci, ctx) {
 function dotenvVerdict(segment, ctx) {
   const word = dotenvOverwrite(segment, isDotenv);
   if (!word || /[$`*?[]/.test(word)) return undefined;
-  if (ctx.cwd && ctx.where === "project" && !word.startsWith("~")) {
-    const path = word.startsWith("/") ? word : `${ctx.cwd}/${word}`;
+  // In the project, or in a directory of it a `cd` entered (`cd backend &&
+  // cp .env.example .env`): only a file that is there is overwritten.
+  const base = ctx.where === "project" ? ctx.cwd : ctx.where === "inside" ? ctx.dir : undefined;
+  if (base && !word.startsWith("~")) {
+    const path = word.startsWith("/") ? word : `${base}/${word}`;
     if (!ctx.exists(normalizeLexical(path))) return undefined;
   }
   return found("dotenv-overwrite", `this overwrites the existing ${word}`);
@@ -227,13 +230,20 @@ function cdTarget(list, ci, cwd, where) {
   return path.startsWith("/x/") ? "inside" : "elsewhere";
 }
 
+// The directory a `cd` enters, when the text says which.
+function cdDirectory(to, from) {
+  if (to === undefined || /^[~$-]/.test(to)) return undefined;
+  if (to.startsWith("/")) return normalizeLexical(to);
+  return from ? normalizeLexical(`${from}/${to}`) : undefined;
+}
+
 const MAX_DEPTH = 3;
 
 /** The destructive action of one command line, or undefined. */
-function commandVerdict(command, ctx, depth = 0) {
+function commandVerdict(command, ctx, depth = 0, nest = newNest()) {
   if (depth < MAX_DEPTH) {
-    for (const payload of nestedCommands(command)) {
-      const hit = commandVerdict(payload, ctx, depth + 1);
+    for (const payload of freshForms(nestedCommands(command), depth + 1, nest) ?? []) {
+      const hit = commandVerdict(payload, ctx, depth + 1, nest);
       if (hit) return hit;
     }
   }
@@ -255,6 +265,7 @@ function commandVerdict(command, ctx, depth = 0) {
     const name = baseName(list[ci]);
     if (name === "cd" || name === "pushd") {
       if (state.where !== "elsewhere") state.where = cdTarget(list, ci, ctx.cwd, state.where);
+      state.dir = cdDirectory(list[ci + 1], state.dir ?? ctx.cwd);
       continue;
     }
     if (INTERPRETERS.test(name)) interpreter = true;

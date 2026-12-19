@@ -66,7 +66,8 @@
 //                              session-created one is never read.
 // Output:
 //   the audit log (audit.mjs) — one JSON line per refusal and per question
-//                              with its answer, one per guard warning.
+//                              with its answer (not an approved strict
+//                              blanket question), one per guard warning.
 //                              PI_DOCKERIZED_AUDIT_FILE names it; an installed
 //                              guard defaults to
 //                              ~/.local/state/pi-guard/audit.jsonl. Read it

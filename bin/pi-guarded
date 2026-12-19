@@ -26,6 +26,7 @@ set -e # Exit on first error
 #                                  e.g. --shell -c 'findmnt -R /')
 #   pi-guarded --dry-run [ARGS]    print the bwrap command instead of running it
 #   pi-guarded --policy MODE ...   strict | balanced | off (or none) for this run
+#   pi-guarded --help-guarded      this text (--help goes to Pi)
 #
 # Fail closed: a modified guard, a failed self-test or settings that loosen
 # the sandbox stop the launch (exit 5).
@@ -38,8 +39,10 @@ set -e # Exit on first error
 #                            on any command line
 #   read-only Git metadata -> .git/.gitmodules (nested too) as read-only binds
 #   no privileges         -> bubblewrap (always no_new_privs, caps dropped)
-#   private filesystem    -> tmpfs over the host home, the toolbox home,
-#                            /run/host, /run/user, /run/dbus and /tmp
+#   private filesystem    -> tmpfs over the host home, the toolbox home, all
+#                            of /run (the toolbox markers and the /etc links
+#                            into it bound back), /tmp, /var/mnt, the journal
+#                            and core dumps
 #   one home              -> $HOME as the launcher was started with: the
 #                            session's passwd entry names it too, so nothing
 #                            is written to (or read from) the host home
@@ -50,6 +53,114 @@ E_CONFIG=2
 E_GUARD=5
 
 AGENT_DIR="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"
+# Agent-dir entries the session always writes (seeded when missing).
+AGENT_RW_DEFAULT=(sessions auth.json mcp-auth.json mcp.log models-store.json)
+# Never writable, whatever the config says.
+AGENT_RO_FORCED=(settings.json npm git extensions AGENTS.md mcp.json trust.json models.json bin install skills prompts themes agents workflows)
+
+# $1 (absolute) with `.`, `..` and repeated slashes resolved as text, no link
+# followed. Builtins only.
+lexical_path() {
+    local part out=""
+    local -a parts=()
+    IFS=/ read -r -a parts <<<"$1"
+    for part in "${parts[@]}"; do
+        case "$part" in
+        "" | .) ;;
+        ..) out="${out%/*}" ;;
+        *) out="$out/$part" ;;
+        esac
+    done
+    printf '%s' "${out:-/}"
+}
+# $1 resolved (every link followed), or nothing when it does not exist.
+# Builtins only.
+physical_path() { (cd -P -- "$1" 2>/dev/null && pwd -P) || true; }
+# True when $1 is $2 or lies inside it (plain text; $2 empty: never).
+path_in() { [ -n "$2" ] && { [ "$1" = "$2" ] || [ "$2" = / ] || [[ "$1" == "$2/"* ]]; }; }
+
+# The PATH the launcher's own commands (readlink, node, git, sha256sum, find,
+# sort, …) are looked up in, before, during and after the session: the
+# caller's, without
+#   - empty or relative elements (the current directory, i.e. the project);
+#   - a directory of the project (an .envrc's PATH_add), judged by its
+#     spelling (`.` and `..` resolved as text: a link of the project the
+#     session can retarget), by where it resolves to, and by where each of
+#     its leading parts resolves to (a link outside that points in);
+#   - what a session writes outside the project: the agent dir (but its
+#     read-only entries, bin/ and npm/ among them), the launcher's state in
+#     ~/.cache/pi-guard (session caches) and the audit log's directory.
+# A read-write mount that holds one of the directories left is refused
+# (persistence_target), and one inside a toolchain home stays read-only
+# there (add_home_mounts). Builtins only: nothing is looked up before this
+# runs. A project that is / , the home or one of its ancestors is refused
+# later; only its PATH's relative elements go, so the refusal can still be
+# printed. The session's PATH is setting.path, never this one.
+sanitize_path() {
+    local project logical home el real spelled prefix part agent entry drop out=""
+    local -a parts=() comps=() session_dirs=()
+    project=$(physical_path .)
+    logical=""
+    [[ "${PWD:-}" == /* ]] && logical=$(lexical_path "$PWD")
+    home=$(physical_path "${HOME:-/}")
+    if [ -z "$project" ] || [ "$project" = / ] || [ "$project" = "$home" ] ||
+        [[ "$home/" == "$project/"* ]]; then
+        project="" logical=""
+    fi
+    if [[ "${HOME:-}" == /* ]]; then
+        agent=$(physical_path "$AGENT_DIR")
+        [ -n "$agent" ] || [[ "$AGENT_DIR" != /* ]] || agent=$(lexical_path "$AGENT_DIR")
+        session_dirs+=("$agent" "$(lexical_path "$HOME/.cache/pi-guard")" "$(lexical_path "$HOME/.local/state/pi-guard")")
+        [ -n "$home" ] && session_dirs+=("$home/.cache/pi-guard" "$home/.local/state/pi-guard")
+    fi
+    IFS=: read -r -a parts <<<"$PATH"
+    for el in "${parts[@]}"; do
+        [[ "$el" == /* ]] || continue
+        real=$(physical_path "$el")
+        [ -n "$real" ] || continue
+        spelled=$(lexical_path "$el")
+        drop=false
+        for part in "$spelled" "$real"; do
+            path_in "$part" "$project" || path_in "$part" "$logical" && drop=true
+        done
+        if [ "$drop" = false ] && [ -n "$project" ]; then
+            prefix=""
+            IFS=/ read -r -a comps <<<"$spelled"
+            for part in "${comps[@]}"; do
+                [ -n "$part" ] || continue
+                prefix="$prefix/$part"
+                part=$(physical_path "$prefix")
+                path_in "$part" "$project" && drop=true && break
+            done
+        fi
+        for part in "${session_dirs[@]}"; do
+            path_in "$spelled" "$part" || path_in "$real" "$part" || continue
+            # The agent dir's read-only entries (its bin/, npm/) stay.
+            if [ "$part" = "$agent" ]; then
+                for entry in "${AGENT_RO_FORCED[@]}"; do
+                    path_in "$spelled" "$agent/$entry" || path_in "$real" "$agent/$entry" && continue 2
+                done
+            fi
+            drop=true
+        done
+        [ "$drop" = true ] && continue
+        out="${out:+$out:}$el"
+    done
+    PATH="${out:-/usr/bin:/bin}"
+    export PATH
+    hash -r
+}
+# Executed: clean the PATH before the first external command below.
+# install.sh and autoinstall.sh source this file with PI_GUARD_PATH_ONLY=1
+# first thing, for the same clean PATH, and nothing else runs; any other
+# source (their helpers, the tests) defines everything and runs nothing.
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+    sanitize_path
+elif [ "${PI_GUARD_PATH_ONLY:-}" = 1 ]; then
+    sanitize_path
+    return 0
+fi
+
 GUARD_DIR="$AGENT_DIR/extensions/pi-security-guard"
 DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/pi-guard"
 SYSTEM_DIR=/opt/pi-guard
@@ -83,8 +194,7 @@ CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/pi-guard"
 CONFIG_FILE="$CONFIG_DIR/config"
 SCRATCH_DIR=/tmp/pi
 
-# Agent-dir entries the session always writes (seeded when missing).
-AGENT_RW_DEFAULT=(sessions auth.json mcp-auth.json mcp.log models-store.json)
+# (AGENT_RW_DEFAULT and AGENT_RO_FORCED are defined above sanitize_path.)
 # agent.rw names that are directories: made when missing, so the session
 # writes to the agent dir and not to a tmpfs that vanishes with it (pi-memory's
 # memory/, the user-scope memory of pi-subagents).
@@ -92,8 +202,6 @@ AGENT_RW_DIRS=(sessions memory agent-memory powerline-footer vibes)
 # Settings files a package rewrites in place (plain preferences): seeded as
 # an empty object when listed in agent.rw, so there is a file to bind.
 AGENT_RW_FILES=(subagents.json)
-# Never writable, whatever the config says.
-AGENT_RO_FORCED=(settings.json npm git extensions AGENTS.md mcp.json trust.json models.json bin install skills prompts themes agents workflows)
 # Git metadata scan limits.
 GIT_SCAN_DEPTH=4
 GIT_MOUNT_MAX=64
@@ -221,6 +329,9 @@ persistence_fixed() {
 # that may be read-write and hold a PATH directory: the whole home is
 # read-only unless setting.tool_homes=rw, and then its program directories
 # and start-up files still are (add_home_mounts).
+# The launcher's own PATH (sanitize_path) counts too: it runs git, find and
+# sort after the session, so no directory of it may be one a session writes
+# (a mount that is or holds one; a file mount right inside one).
 persistence_target() {
     local src="$1" p
     persistence_fixed "$src" && return 0
@@ -231,6 +342,20 @@ persistence_target() {
         [ -n "$part" ] || continue
         p=$(canonical "$(expand_tilde "$part")")
         within "$src" "$p" || within "$p" "$src" && return 0
+    done
+    launcher_path_in "$src"
+}
+# True when $1 (canonical) is, holds, or (a file) sits right inside a
+# directory of the launcher's own PATH.
+launcher_path_in() {
+    local src="$1" part p
+    local -a parts=()
+    IFS=: read -r -a parts <<<"$PATH"
+    for part in "${parts[@]}"; do
+        [[ "$part" == /* ]] || continue
+        p=$(canonical "$part")
+        within "$p" "$src" && return 0
+        [ ! -d "$src" ] && [ "${src%/*}" = "$p" ] && return 0
     done
     return 1
 }
@@ -418,14 +543,32 @@ DEFAULT_RW_COUNT=${#MOUNT_RW[@]}
 # files, other agents' state (claude-guard's e2e stamp and git marks: a
 # session that rewrote them would skip the sibling guard's checks), and caches
 # a desktop program loads code or private data from (Emacs' native-compiled
-# lisp, browser caches, thumbnails).
+# lisp, browser caches, thumbnails), and code a shell, an editor or a Git hook
+# outside the sandbox runs later (pre-commit's hook environments, Neovim's
+# byte-compiled Lua, zsh completion dumps and frameworks' and plugin
+# managers' caches, gitstatus' daemon, fish's generated completions). Hidden
+# whether or not they exist yet: one that does not becomes an empty
+# directory the session cannot keep anything in (bubblewrap makes its mount
+# point in the toolbox's ~/.cache, where it stays, empty).
 CACHE_HIDDEN=(pi-guard claude-guard claude claude-cli-nodejs emacs mozilla chromium google-chrome
-    BraveSoftware microsoft-edge vivaldi thumbnails)
+    BraveSoftware microsoft-edge vivaldi thumbnails pre-commit nvim zsh oh-my-zsh prezto gitstatus
+    antidote dein fish)
+# Entries of ~/.npm hidden the same way: npx's cache of the packages it runs
+# (a planted one would run the next time the user's shell calls npx).
+NPM_HIDDEN=(_npx)
+# Files of ~/.cache an interactive shell sources at start-up (powerlevel10k's
+# instant prompt and dump, and the .zwc zsh prefers when it is newer): every
+# one that exists is read-only; this user's four are never the session's to
+# create either, whether or not powerlevel10k is in use (an empty read-only
+# file stands in for a missing one, and stays behind empty: zsh and
+# powerlevel10k take an empty one as none).
+CACHE_STARTUP_GLOB='p10k-*'
 # Toolchain homes (mount.tool; install.sh detects cargo's, go's and bun's):
-# read-write, downloads and build caches included. Their bin/ and any other
+# read-only by default in every policy mode; setting.tool_homes=rw opens
+# them (downloads and build caches included). Their bin/ and any other
 # directory of theirs on PATH hold programs that run outside the sandbox too:
-# read-only in every policy mode (TOOL_BINS), so a session can run them but
-# never replace or add one. Installing a tool is done outside the session.
+# read-only either way (TOOL_BINS), so a session can run them but never
+# replace or add one. Installing a tool is done outside the session.
 TOOL_HOMES=()
 TOOL_BINS=()
 # Files of a toolchain home that hold a registry token.
@@ -433,9 +576,9 @@ TOOL_SECRETS=(credentials credentials.toml)
 # Files of a toolchain home that run or configure programs outside the
 # sandbox: what a shell sources at start-up (`. ~/.cargo/env`, nvm.sh) and the
 # tool's own configuration (cargo's config.toml names wrappers and runners).
-# Read-only when they exist. The rest of the home stays the session's to
-# write: toolchains and packages it installs there run outside too, which is
-# what handing a toolchain home to a session means.
+# Read-only when they exist, also with setting.tool_homes=rw. The rest of a
+# home opened that way is the session's to write: toolchains and packages it
+# installs there run outside too, which is what opening it means.
 TOOL_STARTUP=(env env.fish env.nu env.sh env.ps1 nvm.sh nvm-exec bash_completion asdf.sh asdf.fish
     config config.toml)
 # Every home mount, canonical source -> ro|rw|hide|empty|mask (add_home_mounts).
@@ -575,7 +718,7 @@ load_config_file() {
         setting.allowed_tools) ALLOWED_TOOLS="$value" ;;
         setting.git_readonly) GIT_READONLY=$(bool_setting "$where" "$key" "$value") ;;
         setting.git_hardening) GIT_HARDENING=$(bool_setting "$where" "$key" "$value") ;;
-        setting.autodetect) bool_setting "$where" "$key" "$value" >/dev/null ;;
+        setting.autodetect) AUTODETECT=$(bool_setting "$where" "$key" "$value") ;;
         setting.ssh_agent) SSH_AGENT=$(bool_setting "$where" "$key" "$value") ;;
         setting.gpg_agent) GPG_AGENT=$(bool_setting "$where" "$key" "$value") ;;
         setting.network)
@@ -678,14 +821,24 @@ setting_defaults() {
     printf 'setting.path=%s\n' "$SANDBOX_PATH"
 }
 
+# setting.autodetect is the config's own (its last line, like every single
+# setting), read before auto.conf is: a first pass over config in a subshell
+# (a config error stops the launch there, with its message).
 load_config() {
-    if [ -f "$CONFIG_FILE" ] && grep -qE '^[[:space:]]*setting\.autodetect[[:space:]]*=[[:space:]]*false[[:space:]]*$' "$CONFIG_FILE"; then
+    local auto
+    auto=$(
+        AUTODETECT=true
+        load_config_file "$CONFIG_FILE" >/dev/null
+        printf '%s' "$AUTODETECT"
+    )
+    if [ "$auto" = false ]; then
         AUTODETECT=false
     else
         AUTODETECT=true
         load_config_file "$AUTO_FILE"
     fi
     load_config_file "$CONFIG_FILE"
+    AUTODETECT="$auto"
 }
 
 # Keys that steer the runtime, the guard, git or the sandbox are never taken
@@ -694,7 +847,8 @@ env_key_forbidden() {
     case "$1" in
     LD_* | NODE_OPTIONS | NODE_PATH | NODE_REPL_EXTERNAL_MODULE | BUN_* | BASH_ENV | ENV | \
         PROMPT_COMMAND | PATH | HOME | USER | LOGNAME | SHELL | \
-        PYTHONPATH | PYTHONSTARTUP | PERL5OPT | PERL5LIB | RUBYOPT | \
+        PYTHONPATH | PYTHONSTARTUP | PERL5OPT | PERL5LIB | PERLLIB | RUBYOPT | \
+        GCONV_PATH | GLIBC_TUNABLES | LUA_INIT* | \
         PI_CODING_AGENT_DIR | PI_CODING_AGENT_SESSION_DIR | PI_PACKAGE_DIR | PI_DOCKERIZED_* | \
         PI_GUARD* | PI_TELEMETRY | PI_SELF_UPDATE_COMMAND | JITI_* | \
         npm_config_* | NPM_CONFIG_* | GIT_CONFIG* | GIT_SSH | GIT_SSH_COMMAND | GIT_ASKPASS | SSH_ASKPASS | \
@@ -707,17 +861,23 @@ env_key_forbidden() {
         return 0
         ;;
     esac
+    # npm takes its npm_config_* variables in any case (Npm_Config_Script_Shell).
+    case "${1^^}" in NPM_CONFIG_*) return 0 ;; esac
     return 1
 }
 
 # The project's .env is the repository's file, not yours: on top of the names
 # above, it never sets what points the agent, its tools or their traffic
 # somewhere else (provider endpoints, proxies, certificate stores, config and
-# toolchain homes, editors and pagers). What the code under test needs under
-# such a name goes in the env file or env.pass, which you write.
-dotenv_key_forbidden() { dotenv_key_steers "$1" || dotenv_agent_key "$1"; }
+# toolchain homes, package indexes, editors and pagers). What the code under
+# test needs under such a name goes in the env file or env.pass, which you
+# write. check_env_config runs this and dotenv_agent_key (provider keys)
+# separately, to name each kind in its own message.
 dotenv_key_steers() {
     env_key_forbidden "$1" && return 0
+    # Read in any case: proxies (Python's urllib lower-cases every name, so
+    # Http_Proxy counts) and what env_key_forbidden lower-cases itself.
+    case "${1^^}" in *_PROXY) return 0 ;; esac
     case "$1" in
     NODE_ENV | PYTHONUNBUFFERED | PYTHONDONTWRITEBYTECODE | PYTHONHASHSEED | PYTHONIOENCODING | PYTHONUTF8)
         return 1
@@ -728,7 +888,11 @@ dotenv_key_steers() {
         RUBYLIB | GEM_* | BUNDLE_* | CARGO_* | RUSTC* | RUSTFLAGS | RUSTUP_* | \
         GOFLAGS | GOPROXY | GOPATH | GOBIN | GOROOT | GOENV | GOPRIVATE | GOINSECURE | GONOSUMDB | GOSUMDB | \
         DOCKER_* | CONTAINER_* | KUBECONFIG | CLOUDSDK_CONFIG | GOOGLE_APPLICATION_CREDENTIALS | \
-        AWS_CONFIG_FILE | AWS_SHARED_CREDENTIALS_FILE | AWS_ENDPOINT_URL* | AWS_EC2_METADATA_* | GCE_METADATA_*)
+        AWS_CONFIG_FILE | AWS_SHARED_CREDENTIALS_FILE | AWS_ENDPOINT_URL* | AWS_EC2_METADATA_* | GCE_METADATA_* | \
+        PIP_* | UV_* | YARN_* | COREPACK_* | POETRY_* | PIPENV_* | CONDA* | \
+        LOCPATH | NLSPATH | LUA_PATH* | LUA_CPATH* | CURL_HOME | WGETRC | CLASSPATH | \
+        DOTNET_STARTUP_HOOKS | DOTNET_ADDITIONAL_DEPS | DOTNET_SHARED_STORE | CORECLR_* | COR_* | \
+        RUBYGEMS_* | COMPOSER_* | HELM_* | TF_CLI_CONFIG_FILE | TERRAFORM_CONFIG)
         return 0
         ;;
     # Where a model provider's client sends the conversation and your key.
@@ -778,6 +942,39 @@ dotenv_agent_key() {
     return 1
 }
 
+# What the launcher refuses in the config's lists, one message per line
+# (nothing: all accepted): `env` the env.pass names, `agent` the agent.rw and
+# agent.tmp entries. check_env_config and build_bwrap_args stop at the first;
+# autoinstall.sh --diff lists every one.
+config_list_problems() {
+    local name forced ok
+    if [ "$1" = env ]; then
+        for name in "${ENV_PASS[@]}"; do
+            if ! [[ "$name" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+                printf "env.pass '%s' is not a variable name\n" "$name"
+            elif env_key_forbidden "$name"; then
+                printf "env.pass '%s' controls the sandbox or the runtime\n" "$name"
+            fi
+        done
+        return 0
+    fi
+    for name in "${AGENT_RW_DEFAULT[@]}" "${AGENT_RW[@]}"; do
+        if [[ "$name" == */* || "$name" == .* || -z "$name" ]]; then
+            printf "agent.rw '%s': give one entry name of the agent dir\n" "$name"
+            continue
+        fi
+        for forced in "${AGENT_RO_FORCED[@]}"; do
+            [ "$name" = "$forced" ] && printf "agent.rw '%s' must stay read-only\n" "$name"
+        done
+    done
+    for name in "${AGENT_TMP[@]}"; do
+        ok=false
+        for forced in "${AGENT_TMP_ALLOWED[@]}"; do [ "$name" = "$forced" ] && ok=true; done
+        [ "$ok" = true ] || printf "agent.tmp '%s': only %s (data, not code)\n" "$name" "${AGENT_TMP_ALLOWED[*]}"
+    done
+    return 0
+}
+
 # The env.pass names and the env file, checked before anything runs (so
 # --check reports them). Fills ENV_FILE_NAMES/ENV_FILE_VALUES.
 ENV_FILE_NAMES=()
@@ -788,10 +985,9 @@ check_env_config() {
     ENV_FILE_NAMES=()
     ENV_FILE_VALUES=()
     DOTENV_ENV_COUNT=0
-    for name in "${ENV_PASS[@]}"; do
-        [[ "$name" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || die "$E_CONFIG" "env.pass '$name' is not a variable name"
-        env_key_forbidden "$name" && die "$E_CONFIG" "env.pass '$name' controls the sandbox or the runtime"
-    done
+    local problems
+    problems=$(config_list_problems env)
+    [ -z "$problems" ] || die "$E_CONFIG" "${problems%%$'\n'*}"
     # setting.dotenv=env: the project's own .env first, so the env file
     # (yours) wins. It is the repository's file: a line that is no plain
     # KEY=VALUE, or a name that controls the sandbox or the runtime, is left
@@ -898,11 +1094,38 @@ parse_args() {
             ;;
         esac
     done
-    case "${PI_ARGS[0]:-}" in
-    install | remove | uninstall | update | config)
-        die "$E_CONFIG" "'pi ${PI_ARGS[0]}' changes Pi itself; run it outside the sandbox (plain 'pi'), then 'pi-guarded --check'"
-        ;;
-    esac
+    # Pi's subcommands that change Pi itself or its logins. Pi reads them
+    # from its first argument; which other spellings its parser takes is not
+    # pinned here (its source is not part of this repository), so this fails
+    # closed: the first word that is no option, and the word right after
+    # `--`, are checked too (`pi --verbose auth`, `pi -- install x`). An
+    # option's value spelled like a subcommand (`--model update`) is refused
+    # along with them.
+    local word i first=""
+    local -a words=()
+    for ((i = 0; i < ${#PI_ARGS[@]}; i++)); do
+        arg="${PI_ARGS[$i]}"
+        if [ "$arg" = -- ]; then
+            words+=("${PI_ARGS[$((i + 1))]:-}")
+            break
+        fi
+        [[ "$arg" == -* ]] || [ -n "$first" ] || {
+            first=1
+            words+=("$arg")
+        }
+    done
+    for word in "${words[@]}"; do
+        case "$word" in
+        install | remove | uninstall | update | config)
+            die "$E_CONFIG" "'pi $word' changes Pi itself; run it outside the sandbox (plain 'pi'), then 'pi-guarded --check'"
+            ;;
+        auth)
+            # Logins write the credentials every later session uses: outside
+            # the sandbox, by the user (like claude-guarded's /login rule).
+            die "$E_CONFIG" "'pi auth' logs in or out; run it outside the sandbox (plain 'pi auth ...'), then 'pi-guarded'"
+            ;;
+        esac
+    done
 }
 
 # --- preflight (fail closed) ---------------------------------------------------
@@ -939,9 +1162,10 @@ lock_check() {
 node_clean() { env -u NODE_OPTIONS -u NODE_PATH -u NODE_REPL_EXTERNAL_MODULE node "$@"; }
 
 preflight() {
-    # Absolute paths, looked up once, in the PATH the launcher was started
-    # with: the launcher must never run a bwrap or timeout found in the
-    # project, nor one a later step could point somewhere else.
+    # Absolute paths, looked up once, in the PATH sanitize_path left (no
+    # empty, relative or in-project element): the launcher never runs a bwrap
+    # or timeout found in the project, nor one a later step could point
+    # somewhere else.
     BWRAP_BIN=$(command -v bwrap 2>/dev/null) || BWRAP_BIN=""
     [[ "$BWRAP_BIN" == /* ]] || die "$E_GUARD" "bubblewrap (bwrap) not found"
     TIMEOUT_BIN=$(command -v timeout 2>/dev/null) || TIMEOUT_BIN=""
@@ -1438,6 +1662,14 @@ add_git_readonly() {
         fi
     done < <(find "$PROJECT" -maxdepth "$GIT_SCAN_DEPTH" -name node_modules -prune -o \
         -name .git -prune -print0 -o -name .gitmodules -print0 2>/dev/null)
+    # Deeper repositories are not bound: say so now, not only in the report
+    # after the session (which looks a few levels further).
+    local deep
+    deep=$(find "$PROJECT" -maxdepth $((GIT_SCAN_DEPTH + 4)) -name node_modules -prune -o \
+        -name .git -prune -printf '%d %P\n' 2>/dev/null |
+        awk -v d="$GIT_SCAN_DEPTH" '$1 > d { print substr($0, index($0, " ") + 1); exit }') || deep=""
+    [ -z "$deep" ] ||
+        warn "git metadata deeper than $GIT_SCAN_DEPTH levels stays writable ($deep, maybe more; changes are reported at exit)"
     [ "${#sources[@]}" -gt 0 ] || return 0
     # The project's own metadata first and outside the cap: file names that
     # sort before ".git" (a cloned repo with 64 `!N/.gitmodules`) must not
@@ -1486,8 +1718,13 @@ add_git_readonly() {
 # A linked worktree's main repository (outside the project): read-only, and
 # only when its pointers have the shape git creates (detect_git_worktree).
 add_worktree_common() {
-    local line gitdir common back
+    local line gitdir common back p
     [ -f "$PROJECT/.git" ] && [ ! -L "$PROJECT/.git" ] || return 0
+    # hide=.git masks the gitfile: the main repository stays hidden too, or
+    # its whole history would come back through this bind.
+    for p in "${HIDE[@]}"; do
+        [ "$(canonical "$(expand_tilde "$p")")" = "$PROJECT/.git" ] && return 0
+    done
     IFS= read -r line 2>/dev/null <"$PROJECT/.git" || return 0
     [[ "$line" == "gitdir: "* ]] || return 0
     gitdir="${line#gitdir: }"
@@ -1544,9 +1781,17 @@ remove_session_dir() {
 # when that process no longer exists; one from another pid namespace (a
 # container sharing this home) cannot be checked, so only after a day; one
 # without an owner after a minute (being made right now, it has none yet).
+# A directory of the launcher's own (the state dir, the session-cache base):
+# a real directory owned by this user, never a link someone planted there
+# (cleaning would otherwise follow it into the home).
+own_dir() { [ -d "$1" ] && [ ! -L "$1" ] && [ -O "$1" ]; }
 clean_stale_session_caches() {
     local d owner pid start ns now_ns
-    [ -d "$SESSION_CACHE_BASE" ] || return 0
+    [ -e "$SESSION_CACHE_BASE" ] || [ -L "$SESSION_CACHE_BASE" ] || return 0
+    if ! own_dir "$STATE_DIR" || ! own_dir "$SESSION_CACHE_BASE"; then
+        warn "$SESSION_CACHE_BASE is a link or not a directory of yours: stale session caches are left alone"
+        return 0
+    fi
     now_ns=$(readlink /proc/self/ns/pid 2>/dev/null) || now_ns=""
     for d in "$SESSION_CACHE_BASE"/*; do
         [ -d "$d" ] && [ ! -L "$d" ] && [ "$d" != "$SESSION_CACHE" ] || continue
@@ -1577,8 +1822,9 @@ prepare_session_cache() {
         return 0
     fi
     { [ -d "$SESSION_CACHE_BASE" ] || mkdir -p "$SESSION_CACHE_BASE" 2>/dev/null; } &&
+        own_dir "$STATE_DIR" && own_dir "$SESSION_CACHE_BASE" &&
         chmod 700 "$SESSION_CACHE_BASE" && d=$(mktemp -d "$SESSION_CACHE_BASE/XXXXXXXXXX" 2>/dev/null) ||
-        die "$E_GUARD" "cannot make the session cache in $SESSION_CACHE_BASE"
+        die "$E_GUARD" "cannot make the session cache in $SESSION_CACHE_BASE (it must be a directory of yours, not a link)"
     SESSION_CACHE="$d"
     trap launcher_exit EXIT
     printf '%s %s\n' "$(process_id $$)" "$(readlink /proc/self/ns/pid 2>/dev/null)" >"$d/owner"
@@ -1604,7 +1850,7 @@ launcher_exit() {
 }
 
 add_home_mounts() {
-    local src i p part bin mode name
+    local src i p f part bin mode name
     local -a parts=() path_dirs=() bins=()
     MOUNT_MODE=()
     TOOL_BINS=()
@@ -1614,6 +1860,12 @@ add_home_mounts() {
     IFS=: read -r -a parts <<<"$SANDBOX_PATH"
     for part in "${parts[@]}"; do
         [ -n "$part" ] && path_dirs+=("$(canonical "$(expand_tilde "$part")")")
+    done
+    # The launcher's own PATH too: what it runs after the session must not
+    # be something the session wrote into a toolchain home it opened.
+    IFS=: read -r -a parts <<<"$PATH"
+    for part in "${parts[@]}"; do
+        [[ "$part" == /* ]] && path_dirs+=("$(canonical "$part")")
     done
 
     # Read-only unless the user says otherwise (TOOL_HOMES_MODE): a session
@@ -1731,7 +1983,6 @@ add_home_mounts() {
     # Hidden inside a mount: the entries of ~/.cache that stay out, and every
     # `hide` the mounts above would otherwise bring back.
     local -a hides=("${HIDE[@]}")
-    for p in "${CACHE_HIDDEN[@]}"; do hides+=("$HOME_REAL/.cache/$p"); done
     # The session's passwd copy and the ssh config copies live there too.
     for p in "$HOME_REAL"/.cache/keyring-*; do [ -d "$p" ] && hides+=("$p"); done
     for p in "${hides[@]}"; do
@@ -1739,6 +1990,43 @@ add_home_mounts() {
         # (In a session cache there is nothing of the toolbox's to hide.)
         [ -d "$p" ] && mode=$(mounted_mode "$p") && [ "$mode" != session ] && MOUNT_MODE[$p]=hide
     done
+    # CACHE_HIDDEN and NPM_HIDDEN: also when missing, inside a read-write
+    # ~/.cache or ~/.npm of the toolbox's (a missing one gets its mount point
+    # made there; a read-only one has no place for it and keeps nothing).
+    local base user
+    for p in "${CACHE_HIDDEN[@]/#/.cache/}" "${NPM_HIDDEN[@]/#/.npm/}"; do
+        base=$(canonical "$HOME_REAL/${p%%/*}")
+        p="$base/${p#*/}"
+        mode=$(mounted_mode "$p") || continue
+        [ "$mode" != session ] && [ "$mode" != hide ] && [ "$mode" != empty ] || continue
+        if [ -d "$p" ] && [ ! -L "$p" ]; then
+            MOUNT_MODE[$p]=hide
+        elif [ -L "$p" ] || [ -e "$p" ]; then
+            # A file or a link where a directory belongs: an empty file
+            # stands over it (a link is replaced by what it names).
+            [ -f "$p" ] && [ ! -L "$p" ] && MOUNT_MODE[$p]=mask
+            [ -L "$p" ] && [ "$mode" = rw ] && warn "$p is a link: it is not hidden in the sandbox (remove it)"
+        elif [ "$mode" = rw ]; then
+            MOUNT_MODE[$p]=hide
+        fi
+    done
+    # Shell start-up files kept in ~/.cache (CACHE_STARTUP_GLOB): read-only
+    # where they exist, this user's powerlevel10k files masked where not.
+    base=$(canonical "$HOME_REAL/.cache")
+    if mode=$(mounted_mode "$base/x") && [ "$mode" = rw ]; then
+        for p in "$base"/$CACHE_STARTUP_GLOB; do
+            [ -f "$p" ] && [ ! -L "$p" ] || continue
+            mode=$(mounted_mode "$p") && [ "$mode" = rw ] || continue
+            MOUNT_MODE[$p]=ro
+        done
+        user=$(id -un)
+        for p in "$base/p10k-instant-prompt-$user.zsh" "$base/p10k-dump-$user.zsh"; do
+            for f in "$p" "$p.zwc"; do
+                [ -e "$f" ] || [ -L "$f" ] && continue
+                mode=$(mounted_mode "$f") && [ "$mode" = rw ] && MOUNT_MODE[$f]=mask
+            done
+        done
+    fi
 
     [ "${#MOUNT_MODE[@]}" -gt 0 ] || return 0
     while IFS= read -r -d '' src; do
@@ -1883,25 +2171,16 @@ build_bwrap_args() {
     # files (proper-lockfile's auth.json.lock, crashes.json, tmp/): they land
     # in the tmpfs and vanish with the session, so nothing new persists and
     # nothing existing changes. Stale *.lock entries from outside are left out.
-    local entry forced path
-    local -A writable=()
-    for entry in "${AGENT_RW_DEFAULT[@]}" "${AGENT_RW[@]}"; do
-        [[ "$entry" == */* || "$entry" == .* || -z "$entry" ]] &&
-            die "$E_CONFIG" "agent.rw '$entry': give one entry name of the agent dir"
-        for forced in "${AGENT_RO_FORCED[@]}"; do
-            [ "$entry" = "$forced" ] && die "$E_CONFIG" "agent.rw '$entry' must stay read-only"
-        done
-        writable[$entry]=1
-    done
+    local entry forced path target
+    local -A writable=() forced_ro=()
+    AGENT_LINKS=()
+    local problems
+    problems=$(config_list_problems agent)
+    [ -z "$problems" ] || die "$E_CONFIG" "${problems%%$'\n'*}"
+    for forced in "${AGENT_RO_FORCED[@]}"; do forced_ro[$forced]=1; done
+    for entry in "${AGENT_RW_DEFAULT[@]}" "${AGENT_RW[@]}"; do writable[$entry]=1; done
     local -A scratch=()
-    local ok
-    for entry in "${AGENT_TMP[@]}"; do
-        ok=false
-        for forced in "${AGENT_TMP_ALLOWED[@]}"; do [ "$entry" = "$forced" ] && ok=true; done
-        [ "$ok" = true ] ||
-            die "$E_CONFIG" "agent.tmp '$entry': only ${AGENT_TMP_ALLOWED[*]} (data, not code)"
-        scratch[$entry]=1
-    done
+    for entry in "${AGENT_TMP[@]}"; do scratch[$entry]=1; done
     BWRAP+=(--tmpfs "$AGENT_REAL")
     for path in "$AGENT_REAL"/* "$AGENT_REAL"/.[!.]*; do
         [ -e "$path" ] || [ -L "$path" ] || continue
@@ -1911,7 +2190,16 @@ build_bwrap_args() {
         if [ "$SYSTEM_MODE" = true ] && { [ "$entry" = extensions ] || [ "$entry" = AGENTS.md ]; }; then
             continue
         fi
-        if [ -L "$path" ]; then
+        if [ -L "$path" ] && [ -n "${forced_ro[$entry]:-}" ] && [ -e "$path" ]; then
+            # A linked settings.json, mcp.json, models.json, … (a dotfiles
+            # setup): the file preflight checked, bound read-only at its
+            # name. Left a link, it would dangle in the hidden home (Pi on
+            # its defaults) or point at something the session can rewrite.
+            # Judged once the mounts are known (check_agent_links).
+            target=$(canonical "$path")
+            AGENT_LINKS+=("$path" "$target")
+            BWRAP+=(--ro-bind "$target" "$path")
+        elif [ -L "$path" ]; then
             BWRAP+=(--symlink "$(readlink "$path")" "$path")
         elif [ -n "${writable[$entry]:-}" ]; then
             rw_bind "$path"
@@ -1991,6 +2279,7 @@ build_bwrap_args() {
         rw_bind "$AUDIT_DIR"
         AUDIT_ON=true
     fi
+    check_agent_links
 
     # The project, what the mounts and `hide` say about the paths inside it
     # (the project bind would undo them), then its git metadata read-only.
@@ -1999,6 +2288,66 @@ build_bwrap_args() {
     add_git_readonly
     add_file_masks
     BWRAP+=(--chdir "$PROJECT")
+}
+
+# Linked agent-dir files Pi is configured by (settings.json, mcp.json,
+# models.json, ... in a dotfiles setup): pairs of link and target, bound
+# read-only at the link's name (build_bwrap_args). Left a link, it would
+# dangle in the hidden home (Pi on its defaults) or name what the session
+# can rewrite.
+AGENT_LINKS=()
+# Why target $1 cannot stand in for an agent-dir file, printed; fails when it
+# can. Never what the session writes (the project, a writable agent-dir
+# entry, a read-write mount or a session cache, the audit log's directory),
+# never a protected place. Of ~/.config only a directory config.ro would
+# accept (a dotfiles checkout in ~/.config/dotfiles), never ~/.config itself.
+agent_link_refused() {
+    local target="$1" entry mode name reason
+    if within "$target" "$PROJECT"; then
+        printf 'it is in the project, which the session can rewrite; keep it outside the project'
+        return 0
+    fi
+    for entry in "${AGENT_RW_DEFAULT[@]}" "${AGENT_RW[@]}" "${AGENT_TMP[@]}"; do
+        if within "$target" "$AGENT_REAL/$entry"; then
+            printf 'the session writes %s; point it at an ordinary file' "$AGENT_REAL/$entry"
+            return 0
+        fi
+    done
+    if mode=$(mounted_mode "$target") && { [ "$mode" = rw ] || [ "$mode" = session ]; }; then
+        printf 'the session writes there (a read-write mount); point it at an ordinary file'
+        return 0
+    fi
+    if [ "$AUDIT_ON" = true ] && within "$target" "$AUDIT_DIR"; then
+        printf 'the session writes there (the audit log); point it at an ordinary file'
+        return 0
+    fi
+    within "$target" "$AGENT_REAL" && return 1
+    if within "$target" "$CONFIG_BASE"; then
+        if [ "$target" = "$CONFIG_BASE" ]; then
+            printf 'the whole of ~/.config is never shown in the sandbox'
+            return 0
+        fi
+        name="${target#"$CONFIG_BASE"/}"
+        name="${name%%/*}"
+        if reason=$(config_name_refused "$name" ro); then
+            printf 'the ~/.config directory %s: %s' "$name" "$reason"
+            return 0
+        fi
+        return 1
+    fi
+    if protected_source "$target"; then
+        printf 'a protected place; point it at an ordinary file'
+        return 0
+    fi
+    return 1
+}
+check_agent_links() {
+    local i reason
+    for ((i = 0; i < ${#AGENT_LINKS[@]}; i += 2)); do
+        reason=$(agent_link_refused "${AGENT_LINKS[$((i + 1))]}") || continue
+        die "$E_CONFIG" "${AGENT_LINKS[$i]} links to ${AGENT_LINKS[$((i + 1))]}: $reason"
+    done
+    return 0
 }
 
 # True when a file name is a dotenv file by the guard's own definition
@@ -2332,17 +2681,53 @@ exec_clean() {
 }
 
 # --- post-session git check ----------------------------------------------------
-GIT_RISKY_CONFIG_RE='^[[:space:]]*(\[include(if)?|(hookspath|fsmonitor|sshcommand|askpass|pager|editor|helper|program|external|clean|smudge|process|templatedir)[[:space:]]*=)'
+# Config keys (as `git config --list --name-only` prints them: section and
+# key lower-case) that make git run a program, read another file or reach
+# for another directory.
+# (protocol.*.allow: `protocol.ext.allow=always` lets a URL run a command.)
+GIT_RISKY_KEY_RE='^(include\.path|includeif\..*\.path|core\.(hookspath|fsmonitor|sshcommand|askpass|pager|editor|gitproxy|worktree|alternaterefscommand)|sequence\.editor|(.*\.)?helper|diff\.external|diff\..*\.(textconv|command)|merge\..*\.driver|filter\..*\.(clean|smudge|process)|gpg\.(.*\.)?program|gpg\.ssh\.defaultkeycommand|hook\..*\.command|pager\..*|alias\..*|submodule\..*\.update|remote\..*\.(uploadpack|receivepack)|init\.templatedir|uploadpack\.packobjectshook|web\.browser|(browser|man|difftool|mergetool)\..*\.(cmd|path)|trailer\..*\.(cmd|command)|guitool\..*\.cmd|sendemail\.(.*\.)?(smtpserver|sendmailcmd|cccmd|tocmd|headercmd)|protocol\.(.*\.)?allow|ssh\.variant)$'
+# The keys of a config file, one per line, read by git itself (so a key on
+# its section's line, `[core] editor = x`, counts) without following its
+# includes; fails when git cannot parse the file.
+git_config_keys() {
+    git config --file "$1" --no-includes --list --name-only 2>/dev/null
+}
 git_watch_reason() {
-    local path="$1" keys
+    local path="$1" keys what=config
     case "$path" in
+    */hooks)
+        # The directory itself: only when it is no longer one (its files
+        # are reported one by one).
+        if [ -L "$path" ]; then
+            echo "hooks directory replaced by a link (to $(readlink -- "$path" 2>/dev/null))"
+        elif [ ! -d "$path" ]; then
+            echo "hooks directory replaced by something else"
+        fi
+        ;;
     */hooks/*.sample) return 0 ;;
     */hooks/*) echo "hook written" ;;
     */config | */config.worktree)
-        [ -f "$path" ] && [ ! -L "$path" ] || return 0
-        keys=$(LC_ALL=C grep -Eio "$GIT_RISKY_CONFIG_RE" "$path" 2>/dev/null |
-            tr -d ' \t=[' | tr '[:upper:]' '[:lower:]' | LC_ALL=C sort -u | paste -s -d, -)
-        [ -z "$keys" ] || echo "config sets $keys"
+        # A link is read where it points (git follows it too), only when
+        # that is a regular file (a FIFO would block the report).
+        if [ -L "$path" ]; then
+            echo "config replaced by a link (to $(readlink -- "$path" 2>/dev/null))"
+            what="the file it links to"
+        elif [ ! -f "$path" ]; then
+            echo "config replaced by something else"
+            return 0
+        fi
+        [ -f "$path" ] || return 0
+        if ! keys=$(git_config_keys "$path"); then
+            echo "$what changed and git cannot parse it"
+            return 0
+        fi
+        keys=$(LC_ALL=C grep -Ei "$GIT_RISKY_KEY_RE" <<<"$keys" | tr '[:upper:]' '[:lower:]' |
+            LC_ALL=C sort -u | paste -s -d, -) || true
+        if [ -n "$keys" ]; then
+            echo "$what sets $keys (these run a program or read another file)"
+        elif [ "$what" = config ]; then
+            echo "config changed"
+        fi
         ;;
     */commondir) echo "commondir written (points git at another directory)" ;;
     */.gitmodules) echo ".gitmodules written" ;;
@@ -2359,14 +2744,18 @@ git_watch_report() {
             warn "Git metadata changed during the session; review it before running git there:"
             header=true
         fi
-        warn "  ${path#"$PROJECT"/}: $reason"
+        while IFS= read -r reason; do
+            warn "  ${path#"$PROJECT"/}: $reason"
+        done <<<"$reason"
     done < <(find "$PROJECT" -maxdepth $((GIT_SCAN_DEPTH + 4)) \
         \( -name node_modules -o -path '*/.git/objects' -o -path '*/.git/modules/*/objects' \
         -o -path '*/.git/lfs' -o -path '*/.git/logs' \) -prune -o \
         -cnewer "$GIT_MARK" \
-        \( -path '*/.git/hooks/*' -o -path '*/.git/modules/*/hooks/*' \
+        \( -path '*/.git/hooks' -o -path '*/.git/modules/*/hooks' \
+        -o -path '*/.git/hooks/*' -o -path '*/.git/modules/*/hooks/*' \
         -o -path '*/.git/config' -o -path '*/.git/config.worktree' -o -path '*/.git/commondir' \
-        -o -path '*/.git/modules/*/config' -o \( -name .git ! -type d \) -o -name .gitmodules \) \
+        -o -path '*/.git/modules/*/config' -o -path '*/.git/modules/*/config.worktree' \
+        -o \( -name .git ! -type d \) -o -name .gitmodules \) \
         -print0 2>/dev/null)
     rm -f "$GIT_MARK"
 }
@@ -2591,9 +2980,11 @@ doctor_venv() {
         fi
     done
     # Tools that keep their virtualenvs in the home.
-    if [ -f "$PROJECT/Pipfile" ] && [ -d "$HOME_REAL/.local/share/virtualenvs" ] &&
-        ! sandbox_visible "$HOME_REAL/.local/share/virtualenvs"; then
-        doctor_warn "pipenv keeps this project's virtualenv in ~/.local/share/virtualenvs, hidden in the sandbox: mount.rw=~/.local/share/virtualenvs (or PIPENV_VENV_IN_PROJECT=1 in the env file)"
+    local workon
+    read_caller_env
+    workon=$(canonical "${CALLER_ENV[WORKON_HOME]:-${XDG_DATA_HOME:-$HOME_REAL/.local/share}/virtualenvs}")
+    if [ -f "$PROJECT/Pipfile" ] && [ -d "$workon" ] && ! sandbox_visible "$workon"; then
+        doctor_warn "pipenv keeps this project's virtualenv in $(tilde_path "$workon"), hidden in the sandbox: mount.tool=$(tilde_path "$workon") (read-only; setting.tool_homes=rw lets pipenv install there), or PIPENV_VENV_IN_PROJECT=1 in the env file"
     fi
     if [ -f "$PROJECT/poetry.lock" ] && [ ! -d "$PROJECT/.venv" ] && [ -d "$HOME_REAL/.cache/pypoetry" ] &&
         ! sandbox_visible "$HOME_REAL/.cache/pypoetry"; then
@@ -2872,10 +3263,11 @@ e2e_check() {
     case "$status" in
     1) die "$E_GUARD" "the installed Pi does not run tool calls through the guard: do not use it until this is fixed" ;;
     3)
-        [ "$when" = always ] &&
-            die "$E_GUARD" "the end-to-end check could not run: nothing proves this Pi still asks the guard"
-        warn "the end-to-end check could not run: nothing proves this Pi still asks the guard (see above; pi-guarded --check repeats it)"
-        return 0
+        # Fail closed in both modes: after a change nothing else proves the
+        # session's Pi still asks the guard (a project that makes the check
+        # crash must not get an unverified session). Nothing is stamped, so
+        # the next start tries again.
+        die "$E_GUARD" "the end-to-end check could not run: nothing proves this Pi still asks the guard (see above; pi-guarded --check repeats it)"
         ;;
     4) [ "$when" = always ] && info "end-to-end check skipped: Pi is not a managed install" ;;
     esac
@@ -2945,7 +3337,8 @@ main() {
     shell) cmd=(/bin/bash --noprofile --norc "${PI_ARGS[@]}") ;;
     run) cmd=("$AGENT_REAL/bin/pi" "${PI_ARGS[@]}") ;;
     esac
-    [ -x "${cmd[0]}" ] || die "$E_CONFIG" "not executable: ${cmd[0]}"
+    # A missing Pi (or bash) is a broken install, not a config error.
+    [ -x "${cmd[0]}" ] || die "$E_GUARD" "not executable: ${cmd[0]} (install Pi with its installer, then install.sh)"
 
     if [ "$DRY_RUN" = true ]; then
         # The environment goes to bwrap through fd 7 (exec_clean), never on

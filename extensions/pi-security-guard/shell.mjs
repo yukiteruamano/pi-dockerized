@@ -13,11 +13,13 @@
 // `literalForm` is the command as the shell splits it into commands, for the
 // rules about running a program: quoted phrases are arguments, never commands.
 //
-// Out of scope (documented residual): values assembled at run time
-// (`a=.e; b=nv; cat $a$b`), non-empty command substitution, `base64 | sh`,
-// a quoted word piped or passed to a shell (`echo 'env' | sh`) and a renamed
-// shell binary running a quoted phrase.
-// A regex cannot resolve those; the container boundary has to.
+// Out of scope (documented residual, docs/blueprint/RISKS.md): values only
+// known at run time (`read -r b < part.txt`, a file's content, the output of
+// a non-empty command substitution) and a renamed shell binary running a
+// quoted phrase. Plain assignments are resolved (assignedForm), text echoed
+// into a shell is a command again (nestedCommands), and a decoded payload
+// run as code is a question (questions.mjs). The sandbox is the boundary for
+// the rest.
 
 /** Normalize `${IFS}`/`$IFS` and tab/newline ANSI-C escapes back to spaces. */
 export function normalizeShell(cmd) {
@@ -99,33 +101,235 @@ export function stripEmptyExpansions(cmd) {
     .replace(/\$(?="")/g, "");
 }
 
-// A plain assignment at the start of a command (`f=.en;`, `g='gpg'`): its
-// value has no expansion, quote or operator of its own.
-const ASSIGNMENT_RE =
-  /(?:^|[;&|\n(]\s*)([A-Za-z_]\w{0,63})=('[^'\n]*'|"[^"$`\\\n]*"|[^\s;&|'"`$()<>\\]*)(?=[\s;&|)]|$)/g;
+// A plain assignment at the start of a command (`f=.en;`, `g='gpg'`, also
+// through `export`/`declare`/`local`/`typeset`/`readonly`): its value has no
+// expansion, quote or operator of its own.
+const PLAIN_VALUE_RE = `('[^'\\n]*'|"[^"$\`\\\\\\n]*"|[^\\s;&|'"\`$()<>\\\\]*)`;
+const PLAIN_ITEM = `(?:'[^'\\n]*'|"[^"$\`\\\\\\n]*"|[^\\s;&|'"\`$()<>\\\\]+)`;
+const ASSIGN_AT = `(?:^|[;&|\\n({]\\s*)`;
+// `NAME=v`, `NAME+=v` (appended), `NAME=(a b)` (an array), `declare -n
+// NAME=OTHER` (a reference).
+const ASSIGNMENT_RE = new RegExp(
+  `${ASSIGN_AT}(?:(?:export|declare|local|typeset|readonly)((?:\\s+-[a-zA-Z]+)*)\\s+)?([A-Za-z_]\\w{0,63})(\\+?)=` +
+    `(?:\\(\\s*((?:${PLAIN_ITEM}\\s*){0,16})\\)|${PLAIN_VALUE_RE})(?=[\\s;&|)]|$)`,
+  "g",
+);
+// Other ways a name gets a plain value: `for f in .en; do`, `printf -v f %s
+// .env` (or with no format: the text is the format), `read -r f <<< .env`,
+// `read f <<'E'` (the first line of the body); and `set -- .en` sets `$1`.
+const OTHER_ASSIGNMENT_RES = [
+  new RegExp(`${ASSIGN_AT}for\\s+([A-Za-z_]\\w{0,63})\\s+in\\s+${PLAIN_VALUE_RE}\\s*[;\\n]`, "g"),
+  new RegExp(
+    `${ASSIGN_AT}printf\\s+(?:--\\s+)?-v\\s*([A-Za-z_]\\w{0,63})\\s+(?:(?:'%s'|"%s"|%s)\\s+)?${PLAIN_VALUE_RE}(?=[\\s;&|)]|$)`,
+    "g",
+  ),
+  new RegExp(`${ASSIGN_AT}read(?:\\s+-[a-zA-Z]+)*\\s+([A-Za-z_]\\w{0,63})\\s*<<<\\s*${PLAIN_VALUE_RE}(?=[\\s;&|)]|$)`, "g"),
+  new RegExp(
+    `${ASSIGN_AT}read(?:\\s+-[a-zA-Z]+)*\\s+([A-Za-z_]\\w{0,63})\\s*<<-?\\s*['"]?\\w+['"]?[^\\n]*\\n[ \\t]*([^\\n]*)`,
+    "g",
+  ),
+  new RegExp(`${ASSIGN_AT}set\\s+--\\s+()${PLAIN_VALUE_RE}(?=[\\s;&|)]|$)`, "g"),
+];
 const MAX_ASSIGNMENTS = 16;
+const MAX_VALUE = 256;
+const unquoteValue = (raw) => (/^['"]/.test(raw) ? raw.slice(1, -1) : raw);
+
+// A shell glob as a regex source (`*`, `?`, `[…]`), for the `%`, `#` and `/`
+// operators of a parameter expansion.
+function globSource(pattern) {
+  let out = "";
+  const text = unquoteValue(pattern);
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (c === "*") out += "[\\s\\S]*";
+    else if (c === "?") out += "[\\s\\S]";
+    else if (c === "[") {
+      const end = text.indexOf("]", i + 2);
+      if (end < 0) out += "\\[";
+      else {
+        out += `[${text.slice(i + 1, end).replace(/^!/, "^").replace(/\\/g, "\\\\")}]`;
+        i = end;
+      }
+    } else if (c === "\\" && i + 1 < text.length) out += text[++i].replace(/[.*+?^${}()|[\]\\/]/g, "\\$&");
+    else out += c.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&");
+  }
+  return out;
+}
+
+// What `${NAME<op>}` gives for a known value, or undefined when this does
+// not model the operator. Only the shell's own string operators.
+export function expandOperator(value, op) {
+  if (op === "" || /^@[QEPAaUuLK]$/.test(op)) return value;
+  let m;
+  if ((m = /^(%%?|##?)(.*)$/s.exec(op))) {
+    const glob = new RegExp(`^(?:${globSource(m[2])})$`);
+    const longest = m[1].length === 2;
+    const n = value.length;
+    if (m[1][0] === "%") {
+      for (let k = 0; k <= n; k++) {
+        const i = longest ? k : n - k;
+        if (glob.test(value.slice(i))) return value.slice(0, i);
+      }
+    } else {
+      for (let k = 0; k <= n; k++) {
+        const i = longest ? n - k : k;
+        if (glob.test(value.slice(0, i))) return value.slice(i);
+      }
+    }
+    return value;
+  }
+  if ((m = /^\/([/#%]?)((?:\\.|[^/])*)(?:\/(.*))?$/s.exec(op))) {
+    const [, mode, pattern, replacement = ""] = m;
+    const glob = globSource(pattern);
+    if (glob === "") return value;
+    const anchor = mode === "#" ? "^" : "";
+    const tail = mode === "%" ? "$" : "";
+    const re = new RegExp(`${anchor}(?:${glob})${tail}`, mode === "/" ? "g" : "");
+    return value.replace(re, () => unquoteValue(replacement));
+  }
+  if ((m = /^(\^\^?|,,?)/.exec(op))) {
+    const upper = m[1][0] === "^";
+    const all = m[1].length === 2;
+    const change = (s) => (upper ? s.toUpperCase() : s.toLowerCase());
+    return all ? change(value) : change(value.slice(0, 1)) + value.slice(1);
+  }
+  if ((m = /^~~?$/.exec(op))) return value;
+  if ((m = /^:\s*(-?\d+)(?::\s*(-?\d+))?$/.exec(op))) {
+    let from = Number(m[1]);
+    if (from < 0) from = Math.max(0, value.length + from);
+    if (m[2] === undefined) return value.slice(from);
+    const len = Number(m[2]);
+    return len < 0 ? value.slice(from, value.length + len) : value.slice(from, from + len);
+  }
+  if ((m = /^:?[-=?](.*)$/s.exec(op))) return value;
+  if ((m = /^:?\+(.*)$/s.exec(op))) return unquoteValue(m[1]);
+  return undefined;
+}
 
 /**
  * The command with its plain variables replaced by what they were assigned
  * earlier in it (`f=.en; cat "${f}v"` reads `.env`, `c=crontab; $c -` runs
- * crontab), or undefined when there is nothing to replace.
+ * crontab, `f=.e; f+=nv`, `${X%a}`, `${X/x/n}`, `${!X}`, `${X[@]}`, a
+ * `declare -n` reference), or undefined when there is nothing to replace.
  */
 export function assignedForm(cmd) {
-  if (!cmd.includes("=") || !cmd.includes("$")) return undefined;
-  const values = new Map();
-  let out = cmd;
-  let count = 0;
+  if (!cmd.includes("$")) return undefined;
+  const found = [];
   for (const match of cmd.matchAll(ASSIGNMENT_RE)) {
-    if (++count > MAX_ASSIGNMENTS) break;
-    const raw = match[2];
-    values.set(match[1], /^['"]/.test(raw) ? raw.slice(1, -1) : raw);
+    const [, flags = "", name, plus, items, raw] = match;
+    const list = items !== undefined ? (items.match(new RegExp(PLAIN_ITEM, "g")) ?? []).map(unquoteValue) : undefined;
+    found.push({ at: match.index, name, append: plus === "+", ref: /n/.test(flags), value: list ? list[0] ?? "" : unquoteValue(raw), all: list });
+    if (found.length > MAX_ASSIGNMENTS) break;
   }
-  if (values.size === 0) return undefined;
-  for (const [name, value] of values) {
-    const use = new RegExp(`\\$(?:\\{${name}\\}|${name}(?![\\w]))`, "g");
-    out = out.replace(use, () => value);
+  for (const re of OTHER_ASSIGNMENT_RES) {
+    for (const match of cmd.matchAll(re)) {
+      // `set --` assigns the first positional parameter.
+      found.push({ at: match.index, name: match[1] || "1", value: unquoteValue(match[2]) });
+      if (found.length > MAX_ASSIGNMENTS * 2) break;
+    }
   }
+  if (found.length === 0) return undefined;
+  const values = new Map();
+  const arrays = new Map();
+  const refs = new Map();
+  for (const { name, append, ref, value, all } of found.sort((a, b) => a.at - b.at).slice(0, MAX_ASSIGNMENTS)) {
+    if (ref) {
+      refs.set(name, value);
+      continue;
+    }
+    const next = append ? (values.get(name) ?? "") + value : value;
+    values.set(name, next.slice(0, MAX_VALUE));
+    if (all) arrays.set(name, all.join(" ").slice(0, MAX_VALUE));
+  }
+  const valueOf = (name) => values.get(refs.get(name) ?? name);
+  const known = new Set([...values.keys(), ...refs.keys()]);
+  if (known.size === 0) return undefined;
+  const names = [...known].join("|");
+  const use = new RegExp(`\\$\\{(!?)(${names})(\\[[@*0]\\])?([^}]{0,128})\\}|\\$(${names})(?![\\w])`, "g");
+  const out = cmd.replace(use, (whole, bang, braced, index, op, bare) => {
+    if (bare !== undefined) return valueOf(bare) ?? whole;
+    let value = index && /[@*]/.test(index) ? (arrays.get(braced) ?? valueOf(braced)) : valueOf(braced);
+    if (value === undefined) return whole;
+    // `${!X}` is the variable X names.
+    if (bang) {
+      if (op !== "") return whole;
+      value = valueOf(value);
+      if (value === undefined) return whole;
+    }
+    return expandOperator(value, op) ?? whole;
+  });
   return out === cmd ? undefined : out;
+}
+
+// After `cd DIR`, the names a command writes are DIR's: `cd ~/.config/autostart
+// && echo x > a.desktop` writes ~/.config/autostart/a.desktop.
+// Also in a subshell or a group (`(cd X && …)`, `{ cd X; …; }`), with `-P`/`-L`,
+// and to a quoted directory (`cd "$HOME/.config/autostart"`).
+const CD_PART = /^\s*[({]?\s*(?:cd|pushd)(?:\s+-[LPe@]+)*\s+(?:"([^"`\n]+)"|'([^'\n]+)'|([^\s;&|()<>'"`]+))\s*$/;
+const CD_SEPARATOR = /(&&|\|\||;|\n|(?<!>)\|)/;
+const REDIRECT_NAME = /(\d*>>?\|?|&>>?)(\s*)(?![/~$&-])([\w.][^\s;&|()<>'"`]*)/g;
+const WRITER_PART =
+  /^(\s*)((?:[\w.-]*\/)*(?:cp|mv|install|ln|tee|touch|rsync|truncate|chmod|unzip|tar|sed|perl|curl|wget|sponge|patch|dd))(\s[\s\S]*)$/;
+const OPERAND_NAME = /(\s|\b(?:of|--output(?:-document)?)=)(?![/~$-])([\w.][^\s;&|()<>'"`]*)/g;
+
+/**
+ * The command with the relative names written after a `cd`/`pushd` made
+ * relative to that directory, or undefined when there is none. A variant for
+ * the write rules: the names it reads are judged as written as well.
+ */
+export function cdResolvedForm(cmd) {
+  if (!/(?:^|[\s;&|({])(?:cd|pushd)\s/.test(cmd)) return undefined;
+  let dir;
+  let changed = false;
+  const out = cmd.split(CD_SEPARATOR).map((part) => {
+    if (CD_SEPARATOR.test(part) && part.length <= 2) return part;
+    const cd = CD_PART.exec(part);
+    if (cd) {
+      const to = cd[1] ?? cd[2] ?? cd[3];
+      dir = to === "-" ? undefined : /^[/~$]/.test(to) || dir === undefined ? to : `${dir}/${to}`;
+      return part;
+    }
+    if (dir === undefined) return part;
+    let next = part.replace(REDIRECT_NAME, (_, op, space, name) => `${op}${space}${dir}/${name}`);
+    const writer = WRITER_PART.exec(next);
+    if (writer) next = writer[1] + writer[2] + writer[3].replace(OPERAND_NAME, (_, space, name) => `${space}${dir}/${name}`);
+    changed ||= next !== part;
+    return next;
+  });
+  return changed ? out.join("") : undefined;
+}
+
+// A parameter expansion in the middle of a word (`.e${X}nv`, `.e$Xnv`): an
+// unset name is empty there.
+const MID_WORD_EXPANSION = /(?<=[^\s;&|<>()'"`=])\$(?:\{[A-Za-z_]\w{0,63}\}|[A-Za-z_]\w{0,63}(?=[^\w]))(?=[^\s;&|<>()'"`])/g;
+// Small bounded sequences (`{m..o}`, `{1..3}`): expanded like a list.
+const SEQUENCE_RE = /\{([a-zA-Z])\.\.([a-zA-Z])\}|\{(\d{1,3})\.\.(\d{1,3})\}/g;
+const MAX_SEQUENCE = 64;
+
+/**
+ * The forms an expansion takes when its names are unset, for the secret-path
+ * rules: defaults taken (`${X:-n}`, `${X-n}`, `${X:=n}`), alternatives both
+ * dropped and kept (`${#:+n}`: `$#` is set), substrings of length 0 empty
+ * (`${PWD:0:0}`), mid-word names empty, `$"…"` as `"…"`, small `{a..c}`
+ * sequences listed. Returns the forms that differ from the command.
+ */
+export function expansionForms(cmd) {
+  if (!cmd.includes("$") && !cmd.includes("..")) return [];
+  const base = cmd
+    .replace(/\$\{(?:[A-Za-z_]\w{0,63}|[#?!$@*-])(?::?[-=])([^}]*)\}/g, "$1")
+    .replace(/\$\{(?:[A-Za-z_]\w{0,63}|[#?!$@*-]):\d+:0\}/g, "")
+    .replace(MID_WORD_EXPANSION, "")
+    .replace(/\$"/g, '"')
+    .replace(SEQUENCE_RE, (whole, a, b, m, n) => {
+      const [from, to] = a ? [a.charCodeAt(0), b.charCodeAt(0)] : [Number(m), Number(n)];
+      if (to < from || to - from >= MAX_SEQUENCE) return whole;
+      const items = [];
+      for (let c = from; c <= to; c++) items.push(a ? String.fromCharCode(c) : String(c));
+      return `{${items.join(",")}}`;
+    });
+  const alternative = /\$\{(?:[A-Za-z_]\w{0,63}|[#?!$@*-]):?\+([^}]*)\}/g;
+  const forms = [base.replace(alternative, ""), base.replace(alternative, "$1")].map(expandBraces);
+  return [...new Set(forms)].filter((form) => form !== cmd);
 }
 
 // Where an unquoted `#` starts a comment: at the start of a word.
@@ -230,9 +434,15 @@ const NESTED_SHELL_RE =
 // (nothing in the body is expanded), the first line holds nothing but plain
 // words and redirections, and nothing follows the closing delimiter: the
 // file is then not run by the same command.
+// `git commit -F - <<'EOF'` and `gh pr create --body-file - <<'EOF'` take the
+// body as the message: text on their input, no file and no code (the first
+// line, quoted words included, is still judged).
 const WORD_CHARS = "[\\w./~+@%,:=${}-]";
+const HEREDOC_WORD = `(?:'[^'\\n]*'|"[^"$\`\\\\\\n]*"|${WORD_CHARS}+)`;
 const DATA_HEREDOC_RE = new RegExp(
-  `^[ \\t]*(?:(?:mkdir|cd)(?:[ \\t]+${WORD_CHARS}+)+[ \\t]*&&[ \\t]*)?(?:cat|tee)(?:[ \\t]+(?:>>?[ \\t]*)?${WORD_CHARS}+)*[ \\t]*` +
+  `^[ \\t]*(?:(?:mkdir|cd)(?:[ \\t]+${WORD_CHARS}+)+[ \\t]*&&[ \\t]*)?` +
+    `(?:cat|tee|(git)(?:[ \\t]+-C[ \\t]+${WORD_CHARS}+)?[ \\t]+(?:commit|tag)|(gh)[ \\t]+(?:pr|issue|release))` +
+    `(?:[ \\t]+(?:>>?[ \\t]*)?${HEREDOC_WORD})*[ \\t]*` +
     `<<(-?)[ \\t]*(?:'([\\w.+-]+)'|"([\\w.+-]+)"|\\\\([\\w.+-]+)|([\\w.+-]+))(?:[ \\t]+>>?[ \\t]*${WORD_CHARS}+)*[ \\t]*$`,
 );
 // What the first line names (the files written), as base names.
@@ -252,24 +462,54 @@ export function dataHereDoc(cmd) {
   const lines = text.split("\n");
   const match = DATA_HEREDOC_RE.exec(lines[0]);
   if (!match) return cmd;
-  const word = match[2] ?? match[3] ?? match[4] ?? match[5];
+  const word = match[4] ?? match[5] ?? match[6] ?? match[7];
   // bash ends the body at the first line that is exactly the delimiter
   // (leading tabs dropped for `<<-`).
-  const end = lines.findIndex((line, i) => i > 0 && (match[1] ? line.replace(/^\t+/, "") : line) === word);
+  const end = lines.findIndex((line, i) => i > 0 && (match[3] ? line.replace(/^\t+/, "") : line) === word);
   if (end < 0) return cmd;
   // An unquoted delimiter expands the body: only a body with nothing to
   // expand (no `$`, backquote or backslash) is text.
-  if (match[5] !== undefined && lines.slice(1, end).some((line) => /[$`\\]/.test(line))) return cmd;
+  if (match[7] !== undefined && lines.slice(1, end).some((line) => /[$`\\]/.test(line))) return cmd;
   // What follows is judged as it is, unless it names a file the first line
-  // writes (`… EOF` then `bash x.sh` runs the text).
+  // writes (`… EOF` then `bash x.sh` runs the text). git and gh write none
+  // but their redirection targets.
   const rest = lines.slice(end + 1).join("\n");
   if (rest.trim() === "") return `${lines[0]}\n${lines[end]}`;
-  const names = (lines[0].match(HEREDOC_NAMES) ?? [])
+  const written = match[1] || match[2] ? (lines[0].match(/>>?[ \t]*[^\s<>]+/g) ?? []).join(" ") : lines[0];
+  const names = (written.match(HEREDOC_NAMES) ?? [])
     .filter((name) => !/^(?:cat|tee|mkdir|cd|-.*)$/.test(name))
     .map((name) => name.split("/").filter(Boolean).pop() ?? name)
     .filter((name) => name.length > 0);
-  if (names.some((name) => rest.includes(name))) return cmd;
+  // Quotes removed (`bash r''un`), and any glob word (`bash ./x?sh`) may name
+  // it: fail closed.
+  const plain = dequote(rest);
+  if (names.some((name) => rest.includes(name) || plain.includes(name))) return cmd;
+  if (names.length > 0 && /[*?[]/.test(plain)) return cmd;
   return `${lines[0]}\n${lines[end]}\n${rest}`;
+}
+
+// Bounds on the nested forms one call judges: `x eval x eval x …` nests every
+// suffix in every other, so each distinct form is judged once (at its
+// shallowest depth), and past these bounds the call is not judged further.
+// policy.mjs refuses it then (fail closed, `backstop/too-long`) before the
+// questions and the destructive actions, which only stop descending.
+export const MAX_NESTED_SCANS = 256;
+export const MAX_NESTED_TEXT = 256 * 1024;
+export const newNest = () => ({ scans: 0, text: 0, seen: new Map() });
+
+/** The forms not yet judged at `depth` or shallower; undefined past the bounds. */
+export function freshForms(forms, depth, nest) {
+  if (forms.truncated) return undefined;
+  const out = [];
+  for (const form of forms) {
+    if ((nest.seen.get(form) ?? Infinity) <= depth) continue;
+    nest.seen.set(form, depth);
+    nest.scans++;
+    nest.text += form.length;
+    if (nest.scans > MAX_NESTED_SCANS || nest.text > MAX_NESTED_TEXT) return undefined;
+    out.push(form);
+  }
+  return out;
 }
 
 /**
@@ -279,6 +519,11 @@ export function dataHereDoc(cmd) {
 export function nestedCommands(cmd) {
   const out = [];
   for (const match of cmd.matchAll(NESTED_SHELL_RE)) {
+    // More payloads than a call may judge: flagged (freshForms refuses).
+    if (out.length > MAX_NESTED_SCANS) {
+      out.truncated = true;
+      return out;
+    }
     let i = match.index + match[0].length;
     let quote = "";
     for (; i < cmd.length; i++) {

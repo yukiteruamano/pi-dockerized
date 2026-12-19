@@ -1,8 +1,6 @@
 // pi-dockerized security guard — where the guard runs.
 //
-// Inside the image the agent home is /home/coder and the scratch dir /tmp/pi.
-// A native install (install.sh) drops a site.json next to this file
-// describing the host instead:
+// install.sh writes a site.json next to this file describing the host:
 //
 //   { "agentHome": "/var/home/me/toolbox", "agentHomeAliases": ["/home/me/toolbox"],
 //     "scratchDir": "/tmp/pi", "minPolicy": "balanced", "gitHardening": true }
@@ -12,12 +10,16 @@
 // guard stricter, never weaker, so a plain `pi` started with
 // PI_DOCKERIZED_POLICY=off still gets the floor.
 //
-// The file sits in the guard directory, which a native session sees read-only
-// (pi-guarded binds it so), and the image never has one. Without it, or with
-// an unusable value, the image defaults stand. Tests point at another file
-// with PI_DOCKERIZED_SITE_FILE, honored only with PI_DOCKERIZED_TEST=1.
+// The file sits in the guard directory, which a session sees read-only
+// (pi-guarded binds it so). Without one (the tests, a guard copied by hand)
+// the DEFAULTS below stand: a placeholder home and no floors. A file that
+// exists but cannot be read as a site is refused, never guessed around. Tests point at another file
+// with PI_DOCKERIZED_SITE_FILE, honored only with PI_DOCKERIZED_TEST=1 and
+// only for a guard with no site.json of its own: an installed guard never
+// trades its floors for a file a session names (`PI_DOCKERIZED_TEST=1
+// PI_DOCKERIZED_SITE_FILE=… pi`).
 
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 
 const DEFAULTS = {
   agentHome: "/home/coder",
@@ -38,10 +40,11 @@ const cleanAbsolute = (value) =>
   !value.slice(1).split("/").some((part) => part === "" || part === "." || part === "..");
 
 function load() {
+  const own = new URL("./site.json", import.meta.url);
   const url =
-    process.env.PI_DOCKERIZED_TEST === "1" && process.env.PI_DOCKERIZED_SITE_FILE
+    process.env.PI_DOCKERIZED_TEST === "1" && process.env.PI_DOCKERIZED_SITE_FILE && !existsSync(own)
       ? new URL(`file://${process.env.PI_DOCKERIZED_SITE_FILE}`)
-      : new URL("./site.json", import.meta.url);
+      : own;
   let raw;
   try {
     raw = readFileSync(url, "utf8");

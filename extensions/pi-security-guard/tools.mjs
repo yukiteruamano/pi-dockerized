@@ -93,7 +93,9 @@ export const TOOL_SCRATCH_DIRS = [join(tmpdir(), `pi-subagents-${process.getuid?
 // and the value is no other kind of URL. Text with control characters and
 // values over MAX_PATH_VALUE are content (blanks and line ends around a value
 // are dropped first: a server would trim them).
-const PATH_PREFIX = /^(?:\/|~\/|~$|\.\/|\.\.\/|file:\/\/|\$HOME|\$\{HOME\})/;
+// Also, whatever the key, what the host or the next session runs from the
+// project (`.git/hooks/x`, `.gitmodules`, `.pi/extensions/x.ts`).
+const PATH_PREFIX = /^(?:\/|~\/|~$|\.\/|\.\.\/|file:\/\/|\$HOME|\$\{HOME\}|\.git(?:\/|modules$)|\.pi\/|\.agents\/)/;
 // A key that names a path: the word alone or after a separator (`path`,
 // `file_path`), after a word that qualifies it (`filepath`, `workdir`), or in
 // camelCase (`sourceFile`). Not a word that only ends in those letters

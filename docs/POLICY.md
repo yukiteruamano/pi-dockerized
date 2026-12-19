@@ -18,13 +18,13 @@ see.
 | | `balanced` (default) | `strict` | `off` (`none`) |
 |---|---|---|---|
 | Backstops (secrets, host escapes, persistence, system destruction, Git metadata) | refused | refused | refused |
-| Vendored pattern sets | its selection refuses | its selection refuses, the rest becomes the reason of a question | not loaded |
+| Vendored pattern sets (commands and unmodelled tools; never the paths of Pi's file tools) | the selection refuses | the same selection refuses; what `balanced` leaves out becomes the reason of a question | not loaded |
 | Destructive actions | asked | refused | asked |
 | `git push`, `git rebase` | asked | asked | asked |
-| A download piped into a shell, a decoded payload run as code; writes to the project's `.pi/`, `.agents/` | asked | refused | asked |
+| A download piped into a shell, a decoded payload run as code; writes to the project's `.pi/`, `.agents/`, `.rpiv/workflows/` | asked | refused | asked |
 | Uploads of local data (a request body or file sent with a downloader, a copy to a remote, ...) | allowed | refused | allowed |
 | Any other shell command, write or unmodelled tool | allowed | asked | allowed |
-| Reading and searching | allowed | allowed | allowed |
+| Reading and searching with Pi's tools | allowed | allowed | allowed |
 
 The mode comes from `setting.security_policy` (or `pi-guarded --policy M` for
 one run); a system install's `system.conf` and the guard's `site.json` hold a
@@ -38,10 +38,11 @@ approving covers that one call. Under `strict` a tool (never the shell) can
 be approved for the rest of the session, and `setting.allowed_tools` lists
 tools that are not asked about. Where nobody can be asked (print mode, RPC,
 a subagent whose parent has no dialog) a question is a refusal. Every
-refusal ends with its rule, `[pi-guard-23:backstop/persistence]`;
+refusal ends with its rule, `[pi-guard-24:backstop/persistence]`;
 [GUARD-RULES.md](GUARD-RULES.md) lists them all.
 
-Text is not a command: a commit message, a search pattern, what `echo`
+Text is not a command: a commit message (also `-m "$(cat <<'EOF' … EOF)"`
+and `git commit -F - <<'EOF'`), a PR body, a search pattern, what `echo`
 writes into a file, the body of a quoted here-document, the content of the
 `write` and `edit` tools, a question, a todo or a memory entry can name a
 privilege tool, a destructive command or a credential file without being
@@ -124,8 +125,8 @@ no allow file, so one the session creates is never read.
 
 An allow rule only takes the text it matches away from the vendored and
 prompt-injection pattern sets, and never applies to a chained or multi-line
-value, a command or process substitution, a parameter expansion or a
-redirection (`cat .env.example $(printenv)`). It never overrides a backstop,
+value, a command or process substitution, a braced parameter expansion
+(`${…}`; a plain `$VAR` is fine) or a redirection (`cat .env.example $(printenv)`). It never overrides a backstop,
 a destructive action or a question. `./autoinstall.sh --diff` lists the
 rules the guard loads and the ones it skips. Prefer a policy mode or this
 file over editing the vendored `policies/*.json`.
@@ -135,8 +136,11 @@ file over editing the vendored `policies/*.json`.
 `~/.local/state/pi-guard/audit.jsonl` (JSON lines, credentials redacted,
 `0600`, rotated to `.1` at 5 MiB) holds a line per call the guard refused or
 asked about (verdict, your answer, rule, reason, tool, session, whether a
-subagent made it, project, the redacted input), per session start (guard
-version, policy, whether every session is covered) and per guard warning.
+subagent made it, project, the redacted input; the answer is `approved`,
+`declined`, `session` — approved for the rest of the session — or
+`no-dialog`), one per Pi process that loads the guard (`start`: guard
+version, policy, rule count, whether the process-wide hook covers every
+session) and per guard warning.
 Calls that simply pass are not logged, nor is an approved blanket question
 of `strict`. The model cannot read or change the log: tool calls naming it
 are refused.
@@ -180,7 +184,9 @@ pre-tool hook every session of the process calls. Both hand the call to
 4. The vendored pattern sets of the mode (`pi-policy/<id>`), over the forms
    the shell would see (de-obfuscated by `shell.mjs`), with the text a
    command only carries blanked and what the allow rules match taken out;
-   then, for `bash`, the prompt-injection set over the literal form.
+   then, for `bash`, the prompt-injection set over the literal form. Not
+   over the paths and patterns of Pi's file tools (`read`, `edit`, `write`,
+   `grep`, `find`, `ls`): a path runs nothing.
 5. The backstops (`backstops.mjs`): for `bash` the whole command, nested
    shells and interpreter code included; for an unknown tool the values that
    may run, and the target rules over the rest. Then the read targets of the
@@ -188,7 +194,8 @@ pre-tool hook every session of the process calls. Both hand the call to
    the scratch dir and a few package data dirs are writable; never `.git`
    or `.gitmodules`).
 6. Nothing refused the call so far. An unknown tool's local paths may raise
-   a question (a `.git` path, a path outside the project).
+   a question (a `.git` path or `.gitmodules`, what later Pi sessions load
+   from the project, a path outside the project).
 7. A destructive action (`destructive.mjs`): asked, or refused under
    `strict`.
 8. The other questions (`questions.mjs`): `git push`, `git rebase`, a
@@ -197,8 +204,9 @@ pre-tool hook every session of the process calls. Both hand the call to
    uploads of local data (`strict/upload`). The first question wins.
 9. Under `strict`, everything else that acts is asked about (`strict/ask`,
    or `review/<id>` when a vendored rule `balanced` drops flags it): every
-   shell command, every write to the project, every unmodelled tool. Reads
-   and searches are not.
+   shell command, every write to the project, every unmodelled tool. Pi's
+   reads and searches are not; another modelled tool that only reads is
+   asked about only when a vendored rule flags it.
 
 Any error inside the guard refuses the call (`guard/error`): fail closed. A
 question goes to Pi's dialog (one at a time, a subagent's through the main

@@ -7,6 +7,17 @@ set -e # Exit on first error
 # nothing itself: install.sh does, and install-system.sh stays the only root
 # step. `autoinstall.sh --help` lists every option.
 
+# First thing, builtins only: the launcher's clean PATH (as install.sh).
+AUTO_HERE="${BASH_SOURCE[0]%/*}"
+[ "$AUTO_HERE" != "${BASH_SOURCE[0]}" ] || AUTO_HERE=.
+if [ -f "$AUTO_HERE/bin/pi-guarded" ]; then
+    # shellcheck source=bin/pi-guarded
+    PI_GUARD_PATH_ONLY=1 source "$AUTO_HERE/bin/pi-guarded"
+else
+    printf '[autoinstall] ERROR: run autoinstall.sh from its checkout (no bin/pi-guarded next to it)\n' >&2
+    exit 3
+fi
+
 REPO_ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 INSTALLER="$REPO_ROOT/install.sh"
 LAUNCHER="$REPO_ROOT/bin/pi-guarded"
@@ -241,7 +252,11 @@ ask_yes_no() {
     [ "$2" = y ] && hint="[Y/n]"
     while true; do
         printf '%s %s ' "$1" "$hint" >&2
-        IFS= read -r answer || answer=""
+        # No input left (a closed or exhausted stdin) is no consent: no.
+        IFS= read -r answer || {
+            printf '\n' >&2
+            return 1
+        }
         case "${answer,,}" in
         "") [ "$2" = y ] && return 0 || return 1 ;;
         y | yes) return 0 ;;
@@ -340,10 +355,12 @@ preflight() {
     else
         check_line missing "bwrap cannot create a sandbox here" "user namespaces are disabled: enable them for this toolbox"
     fi
-    for tool in sha256sum find getent; do
+    for tool in sha256sum timeout find getent; do
         command -v "$tool" >/dev/null 2>&1 ||
             check_line missing "$tool" "install coreutils, findutils and glibc-common in the toolbox"
     done
+    command -v git >/dev/null 2>&1 ||
+        check_line missing "git" "the launcher and the session need it: install git in the toolbox"
     if [ ! -d "$AGENT_DIR" ]; then
         check_line missing "Pi agent dir $(tilde "$AGENT_DIR")" "install Pi and run it once first"
     elif [ ! -x "$AGENT_DIR/bin/pi" ]; then
@@ -467,8 +484,11 @@ same_value() {
     [ "$a" = "$b" ]
 }
 
-# What the launcher's own parser refuses in a config file, every line of it
-# and not only the first: "LINE: message" lines.
+# What the launcher refuses in a config file, every line of it and not only
+# the first: its parser's "LINE: message" lines, then the env.pass, agent.rw
+# and agent.tmp entries it refuses later (config_list_problems; no line
+# number). Mount and hide targets are judged when the launcher runs
+# (pi-guarded --check).
 config_problems() {
     local file="$1"
     [ -f "$file" ] || return 0
@@ -478,6 +498,11 @@ config_problems() {
         # Report and read on, where the launcher stops.
         die() { printf '%s\n' "${2#"$file":}" >&3; }
         load_config_file "$file" 3>&1 >/dev/null 2>&1
+        # Only this file's entries: the launcher's defaults are not its lines.
+        ENV_PASS=("${ENV_PASS[@]:$DEFAULT_PASS_COUNT}")
+        AGENT_RW_DEFAULT=()
+        config_list_problems env
+        config_list_problems agent
     ) || true
 }
 

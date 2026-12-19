@@ -7,10 +7,12 @@ installer is built inside: [blueprint/INSTALL-LAYER.md](blueprint/INSTALL-LAYER.
 
 ## Requirements
 
-In the toolbox: `node` (22+), `bwrap`, `sha256sum`, and Pi installed with its
-own installer (`~/.pi/agent/bin/pi`). The launcher also needs `timeout`
-(coreutils) and `git`; a system install needs the toolbox's `sudo`.
-`./autoinstall.sh` lists whatever is missing before it installs anything.
+In the toolbox: `node` (22+), `bwrap`, `sha256sum`, `timeout` (coreutils),
+`find` (findutils), `getent` (glibc), `git`, and Pi installed with its own
+installer (`~/.pi/agent/bin/pi`); a system install needs the toolbox's
+`sudo` and a git checkout of this repository. `./autoinstall.sh` lists whatever
+is missing before it installs anything (an older Node is a warning, not a
+stop).
 
 ## Install
 
@@ -52,11 +54,13 @@ step. `./autoinstall.sh --help` lists everything.
 | `-y`, `--yes` / `--no-color` | No confirmation / plain output |
 
 Before an install it lists every requirement that is missing (Node, a
-working `bwrap`, Pi's agent dir, `sudo` for `--system`) in one go, and when
+working `bwrap`, `sha256sum`, `timeout`, `find`, `getent`, `git`, Pi's agent
+dir and its `bin/pi`, `sudo` for `--system`) in one go, and when
 a system install would change the floors of the installed `system.conf`
 (a `--policy strict` you chose earlier, say) it shows the change and asks.
-Exit status: 0 done, 2 wrong usage, 3 a requirement is missing, otherwise
-`install.sh`'s own.
+A yes/no question left without input (a closed or exhausted stdin) is
+answered no. Exit status: 0 done, 1 an error (its own, such as `install.sh` not found,
+or `install.sh`'s), 2 wrong usage, 3 a requirement is missing.
 
 **`./autoinstall.sh --diff`** compares what you have with the defaults of
 the checkout, section by section, and writes nothing (you make the changes
@@ -64,7 +68,7 @@ by hand: the files are yours):
 
 | Section | Compared with | Reports |
 |---|---|---|
-| `config` | `share/config.example` and the launcher's defaults | **MISSING** keys the template documents and your file does not mention (added since it was created), **NOT ACCEPTED** lines the launcher stops at (every one, with its reason), **OUTDATED** comments that show an older default, **CUSTOM** values that differ from the default (your choices, nothing to do) |
+| `config` | `share/config.example` and the launcher's defaults | **MISSING** keys the template documents and your file does not mention (added since it was created), **NOT ACCEPTED** lines the launcher stops at (every line its parser refuses, with its reason, and every `env.pass`, `agent.rw` and `agent.tmp` entry it refuses; mount and `hide` targets are judged when the launcher runs: `pi-guarded --check`), **OUTDATED** comments that show an older default, **CUSTOM** values that differ from the default (your choices, nothing to do) |
 | `auto.conf` | what an install would detect now | lines a reinstall would add or remove |
 | `env` | the launcher's rules | the variable names (never a value), names it refuses, lines that are not `KEY=VALUE`, a mode other than 600 |
 | `allow.json` | the guard's own loader | rules it loads and rules it skips |
@@ -81,10 +85,25 @@ The guard, its manifest, the launcher, `AGENTS.md` and `system.conf` go to the
 immutable host's), owned by root: without the toolbox's `sudo` password no
 process of yours can change them, so the manifest is a real trust anchor.
 
-- Only `install-system.sh` runs as root, and it runs no code from the
+- Only `install-system.sh` runs as root, and it runs no other code from the
   repo: the stage is built and self-tested as you, then root checks it holds
   regular files in the expected layout, copies it, sets `root:root`, `0644`/
   `0755`, writes the manifest and swaps it in.
+- **Only committed code reaches root.** A session working on this
+  repository could have edited what gets installed (its `.git` is
+  read-only, so it cannot commit the change). Before staging, and again
+  before `sudo`, `install.sh` checks with git (its system and global
+  configuration ignored, no fsmonitor, hooks, pager or filters run) that the
+  checkout is the top of its repository and that `install.sh`,
+  `install-system.sh`, `bin/`, `extensions/`, `policies/` and `share/` are
+  byte for byte its last commit: a modified, deleted, staged-but-uncommitted,
+  untracked or ignored file there, a link, a directory that is no git
+  checkout, a missing `git` or a repository git refuses (`safe.directory`)
+  stops it before anything changes. Root then runs a copy of
+  `install-system.sh` taken from that commit (`git cat-file`), written to a
+  private file in `~/.cache/pi-guard` (never the shared `/tmp`), whose
+  sha256 is printed; never the file in the checkout. `--uninstall` needs the
+  git checkout too (root runs the committed copy), not a clean tree.
 - Your side gets links: `~/.pi/agent/extensions/pi-security-guard` (so a plain
   `pi` loads the root-owned guard), `~/.local/bin/pi-guarded`
   and, when you have none of your own, `~/.pi/agent/AGENTS.md`.
@@ -157,8 +176,9 @@ Only sockets are forwarded, never key files:
 - **SSH:** the socket `SSH_AUTH_SOCK` names (keychain, the systemd
   `ssh-agent.socket`, gpg-agent's) is bound to
   `/run/user/<uid>/ssh-agent.socket`, plus `~/.ssh/known_hosts` read-only
-  (also under the passwd home when `$HOME` is a toolbox home inside it, since
-  OpenSSH expands `~` with the passwd entry). `~/.ssh/config` is not: a
+  (when `$HOME` is a toolbox home inside the passwd home, OpenSSH expands
+  `~` with the passwd entry: the file is bound under the passwd home only
+  when the session's passwd entry could not name `$HOME`). `~/.ssh/config` is not: a
   `Host` alias in a remote URL does not resolve.
 - The synthesized `~/.gitconfig` then carries `gpg.format`,
   `user.signingkey` (an SSH key path becomes `key::<public key>`) and
@@ -184,9 +204,11 @@ to verify the whole chain. It detects, into `~/.config/pi-guard/auto.conf`
   protected ones (`~/.config/...`, `~/.composio`, ...) are listed, not mounted;
 - the toolchain homes (`mount.tool=`): `CARGO_HOME` (`~/.cargo`),
   `RUSTUP_HOME` (`~/.rustup`), the first `GOPATH` entry (`~/go`),
-  `BUN_INSTALL` (`~/.bun`), uv's data directory and the pnpm store under
+  `BUN_INSTALL` (`~/.bun`), uv's data directory, the pnpm store under
   `PNPM_HOME`, when they are under the home and look like that tool's
-  directory. They are mounted read-only, so what is installed runs and a
+  directory, and, when `pipenv` is installed, the directory it keeps its
+  virtualenvs in (`WORKON_HOME`, by default `~/.local/share/virtualenvs`).
+  Nothing detected is mounted read-write. They are mounted read-only, so what is installed runs and a
   session writes nothing there; `setting.tool_homes=rw` lets it download and
   build into them (see [Caches and toolchain homes](PI-GUARDED.md#caches-and-toolchain-homes));
 - the version managers (pyenv, nvm, volta, mise, asdf, sdkman), mounted
@@ -197,7 +219,10 @@ to verify the whole chain. It detects, into `~/.config/pi-guard/auto.conf`
 - the variables `mcp.json`/`models.json` interpolate (`${WP_TOKEN}`) and the
   exported `*_API_KEY`/`*_API_TOKEN` ones, passed **by name**: values are read
   from the shell that starts `pi-guarded`, never stored;
-- the state directories Pi Packages keep in the agent dir (writable).
+- the state directories Pi Packages keep in the agent dir (writable),
+  except what the launcher keeps read-only (its `AGENT_RO_FORCED` list:
+  `npm/`, `git/`, `extensions/`, `bin/`, `install/`, `skills/`, `prompts/`,
+  `themes/`, `agents/`, `workflows/`) and what it already makes writable.
 
 The site of the guard (`site.json`: this home and its `/home` ↔ `/var/home`
 spelling) is detected the same way. Your own `~/.config/pi-guard/config` is
@@ -242,13 +267,14 @@ checkout. It changes nothing and exits 1 on any problem (each one printed as
   the launcher, `AGENTS.md`, that `system.conf` holds only lines
   `install.sh` writes, and that `~/.pi/agent/extensions/pi-security-guard`
   and `~/.local/bin/pi-guarded` link to `/opt/pi-guard`;
-- user install: the manifest, that the guard directory has no writable
-  entry, and `ext-agent.mjs` and `settings.base.json` against the checkout;
+- user install: the manifest and that the guard directory has no writable
+  entry;
+- both: `ext-agent.mjs` and `settings.base.json` against the checkout;
 - both: the guard's self-test in every policy mode, that its `site.json`
   names this home, every guard and policy file against the checkout (an
   older or edited install shows here), the launcher on `PATH`, that
-  `settings.json` keeps the security keys, and that `bwrap`, `timeout` and
-  `sha256sum` are installed.
+  `settings.json` keeps the security keys, and that `bwrap`, `timeout`,
+  `sha256sum` and `git` are installed.
 
 `pi-guarded --check` is the other half: it proves the chain in a real
 sandbox ([PI-GUARDED.md](PI-GUARDED.md#after-an-update-pi-guarded---check)).
@@ -266,7 +292,8 @@ removes the guard, the launcher and the manifest.
   would be removed.
 - `./install.sh [--system] --uninstall` removes the guard, the launcher,
   `auto.conf` and `~/.local/share/pi-guard` (and the `AGENTS.md` link of a
-  system install); with `--system` also `/opt/pi-guard`, through `sudo`. It
+  system install); with `--system` also `/opt/pi-guard`, through `sudo`
+  (the committed `install-system.sh`, so only from the git checkout). It
   keeps your `config`, `env`, `AGENTS.md` and `settings.json`.
 - After a Pi update or a new package, run `pi-guarded --check`
   ([PI-GUARDED.md](PI-GUARDED.md#updating-pi-and-its-packages)).

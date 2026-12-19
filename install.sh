@@ -46,14 +46,27 @@ set -e # Exit on first error
 #
 # Detected: the home's symlinked spellings (/home -> /var/home), the PATH
 # directories under the home and the tool roots their links point into, the
-# variables mcp.json/models.json reference and the exported *_API_KEY/_TOKEN
-# ones (by name; values are read from your shell at each launch), and the
-# state directories Pi Packages keep in the agent dir.
+# variables mcp.json/models.json reference and the exported *_API_KEY and
+# *_API_TOKEN ones (by name; values are read from your shell at each
+# launch), and the state directories Pi Packages keep in the agent dir.
 #
 # --enforce-settings writes the security keys (defaultProjectTrust=ask,
 # defaultTools, enableInstallTelemetry=false) into ~/.pi/agent/settings.json,
 # after a backup, and drops keys that run commands or load code. A missing
 # settings.json is always created with them.
+
+# First thing, builtins only: the launcher's clean PATH (sanitize_path: no
+# relative element, nothing of the current directory's project, nothing a
+# session writes), so no command below is one a project put on PATH.
+INSTALL_HERE="${BASH_SOURCE[0]%/*}"
+[ "$INSTALL_HERE" != "${BASH_SOURCE[0]}" ] || INSTALL_HERE=.
+if [ -f "$INSTALL_HERE/bin/pi-guarded" ]; then
+    # shellcheck source=bin/pi-guarded
+    PI_GUARD_PATH_ONLY=1 source "$INSTALL_HERE/bin/pi-guarded"
+else
+    printf '[install] ERROR: run install.sh from its checkout (no bin/pi-guarded next to it)\n' >&2
+    exit 1
+fi
 
 REPO_ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 SHARE_DIR="$REPO_ROOT/share"
@@ -71,7 +84,7 @@ HOME_REAL=$(readlink -f "$HOME")
 # shellcheck source=bin/pi-guarded
 HOST_HOME_REAL=$(source "$LAUNCHER" && printf '%s' "$HOST_HOME_REAL")
 SYSTEM_DIR=/opt/pi-guard
-# Test seam (tests/native-guarded.test.sh), as in pi-guarded and
+# Test seam (tests/pi-guarded.test.sh), as in pi-guarded and
 # install-system.sh: never honored for root.
 SYSTEM_TEST=false
 if [ "${PI_DOCKERIZED_TEST:-}" = 1 ] && [ -n "${PI_GUARD_SYSTEM_DIR:-}" ] && [ "$(id -u)" != 0 ]; then
@@ -140,14 +153,123 @@ show_log_problems() {
     fi
 }
 
-# Run the root half: sudo, or (test seam) directly.
+# --- the root step: only what this checkout's last commit holds -------------------
+# What --system installs root-owned (the launcher, the guard, its policies,
+# AGENTS.md, the settings support) is built from this checkout, and
+# install-system.sh runs as root: a session working on this repository may
+# have edited any of them (its .git is read-only, so it cannot commit a
+# change of its own). So the checkout must be exactly its last commit for
+# the paths the install reads, and root runs a copy of install-system.sh
+# taken from that commit, never the file in the checkout.
+ROOT_STEP_PATHS=(install.sh install-system.sh bin extensions policies share)
+# git with nothing that could run a program or point it elsewhere: no system
+# or global configuration (their filters, fsmonitor, pager, safe.directory
+# exceptions), no fsmonitor or hooks of the checkout's own config, no
+# replace refs, no variable naming another repository. The commands below
+# run no filter of the checkout's either (hash-object --no-filters).
+safe_git() {
+    env -u GIT_DIR -u GIT_WORK_TREE -u GIT_COMMON_DIR -u GIT_INDEX_FILE -u GIT_OBJECT_DIRECTORY \
+        -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u GIT_NAMESPACE -u GIT_CEILING_DIRECTORIES \
+        -u GIT_DISCOVERY_ACROSS_FILESYSTEM -u GIT_CONFIG -u GIT_CONFIG_PARAMETERS -u GIT_CONFIG_COUNT \
+        -u GIT_EXEC_PATH -u GIT_EXTERNAL_DIFF -u GIT_PAGER -u GIT_SSH -u GIT_SSH_COMMAND -u GIT_ASKPASS \
+        -u GIT_REPLACE_REF_BASE -u GIT_TRACE -u GIT_TRACE2 -u GIT_TRACE2_EVENT -u GIT_TRACE2_PERF \
+        GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_NO_REPLACE_OBJECTS=1 GIT_OPTIONAL_LOCKS=0 \
+        GIT_TERMINAL_PROMPT=0 HOME=/nonexistent XDG_CONFIG_HOME=/nonexistent \
+        git --no-pager -c core.fsmonitor= -c core.hooksPath=/dev/null -c core.untrackedCache=false \
+        -C "$REPO_ROOT" "$@"
+}
+# Fails (die) unless REPO_ROOT is the top of a git checkout whose files under
+# ROOT_STEP_PATHS are byte for byte its HEAD: nothing modified, deleted,
+# staged and not committed, untracked or ignored there, no link.
+# REPO_ROOT is the top of a git checkout git accepts, with a commit.
+root_step_repo() {
+    local top
+    command -v git >/dev/null 2>&1 ||
+        die "git is needed to verify this checkout before the root step: install git in the toolbox"
+    top=$(safe_git rev-parse --show-toplevel 2>&1) ||
+        die "git cannot verify $REPO_ROOT (${top##*$'\n'}): install.sh --system runs only from a git checkout of pi-guarded that is yours"
+    [ "$(readlink -f "$top")" = "$(readlink -f "$REPO_ROOT")" ] ||
+        die "$REPO_ROOT is not the top of its git checkout ($top): install.sh --system runs only from the checkout itself"
+    safe_git rev-parse -q --verify 'HEAD^{commit}' >/dev/null ||
+        die "the checkout in $REPO_ROOT has no commit to install from"
+}
+root_step_check() {
+    local out entry meta mode type sha path n=0 i=0
+    local -a paths=() shas=() got=()
+    root_step_repo
+    # Untracked files, ignored ones included: the stage copies every guard
+    # file it finds.
+    out=$(safe_git ls-files -z --others -- "${ROOT_STEP_PATHS[@]}" | tr '\0' '\n') ||
+        die "git cannot list the files of $REPO_ROOT"
+    [ -z "$out" ] ||
+        die "files git does not track in $REPO_ROOT: $(head -n 3 <<<"$out" | paste -s -d' ' -) (move them out, or commit them, then run again)"
+    # The committed files, then what the index holds: the same list.
+    while IFS= read -r -d '' entry; do
+        meta="${entry%%$'\t'*}"
+        path="${entry#*$'\t'}"
+        read -r mode type sha <<<"$meta"
+        [ "$type" = blob ] && { [ "$mode" = 100644 ] || [ "$mode" = 100755 ]; } ||
+            die "$path is committed as $type $mode (a link or a submodule): refusing the root step"
+        [ -f "$REPO_ROOT/$path" ] && [ ! -L "$REPO_ROOT/$path" ] ||
+            die "$path is missing or not a regular file in $REPO_ROOT: restore it (git -C $REPO_ROOT status)"
+        paths+=("$path")
+        shas+=("$sha")
+    done < <(safe_git ls-tree -r -z HEAD -- "${ROOT_STEP_PATHS[@]}")
+    [ "${#paths[@]}" -gt 0 ] || die "git lists no file of the install in $REPO_ROOT"
+    out=$(safe_git ls-files -z -- "${ROOT_STEP_PATHS[@]}" | tr '\0' '\n' | LC_ALL=C sort)
+    [ "$out" = "$(printf '%s\n' "${paths[@]}" | LC_ALL=C sort)" ] ||
+        die "the index of $REPO_ROOT holds changes not committed (git -C $REPO_ROOT status): commit or restore them, then run again"
+    # The bytes in the checkout, hashed as git stores them, without filters.
+    mapfile -t got < <(printf '%s\n' "${paths[@]}" | safe_git hash-object --no-filters --stdin-paths)
+    [ "${#got[@]}" = "${#paths[@]}" ] || die "git cannot hash the files of $REPO_ROOT"
+    out=""
+    for ((i = 0; i < ${#paths[@]}; i++)); do
+        if [ "${got[$i]}" != "${shas[$i]}" ]; then
+            out+="${paths[$i]} "
+            n=$((n + 1))
+        fi
+    done
+    [ "$n" = 0 ] ||
+        die "$n file(s) differ from the last commit in $REPO_ROOT: ${out% } (git -C $REPO_ROOT diff HEAD): the root step installs only committed files; review them, commit or restore them, then run again"
+    info "root step: $REPO_ROOT matches its commit $(safe_git rev-parse --short HEAD) for ${ROOT_STEP_PATHS[*]}"
+}
+
+# install-system.sh as the last commit holds it, written to a private file
+# of the launcher's state dir (never the /tmp a toolbox shares with the host):
+# what root runs. Prints its path.
+ROOT_SCRIPT=""
+root_step_script() {
+    local dir="$HOME_REAL/.cache/pi-guard" sum
+    mkdir -p "$dir"
+    chmod 700 "$dir"
+    ROOT_SCRIPT=$(mktemp "$dir/install-system.XXXXXX")
+    safe_git cat-file blob HEAD:install-system.sh >"$ROOT_SCRIPT" ||
+        die "cannot read install-system.sh from the last commit"
+    chmod 0500 "$ROOT_SCRIPT"
+    sum=$(sha256sum <"$ROOT_SCRIPT" | cut -c1-64)
+    info "root step: install-system.sh of commit $(safe_git rev-parse --short HEAD), sha256 $sum"
+}
+
+# Run the root half: sudo on the committed install-system.sh, or (test seam)
+# the checkout's directly; PI_GUARD_TEST_ROOT_STEP=1 runs the real check and
+# the committed copy, without sudo.
 run_system() {
-    if [ "$SYSTEM_TEST" = true ]; then
+    local status=0
+    if [ "$SYSTEM_TEST" = true ] && [ "${PI_GUARD_TEST_ROOT_STEP:-}" != 1 ]; then
         bash "$REPO_ROOT/install-system.sh" "$@"
-    else
-        info "root step: sudo $REPO_ROOT/install-system.sh $1 (asks for your password)"
-        sudo -- "$REPO_ROOT/install-system.sh" "$@"
+        return 0
     fi
+    # Removing reads nothing of the checkout but the committed script.
+    if [ "$1" = uninstall ]; then root_step_repo; else root_step_check; fi
+    root_step_script
+    if [ "$SYSTEM_TEST" = true ]; then
+        bash "$ROOT_SCRIPT" "$@" || status=$?
+    else
+        info "root step: sudo install-system.sh $1 (asks for your password)"
+        sudo -- "$ROOT_SCRIPT" "$@" || status=$?
+    fi
+    rm -f "$ROOT_SCRIPT"
+    [ "$status" = 0 ] || exit "$status"
 }
 
 remove_user_guard() {
@@ -169,7 +291,14 @@ if [ "$UNINSTALL" = true ] && [ "$DRY_RUN" = true ]; then
     info "dry run: nothing removed"
     exit 0
 fi
+# The root step's checks before anything changes (run_system repeats them).
+root_step_early() {
+    [ "$SYSTEM" = true ] || return 0
+    [ "$SYSTEM_TEST" = true ] && [ "${PI_GUARD_TEST_ROOT_STEP:-}" != 1 ] && return 0
+    if [ "$1" = uninstall ]; then root_step_repo; else root_step_check; fi
+}
 if [ "$UNINSTALL" = true ]; then
+    root_step_early uninstall
     remove_user_guard
     rm -f "$BIN_DIR/pi-guarded" "$CONFIG_DIR/auto.conf"
     [ "$(readlink "$AGENT_DIR/AGENTS.md" 2>/dev/null)" = "$SYSTEM_DIR/AGENTS.md" ] && rm -f "$AGENT_DIR/AGENTS.md"
@@ -243,6 +372,8 @@ do_check() {
         check_guard "$SYSTEM_DIR/guard"
         check_same "$LAUNCHER" "$SYSTEM_DIR/bin/pi-guarded"
         check_same "$SHARE_DIR/AGENTS.md" "$SYSTEM_DIR/AGENTS.md"
+        check_same "$SHARE_DIR/ext-agent.mjs" "$SYSTEM_DIR/ext-agent.mjs"
+        check_same "$SHARE_DIR/settings.base.json" "$SYSTEM_DIR/settings.base.json"
         if grep -Evq '^[[:space:]]*(#.*)?$|^setting\.(security_policy=(strict|balanced|off)|git_readonly=true|git_hardening=true|network=none)$' \
             "$SYSTEM_DIR/system.conf"; then
             problem "$SYSTEM_DIR/system.conf holds settings install.sh never writes (reinstall)"
@@ -286,7 +417,7 @@ do_check() {
         check "$AGENT_DIR/settings.json" >/dev/null 2>&1; then
         problem "$AGENT_DIR/settings.json loosens the sandbox: pi-guarded refuses to start (install.sh --enforce-settings)"
     fi
-    for out in bwrap timeout sha256sum; do
+    for out in bwrap timeout sha256sum git; do
         command -v "$out" >/dev/null 2>&1 || problem "$out is not installed: pi-guarded cannot start"
     done
     if [ "$CHECK_PROBLEMS" -gt 0 ]; then
@@ -301,7 +432,7 @@ if [ "$CHECK" = true ]; then
 fi
 
 # --- prerequisites -------------------------------------------------------------
-for tool in node bwrap sha256sum find getent; do
+for tool in node bwrap sha256sum timeout find getent git; do
     command -v "$tool" >/dev/null 2>&1 || die "$tool is required"
 done
 [ -d "$AGENT_DIR" ] || die "no Pi agent dir at $AGENT_DIR (install and run Pi once first)"
@@ -387,14 +518,15 @@ install_root() {
 # auto.conf on stdout: settings derived from this shell and this agent dir.
 detect_auto_conf() {
     local d real link target root entry name joined
-    local -a entries=() path_out=() ro=() rw=() rw_agent=() names=() skipped=() tools=()
+    local -a entries=() path_out=() ro=() rw_agent=() names=() skipped=() tools=()
     local -A seen_ro=() seen_path=() seen_name=()
 
     # Toolchain homes, as this shell names them: cargo's, go's and bun's (one
     # that exists, or whose tool is installed and will make it), and pnpm's
-    # store. Read-write in the sandbox, so downloads and build caches stay in
-    # the toolbox. A directory that looks like nothing a toolchain made (a
-    # GOPATH pointed at ~/Documents) is left out.
+    # store. Read-only in the sandbox by default (setting.tool_homes=rw lets
+    # downloads and build caches stay in the toolbox). A directory that looks
+    # like nothing a toolchain made (a GOPATH pointed at ~/Documents) is left
+    # out.
     local spec tool gopath="${GOPATH:-}"
     gopath="${gopath%%:*}"
     # rustup's toolchains (rust-analyzer and clippy are components there, and a
@@ -453,11 +585,18 @@ detect_auto_conf() {
         fi
         [ -z "${seen_ro[$d]:-}" ] && ro+=("$d") && seen_ro[$d]=1
     done
-    # pipenv keeps every project's virtualenv in one directory of the home:
-    # read-write, so `pipenv install` works in the session.
+    # pipenv keeps every project's virtualenv in one directory of the home
+    # (WORKON_HOME): a toolchain home like the others, read-only by default
+    # (the project's virtualenv runs; `pipenv install` is done outside, or
+    # with setting.tool_homes=rw), its virtualenvs' bin/ read-only either way
+    # when they are on PATH.
     d=$(readlink -m "${WORKON_HOME:-${XDG_DATA_HOME:-$HOME_REAL/.local/share}/virtualenvs}")
     if under_home "$d" && [ -d "$d" ] && command -v pipenv >/dev/null 2>&1; then
-        if tool_home_ok "$d"; then rw+=("$d"); else skipped+=("$(tilde "$d") for pipenv (protected location)"); fi
+        if tool_home_ok "$d"; then
+            in_tool_home "$d" || tools+=("$d")
+        else
+            skipped+=("$(tilde "$d") for pipenv (protected location)")
+        fi
     fi
 
     # PATH: system directories stay (the root is there read-only), home
@@ -511,28 +650,6 @@ detect_auto_conf() {
     [[ " ${path_out[*]} " == *" /usr/bin "* ]] || path_out+=(/usr/bin)
     [[ " ${path_out[*]} " == *" /bin "* ]] || path_out+=(/bin)
 
-    # A read-write mount may hold no PATH directory (the launcher refuses the
-    # whole configuration then): one that does is shown read-only instead.
-    local clash
-    local -a rw_kept=()
-    for d in "${rw[@]}"; do
-        clash=""
-        for entry in "${path_out[@]}"; do
-            real=$(readlink -m "${entry/#\~/$HOME_REAL}")
-            if [ "$real" = "$d" ] || [[ "$real" == "$d"/* ]] || [[ "$d" == "$real"/* ]]; then
-                clash=1
-                break
-            fi
-        done
-        if [ -n "$clash" ]; then
-            skipped+=("$(tilde "$d") read-write (a PATH directory is inside it; mounted read-only)")
-            [ -z "${seen_ro[$d]:-}" ] && ro+=("$d") && seen_ro[$d]=1
-        else
-            rw_kept+=("$d")
-        fi
-    done
-    rw=("${rw_kept[@]}")
-
     # Variables: what mcp.json/models.json interpolate, and exported API keys.
     for d in "$AGENT_DIR/mcp.json" "$AGENT_DIR/models.json"; do
         [ -f "$d" ] || continue
@@ -544,14 +661,23 @@ detect_auto_conf() {
         names+=("$name")
     done < <(compgen -e | grep -E '_API_(KEY|TOKEN)$' | LC_ALL=C sort)
 
-    # Pi Packages' state directories in the agent dir.
+    # Pi Packages' state directories in the agent dir. What the launcher keeps
+    # read-only (AGENT_RO_FORCED) or already makes writable (AGENT_RW_DEFAULT)
+    # comes from the launcher itself: an entry it refuses in agent.rw would
+    # stop every launch.
+    local -A agent_fixed=()
+    while IFS= read -r entry; do
+        [ -n "$entry" ] && agent_fixed[$entry]=1
+    done < <(
+        # shellcheck source=bin/pi-guarded
+        source "$LAUNCHER" && printf '%s\n' "${AGENT_RO_FORCED[@]}" "${AGENT_RW_DEFAULT[@]}"
+    )
+    [ "${#agent_fixed[@]}" -gt 0 ] || die "cannot read the agent-dir lists of $LAUNCHER"
     for entry in "$AGENT_DIR"/*/; do
         [ -d "$entry" ] || continue
         entry="${entry%/}"
         entry="${entry##*/}"
-        case "$entry" in
-        sessions | npm | git | extensions | bin | install | skills | prompts | themes | agents) continue ;;
-        esac
+        [ -n "${agent_fixed[$entry]:-}" ] && continue
         [ -L "$AGENT_DIR/$entry" ] && continue
         rw_agent+=("$entry")
     done
@@ -627,17 +753,14 @@ detect_auto_conf() {
         kept="$d"
         printf 'mount.ro=%s\n' "$(tilde "$d")"
     done < <(printf '%s\0' "${ro[@]}" | LC_ALL=C sort -z -u)
-    printf '\n# Toolchain homes: read-only in the session (what is installed runs).\n'
+    printf '\n# Toolchain homes (cargo, go, bun, pnpm store, rustup, uv, pipenv\n'
+    printf '# virtualenvs): read-only in the session (what is installed runs).\n'
     printf '# setting.tool_homes=rw in config lets a session download and build into\n'
     printf '# them; their program directories (bin) stay read-only in every mode:\n'
     printf '# install tools there yourself, outside the session.\n'
     for d in "${tools[@]}"; do printf 'mount.tool=%s\n' "$(tilde "$d")"; done
-    if [ "${#rw[@]}" -gt 0 ]; then
-        printf '\n# Read-write: virtualenvs a tool keeps in the home.\n'
-        for d in "${rw[@]}"; do printf 'mount.rw=%s\n' "$(tilde "$d")"; done
-    fi
     printf '\n# Variables passed by name from the shell that starts pi-guarded\n'
-    printf '# (mcp.json/models.json references and exported *_API_KEY/_TOKEN).\n'
+    printf '# (mcp.json/models.json references and exported *_API_KEY/*_API_TOKEN).\n'
     for name in "${names[@]}"; do
         [ -n "${seen_name[$name]:-}" ] && continue
         seen_name[$name]=1
@@ -782,6 +905,8 @@ chmod 700 "$CACHE_DIR"
 
 if [ "$SYSTEM" = true ]; then
     # --- 1s. stage everything as the user, self-test it, hand it to root ------
+    # Only from a checkout that is exactly its last commit (root_step_check).
+    root_step_early install
     stage=$(mktemp -d "$CACHE_DIR/stage.XXXXXX")
     trap 'rm -rf "$stage" "$stage.sha256"' EXIT
     build_guard "$stage/guard"

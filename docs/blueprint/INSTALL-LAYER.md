@@ -6,12 +6,16 @@ guide: [docs/INSTALL.md](../INSTALL.md).
 
 ## 1. Installer (`install.sh`)
 
-### 1.1 Globals and options (`install.sh:58-131`)
+### 1.1 Globals and options (`install.sh:58-145`)
 
 - **What:** decides the action (install, `--check`, `--dry-run`,
   `--print-auto-conf`, `--uninstall`) and the mode (`--system` or user), and
   sets the paths every later step uses.
 - **How:**
+  - First thing (`:61-69`), with builtins only, it sources the launcher with
+    `PI_GUARD_PATH_ONLY=1`, which runs `sanitize_path` and returns: no
+    command of the installer comes from the project's or a session-writable
+    `PATH` entry (`autoinstall.sh` does the same, `AUTO_HERE`).
   - Paths derive from the caller's environment: `AGENT_DIR` from
     `PI_CODING_AGENT_DIR` or `~/.pi/agent`, `DATA_DIR` from `XDG_DATA_HOME`,
     `CONFIG_DIR` from `XDG_CONFIG_HOME`, `BIN_DIR=~/.local/bin`,
@@ -20,17 +24,19 @@ guide: [docs/INSTALL.md](../INSTALL.md).
     stays sourceable for that), so installer and launcher agree on the host
     home.
   - Test seam: `PI_GUARD_SYSTEM_DIR` replaces `/opt/pi-guard` only with
-    `PI_DOCKERIZED_TEST=1` and a non-root caller (`:76`).
+    `PI_DOCKERIZED_TEST=1` and a non-root caller (`:90`);
+    `PI_GUARD_TEST_ROOT_STEP=1` makes such a test run the real root-step
+    checks too.
   - The floors (`--policy`, `--git-writable`, `--network-none`) require
-    `--system` (`:124-126`); `--check` takes no other option but `--system`
-    (`:127-131`).
+    `--system` (`:137-139`); `--check` takes no other option but `--system`
+    (`:140-145`).
 - **Why:** the user side must be installed from the shell Pi runs in (its
   `PATH` and exported variables are detected), and the root step must not
   depend on that environment.
 
 | Option | Effect | Why |
 |---|---|---|
-| `--system` | stage + `install-system.sh` through `sudo`; the user side gets links | root ownership makes the manifest a trust anchor |
+| `--system` | stage + the committed `install-system.sh` through `sudo`, from a clean git checkout (§1.4); the user side gets links | root ownership makes the manifest a trust anchor |
 | `--policy MODE` | `setting.security_policy` floor in `system.conf` and `minPolicy` in `site.json` | the mode floor reaches a plain `pi` too |
 | `--git-writable` | leaves `setting.git_readonly=true` out of `system.conf` | the user config decides about a writable `.git` |
 | `--network-none` | `setting.network=none` floor | no network in any session |
@@ -41,18 +47,18 @@ guide: [docs/INSTALL.md](../INSTALL.md).
 | `--check` | `do_check`: read-only verification, exit 1 on a problem | §1.6 |
 | `--uninstall` | removes the user side (and `/opt/pi-guard` with `--system`) | keeps `config`, `env`, `AGENTS.md`, `settings.json` |
 
-### 1.2 Prerequisites (`:303-331`) — `[CORE]` + `[AGENT-SPECIFIC]`
+### 1.2 Prerequisites (`:434-463`) — `[CORE]` + `[AGENT-SPECIFIC]`
 
-- **What:** `node bwrap sha256sum find getent` on `PATH`; the agent dir;
+- **What:** `node bwrap sha256sum timeout find getent git` on `PATH`; the agent dir;
   a managed Pi at `~/.pi/agent/bin/pi`; `bwrap --ro-bind / / --unshare-user
   true` must succeed.
-- **How:** `is_protected` (`:316`), `env_name_ok` (`:321`) and `tool_home_ok`
-  (`:328`) run in subshells that source the launcher and call
+- **How:** `is_protected` (`:447`), `env_name_ok` (`:452`) and `tool_home_ok`
+  (`:459`) run in subshells that source the launcher and call
   `protected_source`, `env_key_forbidden` and `persistence_fixed`.
 - **Why:** the installer never proposes a mount or a variable the launcher
   would refuse.
 
-### 1.3 Detection: `site_json` (`:342`) and `detect_auto_conf` (`:388`) — `[CORE]` + `[AGENT-SPECIFIC]`
+### 1.3 Detection: `site_json` (`:473`) and `detect_auto_conf` (`:519`) — `[CORE]` + `[AGENT-SPECIFIC]`
 
 **`site_json`**
 
@@ -68,13 +74,11 @@ guide: [docs/INSTALL.md](../INSTALL.md).
 
 | Detection | Key written | Detail |
 |---|---|---|
-| Toolchain homes: cargo, rustup, go (first `GOPATH` entry), bun, uv's data dir, the pnpm store | `mount.tool=` | under the home, looks like that tool's directory, passes `tool_home_ok` |
+| Toolchain homes: cargo, rustup, go (first `GOPATH` entry), bun, uv's data dir, the pnpm store, pipenv's virtualenvs (`WORKON_HOME`, default `~/.local/share/virtualenvs`, when `pipenv` is on `PATH`) | `mount.tool=` | under the home, looks like that tool's directory (pipenv: the directory, made when missing), passes `tool_home_ok`, not inside another toolchain home |
 | Version managers: pyenv, nvm, volta, mise, asdf, sdkman | `mount.ro=` | only when the manager's marker directory exists |
-| pipenv virtualenvs | `mount.rw=` | the directory it keeps every project's venv in |
-| `PATH` | `setting.path=`, `mount.ro=` | home directories mounted read-only, with the tool roots their links point into (`install_root`, `:374`); hidden places dropped; protected ones listed as `# Not mounted` |
-| rw/PATH clash | rw → ro | a writable mount may hold no PATH directory |
-| Variables | `env.pass=` | what `mcp.json`/`models.json` interpolate and the exported `*_API_KEY`/`*_TOKEN`; refused names are commented out |
-| Pi packages' state | `agent.rw=` | every unknown directory of the agent dir, plus what installed packages will write (`memory`, `agent-memory`, …) |
+| `PATH` | `setting.path=`, `mount.ro=` | home directories mounted read-only, with the tool roots their links point into (`install_root`, `:505`); hidden places dropped; protected ones listed as `# Not mounted` |
+| Variables | `env.pass=` | what `mcp.json`/`models.json` interpolate and the exported `*_API_KEY`/`*_API_TOKEN`; refused names are commented out |
+| Pi packages' state | `agent.rw=` | every directory of the agent dir the launcher neither keeps read-only (`AGENT_RO_FORCED`, read from the launcher itself: `workflows/`, `skills/`, …) nor already makes writable (`AGENT_RW_DEFAULT`), plus what installed packages will write (`memory`, `agent-memory`, …) |
 | Pi packages' settings | `config.rw=` / `config.ro=` | one directory of `~/.config` per package: plain preferences `rw`; code or keys (`rpiv-workflow`, `rpiv-web-tools`) `ro` |
 
 - **Why:** the sandbox shows only what is mounted. This detection makes
@@ -83,7 +87,7 @@ guide: [docs/INSTALL.md](../INSTALL.md).
   `models.json`) where claude reads `~/.claude.json`; `agent.rw` and
   `config.ro/rw` have no claude counterpart.
 
-### 1.4 `build_guard` (`:700`) and the stage — `[CORE]`
+### 1.4 `build_guard` (`:823`) and the stage — `[CORE]`
 
 - **What:** copies `extensions/pi-security-guard/*.{ts,mjs,json}` and the
   vendored policies into a directory, writes `site.json`, runs
@@ -93,14 +97,43 @@ guide: [docs/INSTALL.md](../INSTALL.md).
   (never the shared `/tmp`); it gets the guard, `bin/pi-guarded`,
   `ext-agent.mjs`, `settings.base.json`, `AGENTS.md`, `system.conf` and
   `stage.sha256` (written next to the stage first so it does not list
-  itself), then `run_system install STAGE` (`:144`).
+  itself), then `run_system install STAGE` (`:256`).
+- **The root step (`:156-313`):** a session working on this repository could
+  have edited what gets installed (its `.git` is read-only, so it cannot
+  commit the change). So only committed code reaches root:
+  - `safe_git` (`:170`) runs git with no system or global config
+    (`GIT_CONFIG_NOSYSTEM`, `GIT_CONFIG_GLOBAL=/dev/null`, `HOME` and
+    `XDG_CONFIG_HOME` pointed nowhere), the caller's `GIT_*` variables
+    dropped, no replace objects, no pager, `core.fsmonitor` and
+    `core.hooksPath` emptied, untracked cache off: the repository's own
+    config can make it run nothing.
+  - `root_step_repo` (`:185`): `git` present, `rev-parse --show-toplevel`
+    equal to `REPO_ROOT` (not a checkout nested in another repository, not
+    a directory git refuses through `safe.directory`), and a `HEAD` commit.
+    Any failure stops the install.
+  - `root_step_check` (`:196`), over `ROOT_STEP_PATHS` (`install.sh`,
+    `install-system.sh`, `bin/`, `extensions/`, `policies/`, `share/`): no
+    untracked or ignored file there (`ls-files --others`); every `HEAD`
+    entry a regular file of mode 100644/100755; the index lists exactly
+    `HEAD`'s entries (no staged-but-uncommitted change); each working file
+    hashes (`hash-object --no-filters`) to its `HEAD` blob. It prints the
+    commit.
+  - `root_step_script` (`:241`) writes `HEAD`'s `install-system.sh` (`git
+    cat-file blob`) to a private `mktemp` file in `~/.cache/pi-guard`
+    (0500) and prints its sha256; `run_system` (`:256`) runs that copy
+    through `sudo` and deletes it. The checkout's own file never runs as
+    root.
+  - `root_step_early` (`:295`) runs the same checks before anything is
+    staged or removed; `run_system` repeats them right before `sudo`.
+    `--uninstall` needs only `root_step_repo` (a clean tree is not
+    required to remove).
 - **How (user):** the stage is a hidden directory in
   `~/.pi/agent/extensions/`, made read-only (`chmod -R a-w`), then renamed
   over the old guard; the manifest goes to `~/.local/share/pi-guard/`.
 - **Why:** what root installs was built and self-tested by the user first;
   root only copies and checks files.
 
-### 1.5 `system_conf` (`:687`) — floors — `[CORE]` / `[PARITY-CHECK]`
+### 1.5 `system_conf` (`:810`) — floors — `[CORE]` / `[PARITY-CHECK]`
 
 - **What:** `setting.security_policy=MODE`, `setting.git_readonly=true`
   (unless `--git-writable`), `setting.git_hardening=true` (always),
@@ -111,23 +144,24 @@ guide: [docs/INSTALL.md](../INSTALL.md).
   `--git-hardening-optional`; Pi has neither, and has no floors in a user
   install ([DIVERT.md](../../DIVERT.md) §5).
 
-### 1.6 `do_check` (`:233`) — read-only verification
+### 1.6 `do_check` (`:362`) — read-only verification
 
 - **What:** verifies the installed guard and changes nothing; every problem
   is a `PROBLEM:` line, exit 1 when there is one.
 - **How:**
   - System install: the launcher's `lock_check` (sourced), `check_manifest`
-    (`:193`: the file list equals the manifest, `sha256sum --strict -c`, no
-    symlink), `check_guard`, `check_same` of the launcher and `AGENTS.md`,
-    `system.conf` limited to the lines `install.sh` writes, and the
-    `extensions/pi-security-guard` and `~/.local/bin/pi-guarded` links.
+    (`:322`: the file list equals the manifest, `sha256sum --strict -c`, no
+    symlink), `check_guard`, `check_same` of the launcher, `AGENTS.md`,
+    `ext-agent.mjs` and `settings.base.json`, `system.conf` limited to the
+    lines `install.sh` writes, and the `extensions/pi-security-guard` and
+    `~/.local/bin/pi-guarded` links.
   - User install: `check_manifest` against `~/.local/share/pi-guard`, no
     writable entry in the guard, `check_guard`, `check_same` of
     `ext-agent.mjs` and `settings.base.json`.
-  - `check_guard` (`:214`): self-test in every mode, `site.json` names this
+  - `check_guard` (`:343`): self-test in every mode, `site.json` names this
     home, every guard and policy file equals the checkout's.
   - Both: the launcher on `PATH`, `ext-agent.mjs check` of `settings.json`,
-    and `bwrap`, `timeout`, `sha256sum` installed.
+    and `bwrap`, `timeout`, `sha256sum`, `git` installed.
 - **Why:** verification independent of the launcher, with no sandbox and no
   root.
 - **`[PARITY-CHECK]`:** claude's `install.sh check` also runs four smoke
@@ -136,27 +170,28 @@ guide: [docs/INSTALL.md](../INSTALL.md).
   installs, DIVERT.md §5). Run inside a sandbox, root's files show as uid
   65534 and the lock check fails.
 
-### 1.7 Main flow (`:775-928`)
+### 1.7 Main flow (`:902-1053`)
 
 | Step | Lines | What |
 |---|---|---|
-| 1s / 1 | 784 / 815 | the guard: staged and handed to root (system) or staged and swapped in (user) |
-| 2s / 2 | 808 / 831 | links to `/opt/pi-guard` (system: a user guard is removed first) or the support files and the launcher copy (user) |
-| 3 | 844 | `auto.conf` (via a temp file, 0600), `config` from `config.example` and `env` (0600) once |
-| 4 | 863 | `AGENTS.md`: linked to `/opt/pi-guard/AGENTS.md` (system) or written (user) when absent, identical, or `--force-agents` (backup kept) |
-| 5 | 885 | `settings.json`: `seed` when missing; `enforce` with `--enforce-settings` (backup) or a warning that the launcher will refuse it |
-| 6 | 905 | verify: `pi-guarded --check` and `pi-guarded --version` in `~/.cache/pi-guard/verify.*`; a failure is a warning with the relevant log lines |
+| 1s / 1 | 907 / 940 | the guard: staged and handed to root (system) or staged and swapped in (user) |
+| 2s / 2 | 933 / 956 | links to `/opt/pi-guard` (system: a user guard is removed first) or the support files and the launcher copy (user) |
+| 3 | 969 | `auto.conf` (via a temp file, 0600), `config` from `config.example` and `env` (0600) once |
+| 4 | 988 | `AGENTS.md`: linked to `/opt/pi-guard/AGENTS.md` (system) or written (user) when absent, identical, or `--force-agents` (backup kept) |
+| 5 | 1010 | `settings.json`: `seed` when missing; `enforce` with `--enforce-settings` (backup) or a warning that the launcher will refuse it |
+| 6 | 1030 | verify: `pi-guarded --check` and `pi-guarded --version` in `~/.cache/pi-guard/verify.*`; a failure is a warning with the relevant log lines |
 
 - **`[PARITY-CHECK]`:** the verification directory is in the toolbox home's
   `~/.cache/pi-guard` (claude uses `${TMPDIR:-/tmp}`); `resolve_project`
   admits exactly that empty `verify.*` directory.
 
-### 1.8 Uninstall (`:163-184`)
+### 1.8 Uninstall (`:285-313`)
 
 - **What:** removes `~/.pi/agent/extensions/pi-security-guard`,
   `~/.local/share/pi-guard`, `~/.local/bin/pi-guarded`, `auto.conf` and the
   `AGENTS.md` link (only when it points at `/opt/pi-guard`); with `--system`
-  `install-system.sh uninstall`. With `--dry-run` it only lists.
+  the committed `install-system.sh uninstall` (after `root_step_repo`,
+  before anything is removed). With `--dry-run` it only lists.
 - **Note:** without `--system` an existing `/opt/pi-guard` is reported, not
   removed.
 
@@ -167,8 +202,9 @@ guide: [docs/INSTALL.md](../INSTALL.md).
 | top | 15-37 | `SYSTEM_DIR=/opt/pi-guard`; `REQUIRED` file list; refuses a non-root caller unless the test seam; `PATH=/usr/sbin:/usr/bin:/sbin:/bin` | runs as root: nothing from the caller's `PATH` |
 | `check_tree` | 44 | only regular files and directories, the `REQUIRED` files present, the guard's `*.ts/*.mjs/*.json` at the top of `guard/`, its policies in `guard/policies/`, nothing else at any depth | a stage cannot smuggle a file, a link or a directory |
 | `check_digests` | 70 | the copy holds exactly what `stage.sha256` lists, with those contents | a stage swapped for a link during `cp` fails here |
+| `remove_tree` | 82 | removes a tree (made writable first under the test seam) | |
 | `install_tree` | 88 | `cp -R --no-preserve=all` into a new temp dir beside `/opt/pi-guard`, `check_tree` again, `check_digests`, `chown -R root:root`, dirs 0755, files 0644, launcher 0755, `manifest.sha256` (0444), then `mv --exchange -T` (two renames on coreutils < 9.5) | there is never a moment without `/opt/pi-guard`, and the old tree goes |
-| `uninstall` | 133 | removes `/opt/pi-guard` and a leftover `.old` | |
+| `uninstall` (a `case` branch) | 133-137 | `remove_tree` of `/opt/pi-guard` and a leftover `.old` | |
 
 - **Why:** the root step runs no code from the repository or the stage: no
   `node`, no sourcing, no self-test; only file checks and coreutils.
@@ -181,22 +217,26 @@ guide: [docs/INSTALL.md](../INSTALL.md).
   `install.sh` plus `--user`, `--diff`, `--check`, `-y`, `--no-color`, and
   either runs `install.sh` or reports.
 - **How:**
-  - `preflight` (`:318`): every missing requirement at once (Node ≥ 22, a
-    working `bwrap`, the agent dir and managed Pi, `sudo` for `--system`);
-    exit 3.
-  - `guided` (`:908`): without arguments in a terminal, asks the mode, the
+  - `preflight` (`:333`): every missing requirement at once (Node, a
+    working `bwrap`, `sha256sum`, `timeout`, `find`, `getent`, `git`, the
+    agent dir and managed Pi, `sudo` for `--system`); exit 3. A Node older
+    than 22 is a warning, not a missing requirement.
+  - `guided` (`:933`): without arguments in a terminal, asks the mode, the
     floors, what to do with `settings.json` and `AGENTS.md`.
-  - The main flow (`:951`): `--check` execs `install.sh [--system] --check`;
+  - The main flow (`:976`): `--check` execs `install.sh [--system] --check`;
     a system install that would change the floors of the installed
-    `system.conf` (`installed_floors`, `:291`) shows the change and asks;
+    `system.conf` (`installed_floors`, `:306`) shows the change and asks;
     the `install.sh` command is printed before it runs; `--uninstall` shows
     `--dry-run` first and asks.
-  - `--diff` (`report`, `:875`): `load_defaults` (`:387`) sources the
+  - `--diff` (`report`, `:900`): `load_defaults` (`:404`) sources the
     launcher for `setting_defaults` and `CONFIG_LIST_KEYS`; `report_config`
-    (`:506`) checks each line with the launcher's own `load_config_file`;
-    `report_auto_conf` (`:604`) compares with `install.sh --print-auto-conf`;
-    `report_env` (`:660`) shows names only; `report_allow` (`:721`) runs the
-    guard's `compile`; `report_install` (`:782`) compares the installed
+    (`:531`) checks each line with the launcher's own `load_config_file`,
+    then the file's `env.pass`, `agent.rw` and `agent.tmp` entries with its
+    `config_list_problems` (mount and `hide` targets are judged when the
+    launcher runs);
+    `report_auto_conf` (`:629`) compares with `install.sh --print-auto-conf`;
+    `report_env` (`:685`) shows names only; `report_allow` (`:746`) runs the
+    guard's `compile`; `report_install` (`:807`) compares the installed
     guard, launcher and settings with the checkout. Exit 0 nothing to do,
     1 differences.
 - **Why:** one place answers "what does my install lack", from the

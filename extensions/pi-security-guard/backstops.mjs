@@ -103,6 +103,16 @@ const GIT_WRITE_VERB =
 const ENV_WRAPPERS =
   "(?:(?:command|exec|nohup|builtin|time|setsid|busybox|nice(?:\\s+-n)?(?:\\s+-?\\d+)?|timeout(?:\\s+-\\S+)*\\s+\\S+|stdbuf(?:\\s+-\\S+)*)\\s+)*";
 
+// A nested Pi: `pi`, `npx @earendil-works/pi-coding-agent`, past wrappers and
+// assignments, or its CLI run by a runtime.
+const PI_RUN =
+  `(?:${COMMAND_START}${ENV_WRAPPERS}(?:(?:npx|bunx|pnpx)\\s+(?:-\\S+\\s+)*)?(?:[\\w.@-]*\\/)*(?:pi|pi-coding-agent)(?=[\\s;&|)]|$)` +
+  `|\\b(?:node|nodejs|bun|deno)\\b[^\\n;|&]*pi-coding-agent\\/)`;
+// One of the guard's variables set: `NAME=`, `NAME+=`, `printf -v NAME`,
+// `read NAME`, `export NAME`, `declare NAME`.
+const PI_GUARD_VARIABLE =
+  `(?:\\bPI_(?:DOCKERIZED|GUARD)\\w*\\s*\\+?=|\\b(?:printf\\s+-v|read(?:\\s+-\\S+)*|export(?:\\s+-\\S+)*|declare(?:\\s+-\\S+)*|typeset(?:\\s+-\\S+)*|local)\\s+PI_(?:DOCKERIZED|GUARD)\\w*\\b)`;
+
 // Files the host runs later (shell start-up, autostart, user units, SSH
 // logins) and the PATH directory in front of the system: writing them turns
 // one session into code that runs outside the sandbox, at the next login.
@@ -144,8 +154,11 @@ const CONTAINER_CREDENTIAL =
   "\\.(?:ssh|aws|gnupg|kube|docker|azure|oci|password-store|mozilla|mcp-auth|pi|claude|local\\/share\\/keyrings|" +
   "config\\/(?:gh|gcloud|pi-guard|claude-guard|op|doppler))(?:\\/[^:,\\s'\"]*)?" +
   "|\\.(?:netrc|git-credentials|npmrc|pypirc|pgpass|claude\\.json|config)\\/?";
+// Also what the host runs at the next login (`-v ~/.bashrc:/root/.bashrc`,
+// `-v ~/.config/autostart:/a`: the container would write it), and the
+// host's root (`-v /:/host`).
 const CONTAINER_SOURCE =
-  `(?:${CONTAINER_HOME}\\/?(?:${CONTAINER_CREDENTIAL})?|\\/run\\/(?:host|user)(?:\\/[^:,\\s'"]*)?|\\/etc\\/(?:shadow|gshadow|sudoers|ssh)(?:\\/[^:,\\s'"]*)?)`;
+  `(?:${CONTAINER_HOME}\\/?(?:${CONTAINER_CREDENTIAL}|${PERSIST_TARGET}[^:,\\s'"]*|\\.(?:local|config)\\/?)?|\\/(?=['"]?:)|\\/run\\/(?:host|user)(?:\\/[^:,\\s'"]*)?|\\/etc\\/(?:shadow|gshadow|sudoers|ssh)(?:\\/[^:,\\s'"]*)?)`;
 
 // One credential printed by another language's code, the variable named like
 // one: `print(os.environ["GITHUB_TOKEN"])`, `console.log(process.env.NPM_TOKEN)`,
@@ -165,6 +178,12 @@ const CREDENTIAL_CODE_PRINTS = [
   `(?:^|[^\\w.])(?:print|say|printf|warn)\\s[^;]*\\$ENV\\s*\\{\\s*["']?${CRED_NAME}["']?\\s*\\}`,
   `(?:^|[^\\w.])(?:echo|print|printf|var_dump|print_r)[\\s(][^;]*(?:getenv\\s*\\(\\s*${CRQ}${CRED_NAME}${CRQ}|\\$_(?:ENV|SERVER)\\s*\\[\\s*${CRQ}${CRED_NAME}${CRQ})`,
   `(?:^|[^\\w.])print[^;}]*ENVIRON\\s*\\[\\s*"${CRED_NAME}"`,
+  // jq reads the environment too: `jq -n 'env.GITHUB_TOKEN'`, `$ENV.X_TOKEN`,
+  // `$ENV["X_TOKEN"]`.
+  `(?:^|[^\\w.])jq\\b[^|;&]*(?:\\benv|\\$ENV)\\s*(?:\\.\\s*${CRED_NAME}(?![\\w])|\\[\\s*"${CRED_NAME}"\\s*\\])`,
+  // A here-string of a credential to a program that prints it (`cat <<<
+  // "$GITHUB_TOKEN"`); handed to a login (`--password-stdin <<<`) it is used.
+  `(?:^|[\\s;|&(])(?:cat|tee|head|tail|less|more|xxd|od|hexdump|base64|base32|rev|tac|nl|strings|fold)\\b[^|;&]*<<<\\s*["']?\\$\\{?${CRED_NAME}\\b`,
 ].map((source) => new RegExp(source));
 
 // The settings directories of the Pi packages (rpiv-*, ponytail) and of qmd.
@@ -234,7 +253,11 @@ const target = (re) => (TARGET_RULES.add(re), re);
 // `trap '…' EXIT` runs its quoted argument as a command line later.
 const SHELL_REPARSER_WORDS =
   "(?:r?ba|da|z|k|mk|tc|c|a)?sh|ksh93|fish|nu|pwsh|xonsh|tclsh|eval|source|trap|watch|ssh|" +
-  "xargs|parallel|tmux|screen|script|flock|runuser|busybox|expect|" +
+  // `xargs` runs what follows it: a shell or interpreter named there counts
+  // by its own name; a search it runs (`xargs grep -n 'id_rsa'`) reads no
+  // code. Any other command after its plain flags keeps it a reparser.
+  "xargs(?!(?:\\s+-[0-9A-Za-z]+)*\\s+(?:[\\w./-]*\\/)?(?:[ezf]?grep|rg|ag|ack)\\s)|" +
+  "parallel|tmux|screen|script|flock|runuser|busybox|expect|" +
   "strace|ltrace|chroot|unshare|ionice|taskset|chrt|setpriv|fakeroot|bwrap|firejail";
 // Interpreters whose quoted text is code only when they are handed inline
 // code: `node -e`, `python -c`, `python3 - <<EOF` (a bare `-` reads stdin),
@@ -260,9 +283,11 @@ const reparserWord = (names) =>
   `(?:^|[\\s;|&(\`{=!\\x02])(?:[\\w.-]*\\/)*(?:${names})(?=[\\s;|&)<>\\x02]|$)`;
 // An interpreter with inline code: the flag must come before the next operator
 // (in the same simple command) and stand as a word of its own.
+// A here-document or here-string is its stdin, so its code too (`python3
+// <<'EOF'`, `node <<< "…"`).
 const inlineReparser = ([names, flags]) =>
   `(?:^|[\\s;|&(\`{=!\\x02])(?:[\\w.-]*\\/)*(?:${names})(?=[\\s;|&)<>\\x02])` +
-  `(?=[^\\n;|&]*\\s(?:${flags})(?=[\\s;|&)]|$))`;
+  `(?=[^\\n;|&]*(?:\\s(?:${flags})(?=[\\s;|&)]|$)|<<))`;
 // `. file` (POSIX `source`) in command position only: `cd .` and `grep x .`
 // name the current directory.
 const REPARSER_SYNTAX =
@@ -270,7 +295,10 @@ const REPARSER_SYNTAX =
   `|\\benv\\b[^\\n|;&]*\\s(?:-S|--split-string)\\b` +
   `|\\bgit\\b[^\\n|;&]*\\s-c\\s` +
   `|${COMMAND_START}${ENV_WRAPPERS}\\$` +
-  `|\\$\\{?[\\w@*#?$!-][^\\s;|&]*\\s+-[a-zA-Z]*[ce]\\b`;
+  // A word holding an expansion, then `-c`/`-e` (`$SHELL -c`, `ba$X -c`). It
+  // is read from word starts only, and taken whole (an atomic group through
+  // a lookahead): from every `$` with backtracking, `$a$a$a…` was quadratic.
+  `|(?<![^\\s;|&])(?=[^\\s;|&]*\\$\\{?[\\w@*#?$!-])(?=(?<reparserRun>[^\\s;|&]*))\\k<reparserRun>\\s+-[a-zA-Z]*[ce]\\b`;
 export const SHELL_REPARSER = new RegExp(
   `${reparserWord(SHELL_REPARSER_WORDS)}|${REPARSER_SYNTAX}`,
 );
@@ -287,10 +315,26 @@ export const REPARSER = new RegExp(
 // address a resolver accepts: dotted, a single decimal or hex number, octal
 // and hex octets, the shortened forms (`169.254.43518`, `169.16689662`), the
 // IPv4-mapped IPv6 forms and the IPv6 endpoint of EC2.
+const M169 = "(?:169|0+251|0x0*a9)";
+const M254 = "(?:254|0+376|0x0*fe)";
 export const METADATA_RULES = [
   /169\.254\.169\.254/,
   /\b2852039166\b|\b0x[aA]9[fF][eE][aA]9[fF][eE]\b|0x[aA]9\s*\.\s*0x[fF][eE]\s*\.\s*0x[aA]9\s*\.\s*0x[fF][eE]\b|\b0251\.0376\.0251\.0376\b|::ffff:(a9fe:a9fe|169\.254\.169\.254)/i,
   /(?<![\d.])169\.254\.43518(?![\d.])|(?<![\d.])169\.16689662(?![\d.])|\bfd00:ec2::254\b|\bmetadata\.google\.internal\b/i,
+  // The IPv4-mapped and -compatible IPv6 forms written out
+  // (`[0:0:0:0:0:ffff:a9fe:a9fe]`, `[::0:ffff:a9fe:a9fe]`, `[::a9fe:a9fe]`).
+  /(?<![\w:])(?:(?:0{1,4}:){1,6}|::(?:0{1,4}:){0,5})(?:ffff:)?(?:0*a9fe:0*a9fe|169\.254\.169\.254)(?![\w:])/i,
+  // A name a wildcard DNS service resolves to it (`169-254-169-254.sslip.io`,
+  // `a9fea9fe.nip.io`), the ECS task credentials endpoint and Alibaba's
+  // metadata service.
+  /(?<![\w-])169-254-169-254(?![\w-])|(?<![\w-])(?:0x)?a9fea9fe(?=\.[a-z])|(?<![\d.])169\.254\.170\.2(?![\d])|(?<![\d.])100\.100\.100\.200(?![\d])/i,
+  // Every part in any radix inet_aton accepts, mixed (`0251.254.169.254`,
+  // `169.254.0xa9fe`, `169.0xfe.0xa9fe`), in four, three, two or one parts.
+  new RegExp(
+    `(?<![\\w.])(?:${M169}\\.${M254}\\.${M169}\\.${M254}|${M169}\\.${M254}\\.(?:43518|0+124776|0x0*a9fe)` +
+      `|${M169}\\.(?:16689662|0+77524776|0x0*fea9fe)|0+25177524776|0x0*a9fea9fe)(?![\\w]|\\.\\d)`,
+    "i",
+  ),
 ];
 
 // Every rule of DENY_BASH belongs to a named group: the name is the rule id of
@@ -322,7 +366,7 @@ export const DENY_BASH = [
     verb(/\brm\s+[^\n|;&]*\s\/\*([\s;|&]|$)/),
     verb(/\brm\s+[^\n|;&]*\/\.\.(\/|$)/),
     // A find that deletes from the root (`find / -name '*.log' -delete`).
-    verb(/\bfind(?:\s+-[HLP])*\s+\/+\s(?=[^\n|;&]*\s(?:-delete\b|-(?:exec|execdir|ok|okdir)\s+(?:[\w./-]*\/)?(?:rm|shred|unlink|rmdir)\b))/),
+    verb(/\bfind(?:\s+-[HLP])*\s+\/+\s(?=(?:[^\n|;&]*\s)?(?:-delete\b|-(?:exec|execdir|ok|okdir)\s+(?:[\w./-]*\/)?(?:rm|shred|unlink|rmdir)\b))/),
     program("mkfs(?:\\.\\w+)?"),
     // dd onto a device node: a disk, a partition, a mapper or loop device.
     // Image files (`of=/tmp/pi/test.img`) and the sinks are ordinary.
@@ -412,6 +456,11 @@ export const DENY_BASH = [
     verb(/\bsystemctl\b[^\n|;&]*\sshow-environment\b/),
     // jq's whole environment: `jq -n env`, `jq -n '$ENV'` (`env.HOME` names one).
     /\bjq\b[^\n|;&]*\s['"]?(?:env|\$ENV)['"]?(?=[\s;|&)]|$)/,
+    // One credential by name: yq's `env(GITHUB_TOKEN)`/`strenv(…)`, jq's
+    // `env.GITHUB_TOKEN`/`$ENV.GITHUB_TOKEN`.
+    new RegExp(
+      `\\b(?:yq|jq|gojq|jaq)\\b[^\\n|;&]*(?:\\b(?:str)?env\\s*\\(\\s*["']?|(?:\\benv|\\$ENV)\\s*\\.\\s*|(?:\\benv|\\$ENV)\\s*\\[\\s*["'])(?:[A-Z][A-Z0-9]*_)*(?:API_?KEY|(?:ACCESS|SECRET|PRIVATE|AUTH|SIGNING|ENCRYPTION|MASTER|LICENSE)_KEY|TOKEN|SECRET|PASSWORD|PASSWD|PAT|CREDENTIALS?)\\b`,
+    ),
     /\bos\s*\.\s*environ\s*\.\s*items\s*\(\s*\)/,
     /\bnode\b[^\n|;&]*-(?:p\b|print\b)[^\n|;&]*\bprocess\s*\.\s*env\b(?!\s*(\.\s*[A-Za-z_$][\w$]*|\[\s*["']))/,
     /\bprint\s*\(\s*os\s*\.\s*environ(?:\s*\.\s*(?:copy|items|keys|values)\s*\(\s*\))?\s*\)/,
@@ -440,7 +489,9 @@ export const DENY_BASH = [
     verb(/(?:^|[^\w.-])(?:pkill|killall|skill|slay)(?:\s[^\n|;&]*)?(?:gpg-agent|scdaemon|keyboxd|ssh-agent)\b/),
     /(?:^|[^\w.-])kill(?:\s[^\n;&]*)?(?:pgrep|pidof)[^\n;&]*(?:gpg-agent|scdaemon|keyboxd|ssh-agent)\b/,
     /(?:^|[^\w.-])(?:pgrep|pidof)\s[^\n|;&]*(?:gpg-agent|scdaemon|keyboxd|ssh-agent)[^\n;&]*\|[^\n;&]*(?:^|[^\w.-])(?:kill|xargs)(?:\s|$)/,
-    /(?:^|[;|&(`\n{]\s*)(?:[\w.-]*\/)*(?!gpg|ls\b|test\b|stat\b|echo\b|printf\b)[\w.-]+\b[^\n;&|]*\$\(\s*gpgconf\b[^)]*--list-dirs\s+agent-(?:extra-|ssh-|browser-)?socket/,
+    // Anchored on the substitution and read backwards (a lookbehind), so a
+    // long command without one is not scanned from every operator.
+    /(?<=(?:^|[;|&(`\n{]\s*)(?:[\w.-]*\/)*(?!gpg|ls\b|test\b|stat\b|echo\b|printf\b)[\w.-]+\b[^\n;&|]*)\$\(\s*gpgconf\b[^)]*--list-dirs\s+agent-(?:extra-|ssh-|browser-)?socket/,
     // Requests on its input instead of its arguments.
     /(?:\|\s*|<\s*\S+\s+)(?:[\w.-]*\/)*gpg-connect-agent\b(?![^\n;&|]*\s['"]?(?:updatestartuptty|getinfo)\b)/i,
     /(?:^|[;|&(`\n{]\s*)(?:[\w.-]*\/)*gpg-connect-agent\b[^\n;&|]*\s<(?!<)/i,
@@ -473,6 +524,10 @@ export const DENY_BASH = [
       "i",
     ),
     /\b(?:python[0-9.]*|node|deno|bun|ruby|php)\b[^\n|;&]*(?:^|[\s'"=(\/])\.git\//i,
+    // The same code handed as a here-document (`node <<'EOF'`).
+    // A lookahead finds the `<<`, then the line is taken whole: a chain of
+    // `[^\n]*` over the same line was cubic.
+    /\b(?:python[0-9.]*|node|nodejs|deno|bun|ruby|php|perl)\b(?=[^\n|;&]*<<)[^\n]*\n(?:[^\n]*\n)*?[^\n]*(?:^|[\s'"=(\/`])\.git\//i,
     // Entering the git dir would let relative paths (`hooks/x`) reach it.
     /\b(?:cd|pushd)\s+['"]?(?:[^\s'"|;&]*\/)?\.git(?:[\/\s'";&|)]|$)/i,
     /\bgit\b[^\n|;&]*\s-C\s*['"]?(?:[^\s'"|;&]*\/)?\.git(?:[\/\s'";&|)]|$)/i,
@@ -505,8 +560,9 @@ export const DENY_BASH = [
     /\bgit\b(?:\s+-\S+)*\s+(?:clone|fetch|ls-remote|pull)\b[^\n|;&]*\s-u(?:\s+|=|(?=\/))\S/,
   ),
   ...named("pi-self",
-    // Pi self-management: extensions, MCP servers and Pi itself are fixed at
-    // image build time and must not be changed from inside a session.
+    // Pi self-management: extensions, MCP servers and Pi itself are installed
+    // by the user outside the sandbox and must not be changed from inside a
+    // session.
     verb(/\bpi\s+update\b/),
     verb(/\bpi\s+install\b/),
     verb(/\bpi\s+uninstall\b/),
@@ -522,6 +578,13 @@ export const DENY_BASH = [
       `${COMMAND_START}${ENV_WRAPPERS}(?:[\\w.-]*\\/)*pi(?=\\s)(?=[^\\n|;&]*\\s(?:--no-extensions|-ne|--agent-dir|--session-dir|--extension|-e)(?=[\\s=]|$))`,
     )),
     /\bPI_CODING_AGENT_(?:DIR|SESSION_DIR)\s*=/,
+    // The guard's own inputs handed to a nested `pi` (`PI_DOCKERIZED_POLICY=off
+    // pi`, `printf -v PI_DOCKERIZED_POLICY off; export …; pi`, an allow file,
+    // test seams, no audit), also when Pi is started through node (`node
+    // …/pi-coding-agent/dist/cli.js`): it would judge with rules the session
+    // chose. Running the project's scripts with them stays fine, and so does a
+    // word `pi` that is no command (`ls src/pi`, `npm run pi`).
+    new RegExp(`^(?=[\\s\\S]*?${PI_RUN})[\\s\\S]*?${PI_GUARD_VARIABLE}`),
   ),
   ...named("host-escape",
     // Native installs (toolbox/distrobox under pi-guarded): commands that run on
@@ -888,9 +951,42 @@ const PRINTS_ONLY = /^(?:echo|printf|print)$/;
 const READS_PASSWORD = /\s--(?:password-stdin|with-token|token-stdin)\b|\blogin\b[^\n]*\s-p\s*-(?=\s|$)/;
 const FILE_REDIRECT = /(?:^|[^<>&\d])\d*>>?\s*(?!&|\/dev\/(?:std(?:out|err)|tty|fd\/)|\s)\S/;
 
+// Text filters that print what they read: a credential handed to one as a
+// here-string or in a here-document that expands it is shown (`sed p <<<
+// "$GITHUB_TOKEN"`, `cat <<EOF` … `$TOKEN`). A login that reads the password
+// from its input (`docker login --password-stdin <<< "$T"`) shows nothing.
+const ECHOING_FILTER =
+  /^(?:cat|tac|sed|g?awk|mawk|nawk|e?grep|fgrep|rg|head|tail|tee|base64|base32|basenc|xxd|od|hexdump|rev|tr|cut|sort|uniq|fold|fmt|column|paste|nl|less|more|most|jq|yq|envsubst|iconv|dd|strings|printf|echo|wc|diff)$/;
+const SECRET_HERE_STRING = new RegExp(`<<<\\s*(?:"[^"\\n]*|[^\\s'"]*)${SECRET_EXPANSION.source}`);
+const EXPANDING_HEREDOC = /(?:^|[;&|\n(]\s*)([^\s;&|<>()]+)([^\n]*?)<<-?[ \t]*([A-Za-z_][\w.+-]*)([^\n]*)\n([\s\S]*?)\n[ \t]*\3[ \t]*(?=\n|$)/g;
+const MAX_HEREDOCS = 16;
+
+function secretFedToFilter(command) {
+  if (!command.includes("<<")) return false;
+  for (const seg of segments(command)) {
+    if (!SECRET_HERE_STRING.test(seg.text)) continue;
+    const list = words(seg.text);
+    const ci = commandIndex(list);
+    if (ci < 0 || !ECHOING_FILTER.test(baseName(list[ci]))) continue;
+    if (FILE_REDIRECT.test(seg.text.replace(/<<<\s*\S+/, "")) || READS_PASSWORD.test(seg.text)) continue;
+    return true;
+  }
+  let count = 0;
+  for (const match of command.matchAll(EXPANDING_HEREDOC)) {
+    if (++count > MAX_HEREDOCS) return true;
+    const [, program, before, , after, body] = match;
+    if (!SECRET_EXPANSION.test(body) || !ECHOING_FILTER.test(baseName(program))) continue;
+    const line = `${before} ${after}`;
+    if (FILE_REDIRECT.test(line) || READS_PASSWORD.test(line) || /\|/.test(after)) continue;
+    return true;
+  }
+  return false;
+}
+
 /** True when the command prints a variable named like a credential. */
 export function secretVarPrint(command) {
   if (!SECRET_EXPANSION.test(command)) return false;
+  if (secretFedToFilter(command)) return true;
   const segs = segments(command);
   for (let i = 0; i < segs.length; i++) {
     const seg = segs[i];
@@ -1155,10 +1251,16 @@ const GIT_MESSAGE_SUBCOMMANDS = new Set(["commit", "tag", "stash", "notes", "mer
 // The message: single-quoted text is never expanded; double-quoted text only
 // without `$`, a backquote or a backslash.
 const GIT_MESSAGE_RE = /(\s(?:-[A-Za-z]*m|--message)(?:=|\s*))('[^']*'|"[^"$`\\]*")/g;
-// A message written as `"$(cat <<'EOF' … EOF)"`: a quoted delimiter, so the
-// body is text too.
+// A message (or a gh title/body) written as `"$(cat <<'EOF' … EOF)"`: with a
+// quoted delimiter the body is text; with a bare one only when it holds
+// nothing to expand (checked by the caller). bash ends the body at the FIRST
+// line that is the delimiter (leading tabs dropped for `<<-`; dropped for
+// `<<` too here, which only ends the match sooner): the body may hold no such
+// line, and that line must close the substitution, else what follows it is a
+// command and nothing is blanked.
 const HEREDOC_MESSAGE_RE =
-  /(\s(?:-[A-Za-z]*m|--message)(?:=|\s*))"\$\(\s*cat\s*<<-?\s*'([\w.+-]+)'\n[\s\S]*?\n\2\n?\s*\)"/g;
+  /(\s(?:-[A-Za-z]*m|--message|-[tbn]|--title|--body|--notes)(?:=|\s*))"\$\(\s*cat\s*<<-?\s*(['"]?)([\w.+-]+)\2\n((?:(?!\t*\3\n)[^\n]*\n)*)\t*\3\n\s*\)"/g;
+const GIT_MESSAGE_FLAG = /^\s(?:-[A-Za-z]*m|--message)/;
 // Each candidate scans back to the start of its command: bounded so a line of
 // repeated `-m 'x'` stays linear (the rest is left as is, fail closed).
 const MAX_MESSAGE_CANDIDATES = 16;
@@ -1194,8 +1296,10 @@ function inGitMessageCommand(command, offset, outside) {
   let start = offset;
   while (start > 0 && !(outside[start - 1] === 1 && COMMAND_SEPARATOR.test(command[start - 1]))) start--;
   const words = command.slice(start, offset).trim().split(/\s+/).filter(Boolean);
-  let i = gitIndex(words);
-  if (i < 0) return false;
+  // `git` must be the command word: a runner that hands its arguments to a
+  // shell (`watch git commit -m 'x; cat .env'`) runs the "message" as code.
+  let i = commandIndex(words);
+  if (i < 0 || baseName(words[i]) !== "git") return false;
   for (i++; i < words.length && words[i].startsWith("-"); i++) {
     if (GIT_OPT_WITH_ARG.has(words[i])) i++;
   }
@@ -1222,18 +1326,28 @@ function inGhTextCommand(command, offset, outside) {
 }
 
 /** The command with plain-text git commit/tag messages and gh titles/bodies emptied. */
+// A command the line itself redefines (`git(){ eval "$3"; }`, `alias
+// git='bash -c'`, `hash -p /bin/sh cat`, `enable -f`): its arguments may be
+// code, so none of its text is blanked.
+export const REDEFINES_COMMAND =
+  /(?:^|[\s;&|({])(?:function\s+[\w.:-]+|[\w.:-]+\s*\(\s*\)\s*[{(]|alias\s|hash\s+-[a-z]*p|enable\s+-[a-z]*f)/;
+
 export function blankGitMessages(input) {
   const git = /\s(?:-[A-Za-z]*m|--message)/.test(input);
   const gh = /(?:^|[\s;&|(/])gh\s/.test(input) && /\s(?:-[tbn]|--title|--body|--notes)[=\s]/.test(input);
   if (!git && !gh) return input;
+  if (REDEFINES_COMMAND.test(input)) return input;
   let candidates = 0;
   // A here-document message first: what precedes it is read like any command.
-  const command = !git || !input.includes("<<")
+  const command = !input.includes("<<")
     ? input
-    : input.replace(HEREDOC_MESSAGE_RE, (match, flag, _word, offset) => {
+    : input.replace(HEREDOC_MESSAGE_RE, (match, flag, quote, _word, body, offset) => {
         const map = unquotedMap(input.slice(0, offset + 1));
         if (++candidates > MAX_MESSAGE_CANDIDATES || !map || map[offset] !== 1) return match;
-        return inGitMessageCommand(input, offset, map) ? `${flag}""` : match;
+        // A bare delimiter expands the body.
+        if (quote === "" && /[$`\\]/.test(body)) return match;
+        const inCommand = GIT_MESSAGE_FLAG.test(flag) ? inGitMessageCommand : inGhTextCommand;
+        return inCommand(input, offset, map) ? `${flag}""` : match;
       });
   const outside = unquotedMap(command);
   if (!outside) return command;
@@ -1320,15 +1434,30 @@ const GREP_COMMANDS = [
   grepCommand("(?:[\\w./-]*\\/)?rg", `|-[gtT][ \\t]*${GREP_VALUE}`),
   QUERY_COMMAND,
 ];
-const ECHO_COMMAND = /(?:echo|printf)(?=[ \t])/y;
+// grep/rg `-e`/`-f`/`--regexp`/`--file` (alone or in a cluster), jq
+// `-f`/`--from-file`/`--args`-less program files: the pattern is elsewhere.
+const PATTERN_ELSEWHERE = /\s(?:-[A-Za-z]*[ef]|--regexp|--file|--from-file)(?=[\s=]|$)/;
+const GREP_PROGRAM = /^(?:[\w./-]*\/)?(?:[ezf]?grep|rg|ag|ack|git[ \t]+grep)(?=[ \t])/;
+// `xargs` and its flags in front of the search it runs.
+const XARGS_SEARCH =
+  /xargs(?:[ \t]+(?:-[0-9A-Za-z]+|--[\w-]+(?:=\S*)?))*[ \t]+(?=(?:[\w./-]*\/)?(?:[ezf]?grep|rg|ag|ack)[ \t])/y;
+const GREP_E_VALUE = new RegExp(
+  `[ \\t](?:-e|--regexp)(?:[ \\t]+|=)(${QUOTED_TEXT}|(?![-<>|&;])[\\w@%+=:,./^-]+)(?=[\\s;&|)]|$)`,
+  "g",
+);
+// grep/rg/ag/ack options that take the next word as their value.
+const GREP_VALUE_OPTION =
+  /^(?:-[A-Za-z]*[efgtTmABCdDM]|--(?:file|label|include|exclude[\w-]*|glob|iglob|type[\w-]*|max-count|after-context|before-context|context|devices|directories|colou?r|regexp|binary-files|max-depth|pre|pre-glob|sort|sortr|encoding|engine|threads|path-separator|replace|max-columns|max-filesize|ignore-file|field-[\w-]+))$/;
+// `printf -v NAME` stores its text in a variable, read later as a word.
+const ECHO_COMMAND = /(?:echo|printf(?![ \t]+(?:--[ \t]+)?-v))(?=[ \t])/y;
 const ECHO_TOKEN = new RegExp(
   `[ \\t]+|(\\d*>&\\d+)|(\\d*>>?)|(${QUOTED_TEXT})|([^\\s;&|<>'"()\`$\\\\]+)`,
   "y",
 );
 
 /** The command with the words it only carries as text emptied (see above). */
-export function blankDataWords(command, isFile) {
-  if (!DATA_HINT.test(command) || DATA_BAIL.test(command)) return command;
+export function blankDataWords(command, isFile, keepSegment = () => false) {
+  if (!DATA_HINT.test(command) || DATA_BAIL.test(command) || REDEFINES_COMMAND.test(command)) return command;
   const outside = unquotedMap(command);
   if (!outside) return command;
   // After a `cd` the names are no longer the project's.
@@ -1342,11 +1471,41 @@ export function blankDataWords(command, isFile) {
   }
   if (starts.length > MAX_DATA_COMMANDS) return command;
   const edits = [];
-  for (const start of starts) {
+  // Names a pattern search hands to `xargs` are read by what xargs runs
+  // (`grep -o '\.env' list | xargs cat`): a search before an `xargs`.
+  const xargsAt = [...command.matchAll(/(?:^|[\s|;&(])xargs(?=\s|$)/g)]
+    .filter((m) => outside[m.index] === 1 || m.index === 0)
+    .map((m) => m.index);
+  for (const [n, start] of starts.entries()) {
     DATA_PREFIX.lastIndex = start;
     DATA_PREFIX.test(command);
-    const at = DATA_PREFIX.lastIndex;
-    for (const re of GREP_COMMANDS) {
+    let at = DATA_PREFIX.lastIndex;
+    // A search xargs runs (`git ls-files | xargs grep -n 'id_rsa'`): its
+    // pattern is one like any other.
+    XARGS_SEARCH.lastIndex = at;
+    if (XARGS_SEARCH.test(command)) at = XARGS_SEARCH.lastIndex;
+    const feedsXargs = xargsAt.some((index) => index >= at);
+    const segment = command.slice(at, starts[n + 1] ?? command.length);
+    // A command that runs its quoted text as code keeps all of it.
+    if (keepSegment(segment)) continue;
+    // A pattern given by an option anywhere (`grep .env -e .`, `jq -n .env
+    // -f`) makes the first word a file: nothing is blanked then.
+    const patternElsewhere = feedsXargs || PATTERN_ELSEWHERE.test(segment);
+    // Then the patterns are the values of `-e`/`--regexp` (every positional
+    // word is a file, still judged).
+    if (patternElsewhere && !feedsXargs && GREP_PROGRAM.test(segment)) {
+      for (const m of segment.matchAll(GREP_E_VALUE)) {
+        const to = at + m.index + m[0].length;
+        // `grep -f -e .env`, `--label -e .env`, `rg -g -e .env`: that `-e` is
+        // another option's value and `.env` a file.
+        const before = segment.slice(0, m.index).trimEnd();
+        const previous = before.slice(before.search(/\S+$/));
+        if (GREP_VALUE_OPTION.test(previous)) continue;
+        if (outside[at + m.index] === 1) edits.push([to - m[1].length, to, "_"]);
+      }
+    }
+    for (const re of patternElsewhere ? [] : GREP_COMMANDS) {
+      if (moves && re === QUERY_COMMAND) continue;
       re.lastIndex = at;
       const match = re.exec(command);
       if (!match) continue;
@@ -1359,7 +1518,7 @@ export function blankDataWords(command, isFile) {
     const piped = start > 1 && command[start - 1] === "|" && command[start - 2] !== "|";
     const yqRe = piped ? YQ_PIPED : YQ_COMMAND;
     yqRe.lastIndex = at;
-    const yq = isFile && !moves ? yqRe.exec(command) : null;
+    const yq = isFile && !moves && !patternElsewhere ? yqRe.exec(command) : null;
     if (yq && !isFile(yq[1].replace(/^['"]|['"]$/g, ""))) {
       edits.push([yqRe.lastIndex - yq[1].length, yqRe.lastIndex, "_"]);
     }
@@ -1492,11 +1651,61 @@ function globCanEndWith(component, re, suffix) {
   return false;
 }
 
+// Agent-dir entries that hold credentials or host state (AGENT_DIR_RE refuses
+// every unlisted entry; a glob is checked against these names).
+const AGENT_PRIVATE_ENTRIES = [
+  "auth.json",
+  "mcp-auth.json",
+  "models.json",
+  "models-store.json",
+  "trust.json",
+  "mcp.json",
+  "mcp.log",
+];
+const HOME_WORD = /^(?:~|\$HOME|\$\{HOME\})$/;
+
+/**
+ * True when the glob word's components can reach the agent dir (`~/.p?/agent`,
+ * `/home/*\/.pi/agen?/a*.json`) or a private entry of it. A relative `.p?`
+ * with no `agent/` after it is a project's own `.pi`.
+ */
+function globReachesAgentDir(components, dotglob = false) {
+  const matches = (component, name) =>
+    GLOB_CHAR.test(component) ? globComponentRe(component).test(name) : component === name;
+  for (let k = 0; k < components.length; k++) {
+    const pi = components[k];
+    // With `dotglob` (or a GLOBIGNORE) `*` matches the leading dot too.
+    if ((!dotglob && !pi.startsWith(".")) || !matches(pi, ".pi")) continue;
+    const rest = components.slice(k + 1).filter((c) => c !== "" && c !== ".");
+    if (!GLOB_CHAR.test(components.slice(0, k + 1 + Math.min(rest.length, 2)).join("/"))) continue;
+    if (rest.length === 0) {
+      // `~/.p?` itself: only from a home or an absolute path.
+      if (k > 0 && (HOME_WORD.test(components[0]) || components[0] === "")) return true;
+      continue;
+    }
+    if (!matches(rest[0], "agent")) continue;
+    const entry = rest[1];
+    if (entry === undefined || entry === "..") return true;
+    if (rest[2] === "..") return true;
+    if (!GLOB_CHAR.test(entry)) {
+      if (!AGENT_SAFE_ENTRIES.includes(entry)) return true;
+      continue;
+    }
+    if (AGENT_PRIVATE_ENTRIES.some((name) => globComponentRe(entry).test(name))) return true;
+  }
+  return false;
+}
+
+// `shopt -s dotglob`, or a GLOBIGNORE (which turns it on): a leading
+// wildcard matches a leading dot.
+export const DOTGLOB = /\bdotglob\b|\bGLOBIGNORE\b/;
+
 /** The secret name a glob word in `command` is aimed at, else undefined. */
-export function globTargetsSecret(command) {
+export function globTargetsSecret(command, dotglob = DOTGLOB.test(command)) {
   for (const word of command.split(/[\s;&|<>()`=,{}]+/)) {
     if (!GLOB_CHAR.test(word)) continue;
     const components = word.split("/");
+    if (globReachesAgentDir(components, dotglob)) return "~/.pi/agent/";
     // /proc/<pid>/environ (also `/pro?/self/env*`): any process environment.
     const procWord = components[0] === "" && components.length > 2 && globComponentRe(components[1]).test("proc");
     for (const [i, component] of components.entries()) {
@@ -1509,11 +1718,11 @@ export function globTargetsSecret(command) {
       const aimed = (core) => sharesBigram(runs, core) || !component.includes("*");
       for (const [name, core] of GLOB_SECRETS) {
         // Like the shell, a leading wildcard never matches a leading dot.
-        if (name.startsWith(".") && !component.startsWith(".")) continue;
+        if (name.startsWith(".") && !component.startsWith(".") && !dotglob) continue;
         if (re.test(name) && aimed(core)) return name;
       }
       // A key store's directory spelled as a glob (`~/.gn*/p*/*`, `~/.s?h`).
-      if (component.startsWith(".")) {
+      if (component.startsWith(".") || dotglob) {
         for (const [name, core] of GLOB_SECRET_DIRS) {
           if (re.test(name) && aimed(core)) return `${name}/`;
         }
@@ -1539,7 +1748,7 @@ const GIT_GLOB_VERB = new RegExp(`^(?:[\\w.-]*\\/)*(?:${GIT_WRITE_VERB}|cd|pushd
 
 /** The git name a glob word in a writing segment can expand to, else undefined. */
 export function globTargetsGit(command) {
-  const dotglob = /\bdotglob\b|\bGLOBIGNORE\b/.test(command);
+  const dotglob = DOTGLOB.test(command);
   for (const segment of splitCommands(command)) {
     const words = segment.trim().split(/\s+/).filter(Boolean);
     const writes =
@@ -1567,8 +1776,8 @@ export function globTargetsGit(command) {
 // `jq . ~/.pi/agent/a*.json` cannot sweep it. `npm/` and `git/` hold the
 // installed Pi packages (code, skills, prompts, themes; read-only in the
 // sandbox): Pi points the model at the SKILL.md files inside them.
-// The home comes from site.mjs: /home/coder in the image, the host's (plus
-// its symlinked spellings, e.g. /home -> /var/home) in a native install.
+// The home comes from site.mjs: the host's, plus its symlinked spellings
+// (e.g. /home -> /var/home).
 export const AGENT_HOME = SITE.agentHome;
 export const AGENT_HOMES = [AGENT_HOME, ...SITE.agentHomeAliases];
 export const AGENT_DIR = `${AGENT_HOME}/.pi/agent`;
@@ -1638,7 +1847,9 @@ const EDITORS = /^(?:vi|vim|nvim|nano|ex|ed|emacs)$/;
 export const agentDirWrite = (command) => namedWrite(command, LOADED_WORD, AGENT_ENTRY_WORD);
 
 // A word inside an installed guard or its records (GUARD_TARGET).
-const GUARD_WORD = new RegExp(`(?:^|[\\s'"=])(?:[^\\s'"|;&<>]*)${GUARD_TARGET}`, "i");
+// From word starts only (`X=/opt/pi-guard/…` is one word): a start after
+// every `=` made `a=a=a=…` quadratic.
+const GUARD_WORD = new RegExp(`(?:^|[\\s'"])(?:[^\\s'"|;&<>]*)${GUARD_TARGET}`, "i");
 /** The guard file a (de-obfuscated) command writes, links or removes, else undefined. */
 export const guardWrite = (command) => namedWrite(command, GUARD_WORD, GUARD_WORD);
 
@@ -1717,15 +1928,33 @@ const homeAncestors = () => {
 };
 // Also the kernel's and the runtime's trees, and a hidden directory of the
 // home other than Pi's own (`grep -r token ~/.local/share`).
+// Device files a command names on its own (`2> /dev/null`, `cp x /dev/shm/`)
+// are no walk of /dev; a start-up file right in the home (`~/.bashrc`,
+// `~/.tmux.conf`) is one file, not a hidden tree (the secret rules still
+// judge it).
+const DEV_FILE = `null|zero|full|u?random|stdin|stdout|stderr|tty|fd\\/\\d+|shm`;
+const HOME_DOTFILE = `[\\w.-]*rc|[\\w.-]+\\.(?:conf|toml|ya?ml|json|ini|cfg|lua|vim)|[\\w-]*(?:profile|login|logout|aliases)`;
 const ANCESTOR =
   `[\\s'"=](?:${HOME_REF}\\/*|${homeAncestors().map((a) => `${a}\\/*|`).join("")}\\/+` +
-  `|\\/(?:proc|sys|dev|run(?:\\/+(?:host|user))?)(?:\\/[^\\s'"|;&<>]*)?` +
-  `|${HOME_REF}\\/+\\.(?!pi(?:\\/|${WORD_END}))[\\w.-]+(?:\\/[^\\s'"|;&<>]*)?)${WORD_END}`;
+  `|\\/(?:proc|sys|dev(?!\\/+(?:${DEV_FILE})(?:\\/|${WORD_END}))|run(?:\\/+(?:host|user))?)(?:\\/[^\\s'"|;&<>]*)?` +
+  `|${HOME_REF}\\/+\\.(?!pi(?:\\/|${WORD_END}))(?!(?:${HOME_DOTFILE})${WORD_END})[\\w.-]+(?:\\/[^\\s'"|;&<>]*)?)${WORD_END}`;
 export const ANCESTOR_SWEEP = [
   new RegExp(
     `\\b(?:grep|egrep|fgrep|zgrep)\\b${allOf("\\s-(?:[a-zA-Z]*[rR][a-zA-Z]*|-recursive|-dereference-recursive)\\b", ANCESTOR)}`,
   ),
-  new RegExp(`\\b(?:rg|ag|ack|tar|zip|7z|cp|rsync|scp)\\b${allOf(ANCESTOR)}`),
+  new RegExp(`\\b(?:rg|ag|ack|7z)\\b${allOf(ANCESTOR)}`),
+  // Copies and archives walk a directory only when asked to: `cp -r`, `rsync
+  // -a`, `scp -r`, `zip -r` (long options abbreviated too: `--recu`), and tar
+  // when it writes an archive (`c`, `r`, `u`, `A`; `tar xzf ~/.cache/x.tgz`
+  // reads one file). A glob right in a hidden directory of the home copies
+  // its entries all the same (`cp ~/.config/* x/`; not `~/.cache/pip/*.whl`).
+  new RegExp(
+    `\\b(?:cp|rsync|scp|zip)\\b${allOf("\\s-(?:[a-zA-Z]*[rRa][a-zA-Z]*|-rec[\\w-]*|-arc[\\w-]*|-dirs)\\b", ANCESTOR)}`,
+  ),
+  new RegExp(
+    `\\btar\\b${allOf("\\s(?:-?[a-zA-Z]*[cruA][a-zA-Z]*|--(?:cr|app|upd|conc|cat)[\\w-]*)(?=[\\s=])", ANCESTOR)}`,
+  ),
+  new RegExp(`\\b(?:cp|rsync|scp|zip|tar|7z)\\b[^\\n;|&]*[\\s'"=]${HOME_REF}\\/+\\.(?!pi\\/)[\\w.-]+\\/+[^\\s'"|;&<>/]*[*?[]`),
   // A walk of the home lists what it holds, the agent dir and the key stores
   // included (`find ~ -name '*.pem'`, `ls -R ~ | grep secret`). A find that
   // deletes is a destructive action (destructive.mjs asks about it).
@@ -1746,13 +1975,22 @@ export const ANCESTOR_SWEEP = [
 export const NPMRC_READ = /(^|\/)\.npmrc$/i;
 const DENY_READ_BASE =
   /^\/proc\/(?:[^/]+\/)+environ$|\.pem$|\.key$|(^|\/)auth\.json$|(^|\/)mcp-auth\.json$|(^|\/)trust\.json$|(^|\/)id_(rsa|dsa|ecdsa|ed25519|ed25519_sk|ecdsa_sk|eddsa)$|(^|\/)\.ssh(?:$|\/(?!(?:known_hosts2?|authorized_keys2?|allowed_signers|[^/]*\.pub)$))|(^|\/)\.mcp-auth(\/|$)|(^|\/)private-keys-v1\.d(\/|$)|(^|\/)\.gitconfig$|(^|\/)\.composio(\/|$)|(^|\/)\.(?:git-credentials|netrc)$|(^|\/)\.(?:aws|kube)(\/|$)|(^|\/)\.docker\/config\.json$|(^|\/)[\w.-]*(?:_key|-key|_priv)$|(^|\/)\.(?:config\/(?:gh|gcloud|google-chrome[^/]*|chromium|BraveSoftware|microsoft-edge[^/]*|vivaldi|opera|pi-guard|claude-guard|rpiv-web-tools)|local\/share\/(?:keyrings|containers)|local\/state\/(?:pi|claude)-guard|password-store|mozilla|librewolf|waterfox|thunderbird|keychain)(\/|$)|(^|\/)\.gnupg(?:$|\/(?!public-keys\.d(?:\/|$)))|(^|\/)\.var\/app\/[^/]+\/config\/(?:google-chrome[^/]*|chromium|BraveSoftware|microsoft-edge[^/]*|vivaldi|opera)(\/|$)|(^|\/)\.claude(?:\.json|\/\.credentials\.json)$|(^|\/)\.(?:(?:bash|zsh|python|psql|mysql|sqlite|node_repl)_history|pgpass|my\.cnf|vault-token)$|(^|\/)fish_history$|\.(?:p12|pfx|jks|keystore)$|^\/run\/host(\/|$)|^\/run\/user\/\d+(\/|$)|^\/run\/(?:dbus|systemd|pcscd|avahi-daemon|\.heim_org[\w.-]*)(\/|$)|^\/var\/log\/journal(\/|$)|^\/var\/lib\/systemd\/coredump(\/|$)/i;
+// What the `ls` tool may not list: the stores and key files of the base list,
+// not the composed name rules below (a project's `src/credentials/`).
+export const DENY_LIST = DENY_READ_BASE;
+// A path the read tools may not read because of its name, as the shell
+// rules read it (secretFileKind): a key's copy (`deploy_key_prod.json`), a
+// key name with a data extension (`service-account-key.json`), a secrets
+// store (`config/secrets.yml`, `secrets/db_password`, `client_secret.json`).
+// Not a Helm template, a translation, a data model's key (`primary_key.csv`).
+export function secretNamed(path) {
+  const kind = secretFileKind(path);
+  return kind === "named" || kind === "pem";
+}
 // Composed in as well: dotenv files except their templates (and `.envrc`),
 // and `credentials` unless it is a source or doc file (`credentials.ts`).
 export const DENY_READ = new RegExp(
   `${DENY_READ_BASE.source}|(^|\\/)(?!(?:${SAFE_KEY_WORDS})$)[\\w.-]*key$` +
-    // A key-like name with a suffix (api_key_backup, server-key-old), unless
-    // it is a source or documentation file.
-    `|(^|\\/)[\\w.-]*(?:_key|-key|_priv)[_-][\\w-]*(?!(?:\\.[\\w-]+)*\\.(?:${CODE_EXTENSIONS})$)(?:\\.[\\w-]+)*$` +
     `|(^|\\/)\\.env${DOTENV_TAIL}[^/]*$` +
     `|(^|\\/)${ENV_FILE_NAME}$` +
     `|(^|\\/)credentials(?!(?:\\.[\\w-]+)*\\.(?:${CODE_EXTENSIONS})$)` +

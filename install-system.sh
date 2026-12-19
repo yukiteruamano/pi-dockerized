@@ -25,7 +25,7 @@ die() {
 }
 info() { printf '[install-system] %s\n' "$*"; }
 
-# Test seam (tests/native-guarded.test.sh): another target and no chown, only
+# Test seam (tests/pi-guarded.test.sh): another target and no chown, only
 # for a non-root caller with PI_DOCKERIZED_TEST=1. Root never honors it.
 TEST_MODE=false
 if [ "$(id -u)" != 0 ]; then

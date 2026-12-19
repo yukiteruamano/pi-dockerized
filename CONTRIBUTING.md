@@ -8,7 +8,7 @@ vendored JSON policy data. No package manager, no build step.
 ## Before you start
 
 Work in a toolbox/distrobox with Pi installed (`~/.pi/agent/bin/pi`), `node`
-22+, `bwrap` and `sha256sum`. Never test the installer against your real home:
+22+, `bwrap`, `sha256sum`, `timeout`, `find`, `getent` and `git`. Never test the installer against your real home:
 every test uses a throwaway `HOME` (see `tests/pi-guarded.test.sh`), and
 `install.sh` honors `XDG_CONFIG_HOME`/`XDG_DATA_HOME`, so unset them too:
 
@@ -25,9 +25,17 @@ for f in extensions/pi-security-guard/*.mjs share/*.mjs; do node --check "$f"; d
 node tests/security-guard.test.mjs
 node tests/guard-extension.test.mjs
 node tests/ext-agent.test.mjs
+node tests/threat-matrix.test.mjs   # docs/THREAT-MODEL.md and GUARD-RULES.md against the guard
 bash tests/pi-guarded.test.sh       # skips without usable bwrap
+bash tests/run-all.sh               # all of the above suites, skipped ones listed (--no-skip fails on them)
 gitleaks git --no-banner --redact . && gitleaks dir --no-banner --redact .   # no secrets
 ```
+
+CI runs the same checks. On a runner where `bwrap` cannot create user
+namespaces (Ubuntu's AppArmor restriction on unprivileged ones, for one)
+`tests/pi-guarded.test.sh` prints `SKIP pi-guarded tests: ...` and exits 0:
+the installer and sandbox tests did not run there. Look for that line in
+the CI log, and run the suite locally in a toolbox before a release.
 
 ## Style
 

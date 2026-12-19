@@ -5,9 +5,12 @@
 // in index.ts loads the pattern files and wires this into Pi's `tool_call`
 // handler; selftest.mjs runs the same logic as a fail-closed boot check.
 //
-// Layout: backstops.mjs (built-in deny-lists), shell.mjs (de-obfuscation),
-// scope.mjs (strict-mode tool scopes), balanced-excluded.json (what the
-// "balanced" mode drops).
+// Layout: backstops.mjs (built-in deny-lists), words.mjs (word-level reading
+// of a command), shell.mjs (de-obfuscation), destructive.mjs (destructive
+// actions), questions.mjs (push, rebase, pipe-to-shell, decode-exec, the
+// project's .pi/, strict's uploads), tools.mjs (the modelled tools), scope.mjs
+// (allowed_tools scopes), site.mjs (site.json), audit.mjs (the audit log),
+// balanced-excluded.json (what the "balanced" mode drops).
 
 import { existsSync, lstatSync, readFileSync, readlinkSync, realpathSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -21,7 +24,11 @@ import {
   ANCESTOR_SWEEP,
   DENY_BASH,
   ruleId,
+  DENY_LIST,
   DENY_READ,
+  DOTGLOB,
+  REDEFINES_COMMAND,
+  secretNamed,
   DENY_SECRET_PATH,
   EXPRESSION_LOADER,
   GIT_LOCK_RM,
@@ -60,11 +67,15 @@ import { MAX_TOOL_PATHS, TOOL_SCRATCH_DIRS, localPaths, toolModel } from "./tool
 import { ENV_FILE_QUOTED, dotenvRead, envFileWord, globSafeSegment, segments, words } from "./words.mjs";
 import {
   assignedForm,
+  cdResolvedForm,
   compactBlanks,
   dataHereDoc,
+  expansionForms,
   globForm,
   literalForm,
+  freshForms,
   nestedCommands,
+  newNest,
   normalizeShell,
   shellVariants,
 } from "./shell.mjs";
@@ -82,9 +93,10 @@ export {
   normalizeShell,
 };
 
-// Bump when guard behavior changes. Single source of truth: the wrapper's
-// `version`/`doctor` read it from the image through selftest.mjs.
-export const GUARD_VERSION = 23;
+// Bump when guard behavior changes (CI requires it to increase with any change
+// to the guard or policies/). Single source of truth: pi-guarded and the
+// installer read it through `selftest.mjs --version`; refusals carry it.
+export const GUARD_VERSION = 24;
 
 // Longest value evaluated. Several vendored and backstop patterns scan with
 // `[^\n|;&]*`, which is quadratic on long lines. Beyond the cap the call is
@@ -210,6 +222,47 @@ export function cachedRegExp(pattern, flags) {
   }
   return re;
 }
+/**
+ * A vendored pattern `A.*B.*C` searched in linear time per start: each `.*B`
+ * after the first commits to the earliest B (an atomic group through a
+ * lookahead), which matches the same lines when B has one length. Without
+ * it, `python.*-c.*while` took 40 s on 32 KiB of `python3 -c x <<`.
+ * Patterns with a top-level `|`, a back-reference or fewer than two
+ * top-level `.*`/`.+` are returned as they are.
+ */
+export function linearDotStars(source) {
+  const parts = [];
+  let depth = 0;
+  let cls = false;
+  let from = 0;
+  for (let i = 0; i < source.length; i++) {
+    const c = source[i];
+    if (c === "\\") {
+      if (/[1-9k]/.test(source[i + 1] ?? "")) return source;
+      i++;
+    } else if (cls) {
+      if (c === "]") cls = false;
+    } else if (c === "[") cls = true;
+    else if (c === "(") depth++;
+    else if (c === ")") depth--;
+    else if (depth === 0 && c === "|") return source;
+    else if (depth === 0 && c === "." && /[*+]/.test(source[i + 1] ?? "") && !/[?+*{]/.test(source[i + 2] ?? "")) {
+      parts.push([source.slice(from, i), source[i + 1]]);
+      from = i + 2;
+      i++;
+    }
+  }
+  if (parts.length < 2) return source;
+  parts.push([source.slice(from), ""]);
+  let out = parts[0][0];
+  for (let n = 1; n < parts.length; n++) {
+    const [text] = parts[n];
+    const lazy = `.${parts[n - 1][1]}?`;
+    out += n < parts.length - 1 ? `(?=(?<lds${n}>${lazy}(?:${text})))\\k<lds${n}>` : `${lazy}(?:${text})`;
+  }
+  return out;
+}
+
 /** @param {(rule: unknown) => void} onSkip */
 export function compile(rules, onSkip = () => {}) {
   return rules
@@ -226,7 +279,7 @@ export function compile(rules, onSkip = () => {}) {
           id: rule.id,
           reason: rule.reason,
           adminBypass: rule.admin_bypass === true,
-          re: cachedRegExp(rulePattern(rule), flags),
+          re: cachedRegExp(linearDotStars(rulePattern(rule)), flags),
         };
       } catch {
         onSkip(rule);
@@ -548,6 +601,13 @@ const vendoredBlock = (rule) =>
     `pi-policy/${rule.id}`,
   );
 
+// The file tools' values the vendored command patterns judge: none. A path
+// or a search pattern runs nothing (`read docs/nmap.md`, grep for
+// `LD_PRELOAD`); the secret and confinement backstops judge paths. Neither
+// refused (balanced) nor named as the reason of strict's question.
+const FILE_TOOLS = new Set(["read", "edit", "write", "grep", "find", "ls"]);
+const fileToolStrings = (tool, strings) => (FILE_TOOLS.has(tool) ? [] : strings);
+
 // Vendored unsafe patterns (first match wins) over every value of the call.
 // Shell-like values are also tested in their de-obfuscated forms.
 function scanVendored({ shellLike, strings, unsafePatterns, allowPatterns }) {
@@ -567,7 +627,25 @@ function scanVendored({ shellLike, strings, unsafePatterns, allowPatterns }) {
   return undefined;
 }
 
-// Nested shell payloads evaluated in full (`bash -c "bash -c '…'"`).
+// A `$'` outside quotes: the start of an ANSI-C quoted string.
+function hasAnsiC(text) {
+  let quote = "";
+  for (let i = 0; i < text.length - 1; i++) {
+    const c = text[i];
+    if (quote === "'") {
+      if (c === "'") quote = "";
+    } else if (c === "\\") i++;
+    else if (quote === '"') {
+      if (c === '"') quote = "";
+    } else if (c === "$" && text[i + 1] === "'") return true;
+    else if (c === "'" || c === '"') quote = c;
+  }
+  return false;
+}
+
+// Nested shell payloads evaluated in full (`bash -c "bash -c '…'"`). Each
+// distinct form is scanned once per call (freshForms, shell.mjs), and past
+// its bounds the call cannot be judged in bounded time: refused (fail closed).
 const MAX_NESTED_DEPTH = 3;
 
 // The agent dir, or a recursive reader aimed at one of its ancestors, in a
@@ -588,13 +666,20 @@ function namesAgentDir(form, operands = form) {
 // and (unless something in it parses text again as code) search patterns
 // and what echo prints.
 function carriedTextBlanked(command, isFile, messages = blankGitMessages(command)) {
-  return REPARSER.test(literalForm(messages)) ? messages : blankDataWords(messages, isFile);
+  // A shell that parses text again may be handed any of it (`echo … | sh`,
+  // `bash -c`): nothing is blanked. Another language's code (`awk '…'`,
+  // `python3 -c '…'`) is its own command's: the other commands' patterns and
+  // echoed text stay text (`awk '{print $1}' f && echo '.env' >> .gitignore`).
+  const literal = literalForm(messages);
+  if (!REPARSER.test(literal)) return blankDataWords(messages, isFile);
+  if (SHELL_REPARSER.test(literal) || REDEFINES_COMMAND.test(messages)) return messages;
+  return blankDataWords(messages, isFile, (segment) => REPARSER.test(literalForm(segment)));
 }
 
 // Built-in backstops for shell commands, covering gaps the pattern sets miss.
 // Also run over every string of tools this policy does not model. Plain-text
 // git commit messages are prose, not targets: they are blanked first.
-function scanShellBackstops(command, opts, depth = 0) {
+function scanShellBackstops(command, opts, depth = 0, nest = newNest()) {
   const refuse = (rule) =>
     blocked(`Blocked by pi-dockerized security policy: ${command}`, rule);
   // Removing a stale git lock file is no write to git metadata. An empty
@@ -606,9 +691,10 @@ function scanShellBackstops(command, opts, depth = 0) {
   const live = globForm(scanned);
   // A glob that could expand to a secret's name, unless its command only
   // lists or tests names (`ls -la .env*`, `eslint src/cred*`).
+  const dotglob = DOTGLOB.test(live);
   for (const segment of segments(live)) {
     if (globSafeSegment(segment)) continue;
-    const glob = globTargetsSecret(segment.text);
+    const glob = globTargetsSecret(segment.text, dotglob);
     if (glob) {
       return blocked(
         `Blocked by pi-dockerized security policy: glob can expand to ${glob}: ${command}`,
@@ -626,9 +712,24 @@ function scanShellBackstops(command, opts, depth = 0) {
   if (depth < MAX_NESTED_DEPTH) {
     // Plain variables replaced by their values (`f=.en; cat "${f}v"`), and
     // the command lines a shell parses again (`sh -c`, `echo '…' | sh`).
+    // Expansions of unset names as the shell resolves them (`.e${X}nv`).
     const assigned = assignedForm(scanned);
-    for (const nested of [...(assigned ? [assigned] : []), ...nestedCommands(scanned)]) {
-      const hit = scanShellBackstops(nested, opts, depth + 1);
+    const expanded = expansionForms(assigned ?? scanned);
+    // Names written after a `cd` are that directory's (`cd ~/.config/autostart
+    // && echo x > a.desktop`).
+    const moved = cdResolvedForm(scanned);
+    const payloads = nestedCommands(scanned);
+    const fresh = payloads.truncated
+      ? undefined
+      : freshForms([...(assigned ? [assigned] : []), ...expanded, ...(moved ? [moved] : []), ...payloads], depth + 1, nest);
+    if (fresh === undefined) {
+      return blocked(
+        `Blocked by pi-dockerized security policy: too many nested commands to judge in bounded time: ${command.slice(0, 200)}`,
+        "backstop/too-long",
+      );
+    }
+    for (const nested of fresh) {
+      const hit = scanShellBackstops(nested, opts, depth + 1, nest);
       if (hit) return hit;
     }
   }
@@ -647,13 +748,18 @@ function scanShellBackstops(command, opts, depth = 0) {
   }
   // yq's `load("file")` family reads the file its expression names: that
   // quoted text is code too.
-  const reparsed = REPARSER.test(literal) || EXPRESSION_LOADER.test(scanned);
+  // A command the line redefines (`alias git='bash -c'`, `cat(){ bash; }`)
+  // may run its quoted arguments as code.
+  const redefined = REDEFINES_COMMAND.test(scanned);
+  const reparsed = REPARSER.test(literal) || EXPRESSION_LOADER.test(scanned) || redefined;
   // ANSI-C quoting (`$'\x2eenv'`, `cat$'\t'.env`) has no ordinary use around
   // a file name: a dotenv file named in any form of such a command counts.
-  const everyForm = reparsed || /\$'/.test(scanned);
+  // Only a live `$'` starts one, not the end of a quoted regex (`'^x$'`).
+  const ansiC = hasAnsiC(scanned);
+  const everyForm = reparsed || ansiC;
   // The text parsed again is a shell's (`sh -c`, `ssh host`, `xargs`), not
   // another language's (`node -e`, `awk`).
-  const shellText = SHELL_REPARSER.test(literal) || /\$'/.test(scanned);
+  const shellText = SHELL_REPARSER.test(literal) || ansiC || redefined;
   const forms = shellVariants(scanned);
   for (const form of forms) {
     if (namesAgentDir(form, reparsed ? form : literal)) {
@@ -812,7 +918,7 @@ function scanTargets(value, key = "") {
     !/\s/.test(word) &&
     !/^[A-Z0-9_]+$/.test(word) &&
     !/^\$[.[]/.test(word) &&
-    DENY_READ.test(word)
+    (DENY_READ.test(word) || secretNamed(word))
   ) {
     return blocked(`Blocked by pi-dockerized security policy: refusing to read ${word}`, "backstop/read");
   }
@@ -861,8 +967,11 @@ export function readTargetStrings(tool, obj) {
   const { pattern, ...rest } = obj;
   // A glob's alternatives each name files (`{src/*.ts,.env}` reads `.env`).
   const targets = collectStrings(rest).flatMap((value) => [value, ...braceAlternatives(value)]);
-  // Unknown schema (only a pattern): fail closed by evaluating it.
-  return targets.length > 0 ? targets : collectStrings(obj);
+  // Only a pattern: Pi's grep searches the working directory, judged as `.`
+  // (the pattern `process.env` names no file). Anything else unknown is
+  // judged whole (fail closed).
+  if (targets.length > 0) return targets;
+  return typeof pattern === "string" && Object.keys(rest).length === 0 ? ["."] : collectStrings(obj);
 }
 
 // The agent dir and its unlisted entries (see AGENT_DIR_RE); `~` as the tool
@@ -891,6 +1000,13 @@ function agentDirTarget(path, tool, cwd) {
 // the agent dir's readable entries (skills, sessions) are not.
 function broadSearchRoot(p, cwd) {
   if (p === "/") return true;
+  // One regular file is no walk (`~/.config/nvim/init.lua`, `/proc/meminfo`);
+  // its name is still judged by DENY_READ. A link may lead to a directory.
+  try {
+    if (lstatSync(p).isFile()) return false;
+  } catch {
+    // missing: judged by its name below
+  }
   if (/^\/(?:proc|sys|dev)(?:\/|$)|^\/run(?:\/(?:host|user)(?:\/.*)?)?$|^\/var\/run(?:\/|$)/.test(p)) return true;
   if (cwd && withinRoots(p, [cwd])) return false;
   if (p.startsWith(`${AGENT_DIR}/`)) return false;
@@ -970,9 +1086,16 @@ function scanReadTargets(strings, tool, cwd) {
     }
     for (const path of named) {
       const real = hostEtcLink(path, tryRealpath(path));
+      // `ls` lists names: only the key stores themselves are refused there
+      // (`ls ~/.ssh`), not a project directory named like a secret
+      // (`ls src/credentials`), which `ls` in the shell may list too.
+      const denied = tool === "ls" ? DENY_LIST : DENY_READ;
+      const namedSecret = (p) => tool !== "ls" && secretNamed(p);
       if (
-        DENY_READ.test(path) ||
-        (real && DENY_READ.test(real)) ||
+        denied.test(path) ||
+        (real && denied.test(real)) ||
+        namedSecret(path) ||
+        (real && namedSecret(real)) ||
         foreignNpmrc(path, real, cwd) ||
         agentDirTarget(path, tool, cwd)
       ) {
@@ -1193,7 +1316,7 @@ function scanUrl(value) {
  * project that exists here (it, or its directory other than `/`) are asked
  * about. `strings` are the paths as written.
  */
-function scanToolPaths(tool, strings, base, roots, exists) {
+function scanToolPaths(tool, strings, base, roots, exists, strict = false, unknown = false) {
   if (strings.length > MAX_TOOL_PATHS) {
     return blocked(
       `Blocked by pi-dockerized security policy: tool "${tool}" names more than ${MAX_TOOL_PATHS} local paths in one call; split it`,
@@ -1216,13 +1339,18 @@ function scanToolPaths(tool, strings, base, roots, exists) {
     const landed = piToolPath(written, base);
     if (!landed.startsWith("/")) continue; // no project directory to resolve against
     const real = tryRealpath(landed) ?? landed;
-    if ([landed, real].some((path) => PROTECTED_WRITE_RE.test(path))) {
+    if ([landed, real].some((path) => PROTECTED_WRITE_RE.test(path) || /(?:^|\/)\.gitmodules$/.test(path))) {
       return {
         ask: true,
         rule: "ask/tool-git-metadata",
         reason: `the tool ${tool} is given git metadata, which runs on the host (${written})`,
       };
     }
+    // What later sessions load from the project, given to a tool this policy
+    // does not model (it may write it): asked about as the write tool asks
+    // (refused under strict).
+    const projectPi = unknown && base && withinRoots(landed, [base]) ? writeQuestion(landed) : undefined;
+    if (projectPi) return question({ ...projectPi, reason: `the tool ${tool} is given ${written}: ${projectPi.reason}` }, strict);
     if ([landed, real].every((path) => withinRoots(path, roots))) continue;
     const parent = landed.slice(0, landed.lastIndexOf("/")) || "/";
     // Under a home a path is a file whether it exists yet or not (a tool may
@@ -1290,7 +1418,7 @@ function evaluateModelled({ tool, model, obj, base, roots, strict, approved, exi
       paths.push(value); // `file://…` or a bare path: a local file
     }
   }
-  const hit = scanToolPaths(tool, paths, base, roots, exists);
+  const hit = scanToolPaths(tool, paths, base, roots, exists, strict);
   if (hit) return hit;
   if (strict && model.kind === "network" && !approved) {
     return strictAsk(`the network tool ${tool}`, undefined, `tool:${tool}`);
@@ -1455,7 +1583,7 @@ export function evaluateToolCall({
       : strings
     : toolValues.filter(({ exec }) => exec).map(({ value }) => compactBlanks(value));
   if ((TOOL_ACTIONS.has(tool) || !known) && unsafePatterns.length > 0) {
-    const hit = scanVendored({ shellLike, strings: vendoredStrings, unsafePatterns, allowPatterns });
+    const hit = scanVendored({ shellLike, strings: fileToolStrings(tool, vendoredStrings), unsafePatterns, allowPatterns });
     if (hit) return hit;
   }
 
@@ -1506,6 +1634,14 @@ export function evaluateToolCall({
     }
   }
 
+  // The edit tool reads the file it changes (its old text must match, and
+  // its result shows the lines around the change): a secret it may not read
+  // it may not edit either (Claude Code's Read rules cover its Edit tool).
+  if (tool === "edit" && typeof obj === "object" && obj !== null && typeof obj.path === "string") {
+    const hit = scanReadTargets([obj.path], tool, base);
+    if (hit) return hit;
+  }
+
   if (WRITE_TOOLS.has(tool) && roots.length > 0) {
     const hit = scanWriteTargets(strings, roots, base);
     if (hit) return hit;
@@ -1522,7 +1658,7 @@ export function evaluateToolCall({
 
   // The local paths a tool that is no file tool of Pi names.
   if (!known) {
-    const refusal = raise(scanToolPaths(tool, localPaths(obj), base, roots, exists));
+    const refusal = raise(scanToolPaths(tool, localPaths(obj), base, roots, exists, strict, true));
     if (refusal) return refusal;
   }
 
@@ -1565,7 +1701,9 @@ export function evaluateToolCall({
 
   // The strict policy asks about everything else that acts.
   if (strict && !approved) {
-    const review = reviewPatterns.length > 0 ? reviewMatch(reviewPatterns, allowPatterns, shellLike, strings) : undefined;
+    const reviewed = fileToolStrings(tool, strings);
+    const review =
+      reviewPatterns.length > 0 && reviewed.length > 0 ? reviewMatch(reviewPatterns, allowPatterns, shellLike, reviewed) : undefined;
     if (SHELL_TOOLS.has(tool)) return strictAsk("every shell command", review);
     if (WRITE_TOOLS.has(tool)) {
       // The scratch directory is the session's own: no question.
@@ -1576,7 +1714,8 @@ export function evaluateToolCall({
     } else if (!known && unknownTools === "ask") {
       return strictAsk(`the tool ${tool}, which it does not model`, review, `tool:${tool}`);
     } else if (review) {
-      // A read or a search is not asked about, unless a vendored rule flags it.
+      // A modelled tool that only reads is not asked about, unless a vendored
+      // rule flags it (Pi's own read and search tools never are).
       return strictAsk(`this ${tool} call`, review);
     }
   }

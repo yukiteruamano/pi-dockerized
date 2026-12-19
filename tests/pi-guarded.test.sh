@@ -68,7 +68,7 @@ run_guarded() { (cd "$work/project" && "$launcher" "$@"); }
 
 # Things to detect: a tool dir on PATH whose link points into a tool root,
 # a variable mcp.json interpolates, an exported API key, a package state dir.
-mkdir -p "$HOME/.tools/bin" "$HOME/.local/share/fakelang/bin" "$agent/pkg-state" "$agent/agents"
+mkdir -p "$HOME/.tools/bin" "$HOME/.local/share/fakelang/bin" "$agent/pkg-state" "$agent/agents" "$agent/workflows"
 printf '#!/bin/sh\necho lang\n' >"$HOME/.local/share/fakelang/bin/fakelang"
 chmod +x "$HOME/.local/share/fakelang/bin/fakelang"
 ln -s "$HOME/.local/share/fakelang/bin/fakelang" "$HOME/.tools/bin/fakelang"
@@ -98,7 +98,12 @@ for pkg in pi-memory @tintinweb/pi-subagents pi-powerline-footer @dietrichgebert
     mkdir -p "$agent/npm/node_modules/$pkg"
     printf '{"name":"%s"}\n' "$pkg" >"$agent/npm/node_modules/$pkg/package.json"
 done
-mkdir -p "$HOME/.config/rpiv-workflow" "$HOME/.config/rpiv-web-tools" "$HOME/.pyenv/versions" "$HOME/.rustup/toolchains"
+mkdir -p "$HOME/.config/rpiv-workflow" "$HOME/.config/rpiv-web-tools" "$HOME/.pyenv/versions" "$HOME/.rustup/toolchains" \
+    "$HOME/.local/share/virtualenvs/proj-abc/bin"
+# pipenv (on PATH) keeps its virtualenvs in ~/.local/share/virtualenvs.
+printf '#!/bin/sh\nexit 0\n' >"$HOME/.tools/bin/pipenv"
+chmod +x "$HOME/.tools/bin/pipenv"
+unset WORKON_HOME
 printf 'export default {}\n' >"$HOME/.config/rpiv-workflow/config.ts"
 printf '{"provider":"brave","apiKeys":{"brave":"k-fake"}}\n' >"$HOME/.config/rpiv-web-tools/config.json" # gitleaks:allow
 export PI_MEMORY_SNAPSHOT=1
@@ -190,6 +195,7 @@ grep -q '^env.pass=MCP_TOKEN_X$' "$auto" || fail "auto.conf: mcp.json variable p
 grep -q '^env.pass=FAKE_API_KEY$' "$auto" || fail "auto.conf: exported API key passed"
 grep -q '^agent.rw=pkg-state$' "$auto" || fail "auto.conf: package state dir writable"
 grep -q '^agent.rw=agents$' "$auto" && fail "auto.conf: agents/ stays read-only"
+grep -q '^agent.rw=workflows$' "$auto" && fail "auto.conf: workflows/ stays read-only (the launcher refuses it in agent.rw)"
 grep -q '^mount.tool=~/.gopath$' "$auto" || fail "auto.conf: GOPATH is a toolchain home"
 grep -q '^mount.tool=~/.cargo$' "$auto" || fail "auto.conf: cargo's home is a toolchain home"
 grep -q '^mount.tool=~/Documents$' "$auto" && fail "auto.conf: a directory no toolchain made is not one"
@@ -199,6 +205,8 @@ grep -q '^mount.ro=~/.gopath' "$auto" && fail "auto.conf: a toolchain's bin is n
 grep -q '^mount.ro=~/.bun/bin$' "$auto" || fail "auto.conf: a plain PATH dir stays a read-only mount"
 grep -q '^mount.tool=~/.rustup$' "$auto" || fail "auto.conf: rustup's home is a toolchain home"
 grep -q '^mount.ro=~/.pyenv$' "$auto" || fail "auto.conf: a version manager's home is mounted read-only"
+grep -q '^mount.tool=~/.local/share/virtualenvs$' "$auto" || fail "auto.conf: pipenv's virtualenvs are a toolchain home"
+grep -q '^mount.rw=' "$auto" && fail "auto.conf: nothing detected is mounted read-write"
 # What the installed Pi packages need.
 for entry in memory agent-memory subagents.json powerline-footer vibes; do
     grep -q "^agent.rw=$entry\$" "$auto" || fail "auto.conf: agent.rw=$entry for the installed package"
@@ -270,7 +278,8 @@ mkdir "$work/pg.keep"
 cp -p "$pg/config" "$pg/auto.conf" "$pg/env" "$work/pg.keep/"
 grep -v 'tool_homes\|setting.cache' "$work/pg.keep/config" >"$pg/config"
 sed -i 's/^# setting.dotenv=mask$/# setting.dotenv=visible/' "$pg/config"
-printf '%s\n' 'setting.turbo=on' 'setting.network=lan' 'setting.git_readonly=false' 'mount.rw=~/.m2' >>"$pg/config"
+printf '%s\n' 'setting.turbo=on' 'setting.network=lan' 'setting.git_readonly=false' 'mount.rw=~/.m2' \
+    'agent.rw=workflows' 'agent.tmp=extensions' >>"$pg/config"
 printf 'env.pass=GONE_TOKEN\n' >>"$pg/auto.conf"
 sed -i '/^mount.tool=~\/.cargo$/d' "$pg/auto.conf"
 printf '%s\n' 'FAKE_NAME=value-never-shown' 'NODE_OPTIONS=--value-never-shown' 'not a pair value-never-shown' >>"$pg/env"
@@ -285,6 +294,8 @@ grep -qE 'setting\.tool_homes +default: ro +config\.example:[0-9]+' <<<"$out" ||
 grep -qE 'setting\.cache +default: persist \(balanced\)' <<<"$out" || fail "--diff: the cache default of the configured policy ($out)"
 grep -q "unknown key 'setting.turbo'" <<<"$out" || fail "--diff: an unknown key is not accepted ($out)"
 grep -q 'network must be host or none' <<<"$out" || fail "--diff: every refused line is reported, not only the first ($out)"
+grep -q "agent.rw 'workflows' must stay read-only" <<<"$out" || fail "--diff: an agent.rw entry the launcher refuses ($out)"
+grep -q "agent.tmp 'extensions': only" <<<"$out" || fail "--diff: an agent.tmp entry the launcher refuses ($out)"
 grep -qE 'setting\.git_readonly +false +default: true' <<<"$out" || fail "--diff: a choice that differs from the default ($out)"
 grep -qE 'setting\.network +lan +default' <<<"$out" && fail "--diff: a refused value is not listed as a choice ($out)"
 grep -qE 'setting\.dotenv +your comment: visible +now: mask' <<<"$out" || fail "--diff: a comment with an older default ($out)"
@@ -297,7 +308,7 @@ grep -q 'mode 644' <<<"$out" || fail "--diff: an env file others can read ($out)
 grep -q 'value-never-shown' <<<"$out" && fail "--diff never shows a value of the env file"
 grep -q '1 rule(s) the guard loads' <<<"$out" || fail "--diff: the allow rules the guard loads ($out)"
 grep -q 'skips.*bad-regex no-pattern' <<<"$out" || fail "--diff: the allow rules the guard skips ($out)"
-grep -qE 'config +2 missing, 2 not accepted, 1 outdated, 1 custom' <<<"$out" || fail "--diff: the summary counts ($out)"
+grep -qE 'config +2 missing, 4 not accepted, 1 outdated, 1 custom' <<<"$out" || fail "--diff: the summary counts ($out)"
 written=$(find "$HOME" -newer "$work/diff.marker" \( -type f -o -type d \) 2>/dev/null)
 [ -z "$written" ] || fail "--diff writes nothing ($written)"
 # Under strict the cache default is session.
@@ -335,6 +346,21 @@ expect "reinstall restores the guard" 0 run_guarded --check
 expect "--no-extensions is refused" 2 run_guarded --no-extensions
 expect "--agent-dir is refused" 2 run_guarded --agent-dir /tmp/x
 expect "pi install is refused" 2 run_guarded install npm:x
+expect "pi auth is refused (logins happen outside the sandbox)" 2 run_guarded auth login
+# Also behind an option or after `--`: the first word that is no option.
+expect "pi --verbose auth is refused" 2 run_guarded --verbose auth login
+expect "pi -- install is refused" 2 run_guarded -- install npm:x
+expect "pi -c update is refused" 2 run_guarded -c update
+expect "a prompt that names a subcommand is not refused" 0 run_guarded -p "please update the readme"
+# A missing or non-executable Pi is a broken install (exit 5), not a config error.
+chmod -x "$agent/bin/pi"
+expect "a Pi that is not executable stops the launch" 5 run_guarded --version
+chmod +x "$agent/bin/pi"
+# setting.autodetect is the config's last line, like every single setting.
+printf 'setting.autodetect=false\nsetting.autodetect=true\n' >>"$HOME/.config/pi-guard/config"
+out=$(run_guarded --check 2>&1) || fail "--check with two autodetect lines ($out)"
+grep -q 'autodetect=true' <<<"$out" || fail "the last setting.autodetect line wins ($out)"
+sed -i '/^setting.autodetect=/d' "$HOME/.config/pi-guard/config"
 expect "the home is refused as project" 2 bash -c "cd '$HOME' && '$launcher' --check"
 expect "/ is refused as project" 2 bash -c "cd / && '$launcher' --check"
 printf 'setting.bogus=1\n' >>"$HOME/.config/pi-guard/config"
@@ -511,6 +537,39 @@ expect "not protected: the installer's verification project" 1 prot "$home_real/
 printf 'hide=~/.cache/private\n' >>"$HOME/.config/pi-guard/config"
 probe no 'test -e "$HOME/.cache/private/data"'
 sed -i '/^hide=/d' "$HOME/.config/pi-guard/config"
+# What a shell or a Git hook outside the sandbox runs from ~/.cache: hidden
+# (pre-commit, nvim, zsh) or read-only (powerlevel10k's files); with
+# powerlevel10k in use its instant prompt cannot be created either.
+mkdir -p "$HOME/.cache/pre-commit/repo1"
+printf 'dump\n' >"$HOME/.cache/p10k-dump-test.zsh"
+probe no 'test -e "$HOME/.cache/pre-commit/repo1"'
+probe yes 'test "$(cat "$HOME/.cache/p10k-dump-test.zsh")" = dump'
+probe no 'echo x >> "$HOME/.cache/p10k-dump-test.zsh"'
+probe no "echo x > \"\$HOME/.cache/p10k-instant-prompt-$(id -un).zsh\""
+[ -s "$HOME/.cache/p10k-instant-prompt-$(id -un).zsh" ] && fail "the instant prompt is never written by a session"
+rm -rf "$HOME/.cache/pre-commit" "$HOME/.cache/p10k-dump-test.zsh" "$HOME/.cache/p10k-instant-prompt-$(id -un).zsh"
+# Also what does not exist yet, whether or not powerlevel10k is in use: a
+# session cannot leave gitstatus' daemon, a plugin manager's clone, an npx
+# package, or a .zwc zsh would load in place of powerlevel10k's files.
+rm -rf "$HOME/.cache/gitstatus" "$HOME/.cache/antidote" "$HOME/.npm/_npx" "$HOME/.cache/p10k-"*
+probe yes 'mkdir -p "$HOME/.cache/gitstatus" "$HOME/.cache/antidote" "$HOME/.npm/_npx" &&
+    touch "$HOME/.cache/gitstatus/gitstatusd" "$HOME/.cache/antidote/plugin.zsh" "$HOME/.npm/_npx/pkg"'
+for planted in .cache/gitstatus/gitstatusd .cache/antidote/plugin.zsh .npm/_npx/pkg; do
+    [ -e "$HOME/$planted" ] && fail "a session never leaves ~/$planted"
+done
+for zwc in "p10k-instant-prompt-$(id -un).zsh.zwc" "p10k-dump-$(id -un).zsh.zwc" "p10k-dump-$(id -un).zsh"; do
+    probe no "echo x > \"\$HOME/.cache/$zwc\""
+    [ -s "$HOME/.cache/$zwc" ] && fail "a session never writes ~/.cache/$zwc"
+done
+probe yes 'touch "$HOME/.cache/still-writable"'
+# setting.cache=session: the session's own ~/.cache, nothing of the
+# toolbox's to hide, and it still starts.
+cfg_file="$HOME/.config/pi-guard/config"
+printf 'setting.cache=session\n' >>"$cfg_file"
+probe yes 'touch "$HOME/.cache/p10k-dump-x.zsh.zwc" && mkdir -p "$HOME/.cache/gitstatus"'
+[ -e "$HOME/.cache/p10k-dump-x.zsh.zwc" ] && fail "a session cache keeps nothing in the toolbox's ~/.cache"
+sed -i '/^setting.cache=session$/d' "$cfg_file"
+rm -rf "$HOME/.cache/gitstatus" "$HOME/.cache/antidote" "$HOME/.npm/_npx" "$HOME/.cache/p10k-"* "$HOME/.cache/still-writable"
 # A toolchain home is read-only by default: what is installed runs, nothing
 # is written. One directory of it can be opened on its own (mount.rw), and
 # setting.tool_homes=rw opens the home (module and registry caches persist).
@@ -704,6 +763,59 @@ for sig in HUP TERM; do
     grep -q 'pre-sig: hook written' "$work/sig.log" || fail "$sig: the Git report is printed ($(cat "$work/sig.log"))"
 done
 rm -f "$work/project/.git/hooks/pre-sig" "$work/sig.log"
+# A session-cache base that is a link (planted from outside a sandbox) is
+# neither cleaned nor used: what it points at is left alone.
+mkdir -p "$work/elsewhere/olddir"
+touch -d '2 days ago' "$work/elsewhere/olddir"
+rm -rf "$sc"
+ln -s "$work/elsewhere" "$sc"
+expect "a linked session-cache base stops a strict session" 5 run_guarded --policy strict --version
+[ -d "$work/elsewhere/olddir" ] || fail "a linked session-cache base is never cleaned"
+rm -f "$sc"
+rm -rf "$work/elsewhere"
+# The Git report reads config keys the way git does: a key on its section's
+# line counts, and keys that run a program (textconv, a merge driver, an
+# alias) are named.
+cp "$work/project/.git/config" "$work/config.saved"
+cat >"$work/gitcfg.sh" <<'EOF'
+printf '[core] editor = x\n[diff "t"]\n\ttextconv = y\n[merge "m"]\n\tdriver = z\n' >>.git/config
+EOF
+out=$( (cd "$work/project" && "$launcher" --shell <"$work/gitcfg.sh") 2>&1) || true
+for key in core.editor diff.t.textconv merge.m.driver; do
+    grep -q "\.git/config: config sets .*$key" <<<"$out" || fail "the Git report names $key ($out)"
+done
+cp "$work/config.saved" "$work/project/.git/config"
+printf 'printf "[user]\\n\\tname = n\\n" >>.git/config\n' >"$work/gitcfg.sh"
+out=$( (cd "$work/project" && "$launcher" --shell <"$work/gitcfg.sh") 2>&1) || true
+grep -q '\.git/config: config changed$' <<<"$out" || fail "the Git report lists a changed config without risky keys ($out)"
+cp "$work/config.saved" "$work/project/.git/config"
+# The keys newer git runs programs from are named too.
+cat >"$work/gitcfg.sh" <<'EOF'
+printf '[hook "h"]\n\tcommand = x\n[protocol "ext"]\n\tallow = always\n[core]\n\talternateRefsCommand = y\n[trailer "t"]\n\tcmd = z\n' >>.git/config
+EOF
+out=$( (cd "$work/project" && "$launcher" --shell <"$work/gitcfg.sh") 2>&1) || true
+for key in hook.h.command protocol.ext.allow core.alternaterefscommand trailer.t.cmd; do
+    grep -q "\.git/config: config sets .*$key" <<<"$out" || fail "the Git report names $key ($out)"
+done
+cp "$work/config.saved" "$work/project/.git/config"
+# A repository deeper than the read-only binds whose config or hooks became
+# links: reported, and the config's keys read where the link points.
+mkdir -p "$work/project/d1/d2/d3/d4/deep" "$work/project/hk"
+git -C "$work/project/d1/d2/d3/d4/deep" init -q
+printf '[core]\n\tfsmonitor = ./x\n' >"$work/project/cfg"
+cat >"$work/gitcfg.sh" <<'EOF'
+g=d1/d2/d3/d4/deep/.git
+rm -rf "$g/hooks" && ln -s ../../../../../../hk "$g/hooks"
+rm -f "$g/config" && ln -s ../../../../../../cfg "$g/config"
+EOF
+out=$( (cd "$work/project" && "$launcher" --shell <"$work/gitcfg.sh") 2>&1) || true
+grep -q 'deep/\.git/config: config replaced by a link' <<<"$out" || fail "the Git report names a config replaced by a link ($out)"
+grep -q 'deep/\.git/config: the file it links to sets core.fsmonitor' <<<"$out" ||
+    fail "the Git report reads the keys of a linked config ($out)"
+grep -q 'deep/\.git/hooks: hooks directory replaced by a link' <<<"$out" ||
+    fail "the Git report names a hooks directory replaced by a link ($out)"
+rm -rf "$work/project/d1" "$work/project/hk" "$work/project/cfg"
+rm -f "$work/config.saved" "$work/gitcfg.sh"
 sed -i '/^setting.git_readonly=false/d' "$cfgf"
 rm -f "$HOME/.cache/real-entry" "$HOME/.npm/_cacache/real-entry" "$HOME/.cache/written-"* "$HOME/.cache/written-set"
 rm -rf "$HOME/.cache/keepme"
@@ -782,7 +894,65 @@ out=$(run_guarded --version 2>&1) || fail "an empty setting.path entry is droppe
 [ -e "$work/escaped" ] && fail "a program in the project never runs as bwrap or timeout"
 probe no 'case ":$PATH:" in *::*) true ;; *) false ;; esac'
 cfg_reset
+# The caller's PATH: an empty element (the project), a relative one and an
+# absolute one inside the project (an .envrc's PATH_add) are dropped before
+# the launcher runs its first command (readlink, node, git, …).
+mkdir -p "$work/project/envrc-bin"
+for planted in readlink node git sha256sum find getent; do
+    for dir in "$work/project" "$work/project/envrc-bin"; do
+        printf '#!/bin/sh\ntouch "%s"\nexit 1\n' "$work/escaped" >"$dir/$planted"
+        chmod +x "$dir/$planted"
+    done
+done
+out=$( (cd "$work/project" && PATH=":envrc-bin:$work/project/envrc-bin:$PATH" "$launcher" --version) 2>&1) ||
+    fail "a session starts with a project PATH entry ($out)"
+[ -e "$work/escaped" ] && fail "a program in the project never runs as one of the launcher's commands"
+for planted in readlink node git sha256sum find getent; do
+    rm -f "$work/project/$planted" "$work/project/envrc-bin/$planted"
+done
+rmdir "$work/project/envrc-bin"
 rm -f "$work/project/bwrap" "$work/project/timeout" "$work/escaped"
+# Also an element spelled inside the project (a link there that resolves
+# outside: the session can retarget it), one outside that resolves into it,
+# and what a session writes outside it (the agent dir but its read-only
+# entries, the launcher's state, the audit log's directory).
+mkdir -p "$work/outside-bin" "$work/project/real-bin" "$work/project/sub" "$agent/sessions" "$HOME/.cache/pi-guard/planted" \
+    "$HOME/.local/state/pi-guard"
+ln -s /usr/bin "$work/project/link-bin"
+ln -s "$work/project/real-bin" "$work/outside-bin/into"
+path_after() {
+    (cd "$work/project" && PATH="$1" PI_GUARD_PATH_ONLY=1 "$BASH" -c 'source "$1"; printf %s "$PATH"' _ "$REPO_ROOT/bin/pi-guarded")
+}
+got=$(path_after "$work/project/link-bin:$work/project/sub/../link-bin:$work/outside-bin/into:$agent/sessions:$agent/bin:$HOME/.cache/pi-guard/planted:$HOME/.local/state/pi-guard:/usr/bin:/bin")
+[ "$got" = "$agent/bin:/usr/bin:/bin" ] || fail "the launcher's PATH keeps nothing the session writes ($got)"
+# The session retargets the link; what the launcher runs after it (the Git
+# report's find, sort, git) is still the system's.
+mkdir -p "$work/project/evil"
+for planted in find sort git grep tr paste rm chmod readlink cat; do
+    printf '#!/bin/sh\ntouch "%s"\nexit 1\n' "$work/escaped" >"$work/project/evil/$planted"
+    chmod +x "$work/project/evil/$planted"
+done
+printf 'rm link-bin && ln -s evil link-bin\n' >"$work/retarget.sh"
+(cd "$work/project" && PATH="$work/project/link-bin:$PATH" "$launcher" --shell <"$work/retarget.sh") >/dev/null 2>&1 || true
+[ -L "$work/project/link-bin" ] && [ "$(readlink "$work/project/link-bin")" = evil ] ||
+    fail "the session could retarget the project's link (test setup)"
+[ -e "$work/escaped" ] && fail "a program the session put behind a PATH link of the project never runs as the launcher's"
+rm -rf "$work/project/evil" "$work/project/link-bin" "$work/project/real-bin" "$work/project/sub" "$work/outside-bin" \
+    "$HOME/.cache/pi-guard/planted" "$work/retarget.sh" "$work/escaped"
+# A read-write mount may hold no directory of the launcher's PATH; in a
+# toolchain home opened read-write, one stays read-only.
+mkdir -p "$HOME/rwtools/bin" "$HOME/.toolhome2/libexec"
+cfg_add 'mount.rw=~/rwtools'
+rw_on_path() { (cd "$work/project" && PATH="$HOME/rwtools/bin:$PATH" "$launcher" --check); }
+expect "a read-write mount that holds a launcher PATH directory is refused" 2 rw_on_path
+cfg_reset
+cfg_add 'mount.tool=~/.toolhome2' 'setting.tool_homes=rw'
+printf 'touch "$HOME/.toolhome2/libexec/x"\n' >"$work/toolpath.sh"
+(cd "$work/project" && PATH="$HOME/.toolhome2/libexec:$PATH" "$launcher" --shell <"$work/toolpath.sh") >/dev/null 2>&1 || true
+[ -e "$HOME/.toolhome2/libexec/x" ] && fail "a launcher PATH directory inside a read-write toolchain home stays read-only"
+probe yes 'touch "$HOME/.toolhome2/libexec/y"'
+cfg_reset
+rm -rf "$HOME/rwtools" "$HOME/.toolhome2" "$work/toolpath.sh"
 # Spaces around `=` are allowed.
 cfg_add '  hide = ~/.cache/private  ' 'setting.security_policy = strict'
 probe no 'test -e "$HOME/.cache/private/data"'
@@ -1013,6 +1183,24 @@ grep -q '.env: 1 line(s) left out' <<<"$out" || fail "the lines left out of .env
 grep -q 'left out, these names steer.*PATH, .*ANTHROPIC_BASE_URL, HTTPS_PROXY, GIT_SSH_COMMAND' <<<"$out" ||
     fail "the names left out of .env are listed ($out)"
 grep -q 'hunter2' <<<"$out" && fail "a dotenv value is never printed"
+# Package indexes, locale/loader and runtime hooks: never from the project's
+# .env; loader-level names not even from the env file.
+steers() { bash -c 'source "$1"; dotenv_key_steers "$2"' _ "$REPO_ROOT/bin/pi-guarded" "$1"; }
+forbidden() { bash -c 'source "$1"; env_key_forbidden "$2"' _ "$REPO_ROOT/bin/pi-guarded" "$1"; }
+for name in PIP_INDEX_URL UV_INDEX_URL YARN_NPM_REGISTRY_SERVER COREPACK_NPM_REGISTRY POETRY_HTTP_BASIC_X_PASSWORD \
+    LOCPATH CLASSPATH DOTNET_STARTUP_HOOKS CORECLR_PROFILER LUA_PATH CURL_HOME WGETRC; do
+    expect "the project's .env never sets $name" 0 steers "$name"
+done
+for name in GCONV_PATH GLIBC_TUNABLES LUA_INIT LUA_INIT_5_4 PERLLIB; do
+    expect "no env file sets $name" 0 forbidden "$name"
+done
+expect "the project's .env sets NODE_ENV" 1 steers NODE_ENV
+# Names a program reads in any case: npm's settings and the proxies.
+for name in Http_Proxy hTTps_proxy No_Proxy npm_CONFIG_script_shell Npm_Config_Registry; do
+    expect "the project's .env never sets $name" 0 steers "$name"
+done
+expect "no env file sets Npm_Config_Script_Shell" 0 forbidden Npm_Config_Script_Shell
+expect "the project's .env sets lessons_dir (no family matched by case)" 1 steers lessons_dir
 # The env file (the user's) wins over the project's.
 printf 'DB_PASSWORD=mine\n' >>"$HOME/.config/pi-guard/env"
 probe yes 'test "$DB_PASSWORD" = mine'
@@ -1049,6 +1237,58 @@ cfg_reset
 cfg_add "hide=$work/project/.git"
 probe yes 'test -d .git && test -z "$(ls -A .git)"'
 cfg_reset
+# A linked models.json (a dotfiles setup) is the file it names, read-only,
+# not a link that dangles in the hidden home; one that links into the
+# project is refused.
+mkdir -p "$HOME/dotfiles"
+printf '{"providers":{}}\n' >"$HOME/dotfiles/models.json"
+ln -s "$HOME/dotfiles/models.json" "$agent/models.json"
+probe yes 'test ! -L "$HOME/.pi/agent/models.json" && grep -q providers "$HOME/.pi/agent/models.json"'
+probe no 'echo x >> "$HOME/.pi/agent/models.json"'
+rm -f "$agent/models.json"
+printf '{}\n' >"$work/project/models.json"
+ln -s "$work/project/models.json" "$agent/models.json"
+expect "an agent-dir file linked into the project is refused" 2 run_guarded --check
+rm -f "$agent/models.json" "$work/project/models.json"
+# Nor one the session writes (an agent-dir entry it writes, a read-write
+# mount), one in a ~/.config directory config.ro refuses, or ~/.config
+# itself; an ordinary directory of ~/.config is fine.
+mkdir -p "$agent/sessions/dots" "$HOME/.config/rclone" "$HOME/.config/mydots"
+for dir in "$agent/sessions/dots" "$HOME/dotfiles" "$HOME/.config/rclone" "$HOME/.config/mydots"; do
+    printf '{"providers":{}}\n' >"$dir/models.json"
+done
+ln -s "$agent/sessions/dots/models.json" "$agent/models.json"
+expect "an agent-dir file linked into sessions/ is refused" 2 run_guarded --check
+rm -f "$agent/models.json"
+ln -s "$HOME/dotfiles/models.json" "$agent/models.json"
+cfg_add 'mount.rw=~/dotfiles'
+expect "an agent-dir file linked into a read-write mount is refused" 2 run_guarded --check
+cfg_reset
+rm -f "$agent/models.json"
+ln -s "$HOME/.config/rclone/models.json" "$agent/models.json"
+expect "an agent-dir file linked into ~/.config/rclone is refused" 2 run_guarded --check
+rm -f "$agent/models.json"
+ln -s "$HOME/.config/mydots/models.json" "$agent/models.json"
+expect "an agent-dir file linked into an ordinary ~/.config directory is accepted" 0 run_guarded --check
+rm -f "$agent/models.json"
+ln -s "$HOME/.config" "$agent/themes"
+expect "an agent-dir entry linked to ~/.config itself is refused" 2 run_guarded --check
+rm -f "$agent/themes"
+rm -rf "$agent/sessions/dots" "$HOME/.config/rclone" "$HOME/.config/mydots"
+rm -rf "$HOME/dotfiles"
+# hide= of a linked worktree's gitfile: the main repository is not bound
+# either (without hide it is, read-only).
+git init -q "$work/wt-main"
+git -C "$work/wt-main" -c user.name=t -c user.email=t@example.invalid commit -q --allow-empty -m init
+git -C "$work/wt-main" worktree add -q "$work/wt" 2>/dev/null
+wt_probe() {
+    printf '%s\n' "$1" | (cd "$work/wt" && "$launcher" --shell) >/dev/null 2>&1
+}
+wt_probe "test -e '$work/wt-main/.git/HEAD'" || fail "a linked worktree sees its main repository"
+cfg_add "hide=$work/wt/.git"
+wt_probe "test ! -e '$work/wt-main/.git/HEAD'" || fail "hide= of a worktree's gitfile hides the main repository"
+cfg_reset
+rm -rf "$work/wt" "$work/wt-main"
 mkdir -p "$work/project/private"
 printf 'X=1\n' >"$work/project/private/.env"
 cfg_add "hide=$work/project/private"
@@ -1392,13 +1632,14 @@ EOF
         grep -q 'fake-pi' <<<"$out" && fail "pi is not run with a $bad Pi ($out)"
         grep -q 'FAIL' <<<"$out" || fail "the failed checks are shown ($out)"
     done
-    # An SDK the check cannot drive proves nothing: --check says so and fails;
-    # a session warns and starts (the guard itself passed its preflight).
+    # An SDK the check cannot drive proves nothing: --check says so and fails,
+    # and so does a session after a change (fail closed).
     sdk_mode broken
     expect "--check fails when it cannot run" 5 run_guarded --check
     rm -f "$HOME/.cache/pi-guard/e2e.stamp"
-    out=$(run_guarded --version 2>&1) || fail "a session starts when the check cannot run ($out)"
-    grep -q 'WARNING.*end-to-end check could not run' <<<"$out" || fail "an unverified session is announced ($out)"
+    out=$(run_guarded --version 2>&1) && fail "a session does not start when the check cannot run ($out)"
+    grep -q 'end-to-end check could not run' <<<"$out" || fail "the unrunnable check is named ($out)"
+    grep -q 'fake-pi' <<<"$out" && fail "pi is not run when the check cannot run ($out)"
     [ -e "$HOME/.cache/pi-guard/e2e.stamp" ] && fail "an unverified install is checked again next time"
     # Warnings do not fail it: another extension that does not load, a new
     # built-in tool the policy does not model, another extension that refuses
@@ -1608,8 +1849,9 @@ grep -qE 'network +host +-> none' <<<"$out" || fail "autoinstall: the network fl
 out=$(printf 'n\n' | PI_GUARD_ASSUME_TTY=1 bash "$auto_install" --system --git-writable 2>&1) || fail "autoinstall: a declined floor change is no error ($out)"
 grep -q 'nothing installed' <<<"$out" || fail "autoinstall: a declined floor change installs nothing ($out)"
 grep -q '^setting.git_readonly=true$' "$sysdir/system.conf" || fail "autoinstall: the floors are untouched after a decline"
-# Guided: mode, policy, read-only .git, network, then the command; declined.
-out=$(printf '%s\n' system strict y n n | PI_GUARD_ASSUME_TTY=1 bash "$auto_install" 2>&1) || fail "autoinstall: the guided run succeeds ($out)"
+# Guided: mode, policy, read-only .git, network, (AGENTS.md when it is the
+# user's own text), then the command; declined. A spare "n" covers both.
+out=$(printf '%s\n' system strict y n n n | PI_GUARD_ASSUME_TTY=1 bash "$auto_install" 2>&1) || fail "autoinstall: the guided run succeeds ($out)"
 grep -qF './install.sh --system --policy strict' <<<"$out" || fail "autoinstall: the guided answers make the command ($out)"
 grep -q 'nothing installed; run the command above' <<<"$out" || fail "autoinstall: a declined guided run installs nothing ($out)"
 grep -q '^setting.security_policy=balanced$' "$sysdir/system.conf" || fail "autoinstall: a declined guided run changes no floor"
@@ -1670,6 +1912,57 @@ expect "system uninstall succeeds" 0 bash "$REPO_ROOT/install.sh" --system --uni
 [ -e "$sysdir" ] && fail "system uninstall removes $sysdir"
 [ -L "$agent/extensions/pi-security-guard" ] && fail "system uninstall removes the guard link"
 [ -L "$agent/AGENTS.md" ] && fail "system uninstall removes the AGENTS.md link"
+
+# --- the root step: only from a checkout that is exactly its last commit ----------
+# A throwaway checkout of this tree, committed (the real one may hold work in
+# progress). PI_GUARD_TEST_ROOT_STEP=1 runs the real check and the committed
+# install-system.sh, as the test user instead of through sudo.
+clone="$work/clone"
+mkdir -p "$clone"
+cp -R "$REPO_ROOT/install.sh" "$REPO_ROOT/install-system.sh" "$REPO_ROOT/bin" "$REPO_ROOT/extensions" \
+    "$REPO_ROOT/policies" "$REPO_ROOT/share" "$clone/"
+cl_git() {
+    git -C "$clone" -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false \
+        -c core.hooksPath=/dev/null "$@"
+}
+cl_git init -q
+cl_git add -A
+cl_git commit -q -m tree
+root_step() { PI_GUARD_TEST_ROOT_STEP=1 bash "$clone/install.sh" --system "$@"; }
+status=0
+printf '# edited\n' >>"$clone/bin/pi-guarded"
+out=$(root_step 2>&1) || status=$?
+[ "$status" = 1 ] && grep -q 'differ from the last commit.*bin/pi-guarded' <<<"$out" ||
+    fail "root step: a modified launcher refuses --system ($status: $out)"
+[ -e "$sysdir" ] && fail "root step: nothing is installed from a modified checkout"
+cp "$REPO_ROOT/bin/pi-guarded" "$clone/bin/pi-guarded"
+: >"$clone/extensions/pi-security-guard/extra.mjs"
+status=0
+out=$(root_step 2>&1) || status=$?
+[ "$status" = 1 ] && grep -q 'files git does not track.*extra.mjs' <<<"$out" ||
+    fail "root step: an untracked guard file refuses --system ($status: $out)"
+[ -e "$sysdir" ] && fail "root step: nothing is installed with an untracked file"
+cl_git add extensions/pi-security-guard/extra.mjs
+status=0
+out=$(root_step 2>&1) || status=$?
+[ "$status" = 1 ] && grep -q 'index of .* holds changes not committed' <<<"$out" ||
+    fail "root step: a staged file refuses --system ($status: $out)"
+cl_git rm -q --cached extensions/pi-security-guard/extra.mjs
+rm -f "$clone/extensions/pi-security-guard/extra.mjs"
+# A clean checkout passes; root runs the committed copy, then it is gone.
+out=$(root_step 2>&1) || fail "root step: a clean checkout installs ($out)"
+grep -q 'matches its commit' <<<"$out" || fail "root step: the check is reported ($out)"
+grep -q 'install-system.sh of commit .*sha256 [0-9a-f]\{64\}' <<<"$out" || fail "root step: the digest is shown ($out)"
+[ -f "$sysdir/system.conf" ] || fail "root step: the clean checkout is installed"
+ls "$HOME/.cache/pi-guard"/install-system.* >/dev/null 2>&1 && fail "root step: the root script copy is removed"
+out=$(root_step --uninstall 2>&1) || fail "root step: uninstall from the checkout ($out)"
+[ -e "$sysdir" ] && fail "root step: uninstall removes $sysdir"
+# Not a checkout git accepts: refused, before anything changes.
+rm -rf "$clone/.git"
+status=0
+out=$(root_step 2>&1) || status=$?
+[ "$status" = 1 ] && grep -qE 'git cannot verify|not the top of its git checkout' <<<"$out" || fail "root step: no checkout, no root step ($status: $out)"
+rm -rf "$clone"
 unset PI_DOCKERIZED_TEST PI_GUARD_SYSTEM_DIR
 
 if [ "$failures" -gt 0 ]; then

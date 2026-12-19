@@ -23,12 +23,12 @@ Two layers, both installed by `install.sh`:
 | Guard integrity | root-owned install (`--system`), SHA-256 manifest, self-test before every launch (fail closed, exit 5) |
 | Guard still wired | end-to-end check: the installed Pi loads the guard and sends its tool calls through it (`--check`, and once after every Pi, guard, settings or package change) |
 | Every session | a process-wide hook judges sessions started without extensions too (isolated subagents); where it cannot be installed, starting a subagent is refused |
-| Questions | destructive actions, `git push`/`rebase`, a download piped into a shell, writes to the project's `.pi/`: asked per call; `strict` asks about every command and write and refuses uploads; no dialog means refused |
-| Audit | every refusal and every answered question, with its rule: `pi-guarded --audit` |
+| Questions | destructive actions, `git push`/`rebase`, a download piped into a shell, decoded text run as code, writes to the project's `.pi/`, `.agents/` and `.rpiv/workflows/`: asked per call; `strict` asks about every command and write and refuses uploads; no dialog means refused |
+| Audit | every refusal and every answered question, with its rule (an approved strict blanket question is not logged; a refused one is): `pi-guarded --audit` |
 | Dotenv files | the project's `.env*` read as empty in the session; values reach programs only through the environment you chose |
 | Pi settings | security keys checked before every launch (`share/ext-agent.mjs`) |
 | Clean environment | rebuilt from nothing and handed to bwrap on a file descriptor (no value on any command line); secrets only from `~/.config/pi-guard/env` or by name |
-| Private filesystem | tmpfs over the host home, the toolbox home, all of `/run`, `/tmp`, the host's journal and core dumps; writable: the project, `/tmp/pi` and `~/.cache`; the toolchain homes (Go, Cargo, Bun, the pnpm store) read-only unless `setting.tool_homes=rw`, their program directories read-only always |
+| Private filesystem | tmpfs over the host home, the toolbox home, all of `/run`, `/tmp`, the host's journal and core dumps; writable: the project, `/tmp/pi`, `~/.cache` and `~/.npm` (without what a shell or editor outside runs), `~/.pi-lens`, the audit directory, the agent dir's runtime state and `agent.rw` entries, `config.rw` directories and `mount.rw`; the toolchain homes (Go, Cargo, rustup, Bun, uv, the pnpm store, pipenv's virtualenvs) read-only unless `setting.tool_homes=rw`, their program directories read-only always |
 | Git metadata | `.git`/`.gitmodules` (nested too, worktrees) bound read-only; post-session check of hooks and config |
 | No privileges | `no_new_privs`, all capabilities dropped; `sudo` cannot elevate |
 
@@ -42,7 +42,7 @@ Two layers, both installed by `install.sh`:
 
 | Mode | For | Behaviour |
 |---|---|---|
-| `balanced` (default) | your own work | refuses secrets, host escapes, persistence and system destruction; asks before destructive actions, pushes, rebases and a download piped into a shell |
+| `balanced` (default) | your own work | refuses secrets, host escapes, persistence and system destruction; asks before destructive actions, pushes, rebases, a download piped into a shell and decoded text run as code |
 | `strict` | repositories you do not trust | also refuses destructive actions and uploads of local data, and asks before every other command, write and unmodelled tool |
 | `off` (`none`) | debugging | only the built-in backstops and the questions; no vendored pattern sets |
 
@@ -51,8 +51,10 @@ The full table, the destructive actions and the audit log:
 
 ## Quick start
 
-Requirements in the toolbox: `node` (22+), `bwrap`, `sha256sum`, and Pi
-installed with its own installer (`~/.pi/agent/bin/pi`). Run the installer
+Requirements in the toolbox: `node` (22+), `bwrap`, `sha256sum`, `timeout`,
+`find`, `getent`, `git`, and Pi installed with its own installer
+(`~/.pi/agent/bin/pi`); `--system` needs `sudo` and a git checkout of this
+repository. Run the installer
 from the shell you use Pi from:
 
 ```bash
@@ -107,7 +109,7 @@ bash tests/pi-guarded.test.sh       # skips without usable bwrap
 The guard keeps the environment names it had in the Docker harness this
 project started as (`PI_DOCKERIZED_POLICY`, `PI_DOCKERIZED_TEST`, ...).
 Any change to `extensions/pi-security-guard/` or `policies/` bumps
-`GUARD_VERSION` in `policy.mjs` (CI checks it on pull requests). See
+`GUARD_VERSION` in `policy.mjs` (CI checks it on pull requests and pushes to master). See
 [CONTRIBUTING.md](CONTRIBUTING.md) for the individual checks and
 [AGENTS.md](AGENTS.md) for the file map and code style.
 

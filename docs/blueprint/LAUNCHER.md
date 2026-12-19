@@ -6,7 +6,7 @@ covers everything the launcher does *before and around* the sandbox; the
 [docs/PI-GUARDED.md](../PI-GUARDED.md). Line numbers refer to
 `bin/pi-guarded` unless stated.
 
-## 1. Startup: install mode and the test seam (`:49-84`) — `[AGENT-SPECIFIC]` (paths) / `[PARITY-CHECK]` (seam)
+## 1. Startup: install mode and the test seam (`:52-195`) — `[AGENT-SPECIFIC]` (paths) / `[PARITY-CHECK]` (seam)
 
 - **What:** sets `E_CONFIG=2` and `E_GUARD=5`, the agent dir
   (`PI_CODING_AGENT_DIR` or `~/.pi/agent`), `GUARD_DIR` (its
@@ -15,11 +15,11 @@ covers everything the launcher does *before and around* the sandbox; the
   `/opt/pi-guard/system.conf` exists; then `GUARD_SRC=/opt/pi-guard/guard`
   and the manifest and support files are in `/opt/pi-guard`, otherwise
   they are the user's (`GUARD_DIR`, `DATA_DIR`).
-- **How:** the test seam (`:61-69`) needs `PI_DOCKERIZED_TEST=1`, a uid
+- **How:** the test seam (`:172-180`) needs `PI_DOCKERIZED_TEST=1`, a uid
   other than 0, and a launcher that is not `/opt/pi-guard/bin/pi-guarded`
   itself. Only then `PI_GUARD_SYSTEM_DIR` replaces the system dir (with
   `LOCK_UID` = the test user) and `PI_GUARD_TEST_NO_OVERLAY` can simulate a
-  kernel without overlayfs (`overlay_works`, `:1399`).
+  kernel without overlayfs (`overlay_works`, `:1623`).
 - **Why:** a project `.envrc` exporting `PI_DOCKERIZED_TEST=1` cannot switch
   off the checks of the installed, root-owned launcher.
 - **`[PARITY-CHECK]`:** claude also refuses the seam for any root-owned
@@ -28,20 +28,20 @@ covers everything the launcher does *before and around* the sandbox; the
 
 ## 2. Paths and `$HOME`
 
-Lines `:117-180` — `[CORE]` (+ agent paths `[AGENT-SPECIFIC]`).
+Lines `:225-288` — `[CORE]` (+ agent paths `[AGENT-SPECIFIC]`).
 
 | Variable | Definition (line) | Value in a toolbox | Use |
 |---|---|---|---|
-| `AGENT_DIR` / `AGENT_REAL` | `:52` / `:137` | `/var/home/u/toolboxes/dev/.pi/agent` | Pi's state, settings, packages |
-| `CONFIG_DIR` | `${XDG_CONFIG_HOME:-$HOME/.config}/pi-guard` (`:82`) | `…/toolboxes/dev/.config/pi-guard` | launcher config (follows the caller's `XDG_CONFIG_HOME`) |
-| `SCRATCH_DIR` | `/tmp/pi` (`:84`) | (private sandbox tmpfs) | the session's `TMPDIR`, a write root of the guard |
-| `HOME_REAL` | `canonical "$HOME"` (`:136`) | `/var/home/u/toolboxes/dev` | the session home (tmpfs) |
-| `PASSWD_HOME_REAL` | `getent passwd` (`:140-142`) | `/var/home/u` | decides whether passwd must be rewritten |
-| `HOST_HOME_REAL` | `host_home_detect` (`:147`, `:172`) | `/var/home/u` | hidden with a tmpfs; used in `protected_source` and `resolve_project` |
-| `AUDIT_DIR` | `$HOME_REAL/.local/state/pi-guard` (`:175`) | | the guard's audit log, the one writable part of `~/.local/state` |
-| `STATE_DIR` | `$HOME_REAL/.cache/pi-guard` (`:180`) | | the launcher's own state, **never** in the `/tmp` shared with the host |
+| `AGENT_DIR` / `AGENT_REAL` | `:55` / `:245` | `/var/home/u/toolboxes/dev/.pi/agent` | Pi's state, settings, packages |
+| `CONFIG_DIR` | `${XDG_CONFIG_HOME:-$HOME/.config}/pi-guard` (`:193`) | `…/toolboxes/dev/.config/pi-guard` | launcher config (follows the caller's `XDG_CONFIG_HOME`) |
+| `SCRATCH_DIR` | `/tmp/pi` (`:195`) | (private sandbox tmpfs) | the session's `TMPDIR`, a write root of the guard |
+| `HOME_REAL` | `canonical "$HOME"` (`:244`) | `/var/home/u/toolboxes/dev` | the session home (tmpfs) |
+| `PASSWD_HOME_REAL` | `getent passwd` (`:248-250`) | `/var/home/u` | decides whether passwd must be rewritten |
+| `HOST_HOME_REAL` | `host_home_detect` (`:255`, `:280`) | `/var/home/u` | hidden with a tmpfs; used in `protected_source` and `resolve_project` |
+| `AUDIT_DIR` | `$HOME_REAL/.local/state/pi-guard` (`:283`) | | the guard's audit log, the one writable part of `~/.local/state` |
+| `STATE_DIR` | `$HOME_REAL/.cache/pi-guard` (`:288`) | | the launcher's own state, **never** in the `/tmp` shared with the host |
 
-**`host_home_detect` (`:147`)**
+**`host_home_detect` (`:255`)**
 
 - **What:** finds the host's real home even when `passwd` already names
   `$HOME` (`distrobox --home`, or a launch from inside another sandbox whose
@@ -55,7 +55,7 @@ Lines `:117-180` — `[CORE]` (+ agent paths `[AGENT-SPECIFIC]`).
 - **Why:** if undetected, the real home would stay visible read-only through
   `--ro-bind / /`, with `~/.ssh`, keyrings and browser profiles.
 
-**`expand_tilde` (`:119`), `canonical` (`readlink -m`, `:126`), `within` (`:128`)**
+**`expand_tilde` (`:227`), `canonical` (`readlink -m`, `:234`), `within` (`:236`)**
 
 - **What:** `~` and `~/` in the config expand with `$HOME`. Every comparison
   uses canonical paths: `within A B` is true if A = B or A lies inside B.
@@ -64,16 +64,16 @@ Lines `:117-180` — `[CORE]` (+ agent paths `[AGENT-SPECIFIC]`).
 
 ## 3. Path policy lists — `[CORE]` with `[AGENT-SPECIFIC]` entries
 
-**`HIDDEN_ALWAYS` (`:187`)**: `/run /tmp /var/mnt /var/log/journal
+**`HIDDEN_ALWAYS` (`:295`)**: `/run /tmp /var/mnt /var/log/journal
 /var/lib/systemd/coredump`, each a `--tmpfs`. `/run` brings the host root
 (`/run/host`), the D-Bus buses, journald, resolved, KCM, pcscd, the podman
 socket and `/run/user/<uid>`; `/tmp` the X11/ICE sockets; journal and core
 dumps can hold secrets.
 
-**`RUN_KEEP` (`:191`)**: `/run/.containerenv /run/.toolboxenv
+**`RUN_KEEP` (`:299`)**: `/run/.containerenv /run/.toolboxenv
 /run/.toolbxenv`, bound back read-only so tools detect the toolbox.
 
-**`persistence_fixed` (`:198`) / `persistence_target` (`:224`)**
+**`persistence_fixed` (`:306`) / `persistence_target` (`:335`)**
 
 - **What:** whether a path is something the shell, the desktop or `PATH`
   runs *outside* the sandbox.
@@ -82,21 +82,25 @@ dumps can hold secrets.
   home (with `dir`, a missing name only when it is a start-up name:
   `.bash*`, `.profile`, `.zsh*`, `.gitconfig`, `.npmrc`, `.netrc`, …). A
   `config.rw` directory is exempt. `persistence_target` adds every directory
-  of `setting.path`.
-- **Why:** a `mount.rw` there would persist code that later runs unsandboxed.
+  of `setting.path` and, through `launcher_path_in` (`:350`), every
+  directory of the launcher's own (sanitized) `PATH`, what holds one and a
+  file directly in one.
+- **Why:** a `mount.rw` there would persist code that later runs
+  unsandboxed (the launcher's next run included: its `PATH` would pick a
+  planted `git` or `sort` after the session).
 
-**`config.ro` / `config.rw` (`:245-303`)** — `[PARITY-CHECK]` (Pi only)
+**`config.ro` / `config.rw` (`:370-428`)** — `[PARITY-CHECK]` (Pi only)
 
 - **What:** one directory right below `~/.config`, by name, where a Pi
   package keeps its settings (`~/.config/rpiv-advisor`).
-- **How:** `config_name_refused` (`:283`) refuses `CONFIG_NEVER` (credential
+- **How:** `config_name_refused` (`:408`) refuses `CONFIG_NEVER` (credential
   stores, browser and mail profiles, other agents, the guard, `git`, `pnpm`,
   …) for both, and `CONFIG_RW_NEVER` (shells, editors, terminals, desktop,
   `autostart`, `systemd`, `rpiv-workflow`, …) for `rw`. `config_dir_listed`
-  (`:272`) is the one way through `protected_source`'s `~/.config` entry.
+  (`:397`) is the one way through `protected_source`'s `~/.config` entry.
   The later line wins between `config.ro` and `config.rw` of one name.
 
-**`protected_source` (`:307`)**
+**`protected_source` (`:432`)**
 
 - **What:** what may never be mounted: neither the place, nor anything
   inside it, nor a directory that contains it.
@@ -123,17 +127,17 @@ dumps can hold secrets.
   `mount.ro=/run` would bring `/run/host` back. Extend this function rather
   than special-casing callers (rule in `AGENTS.md`).
 
-## 4. Configuration layers — `load_config` (`:681`), `load_config_file` (`:523`) — `[CORE]`
+## 4. Configuration layers — `load_config` (`:827`), `load_config_file` (`:666`) — `[CORE]`
 
-- **What:** defaults (`:371-489`) → `auto.conf` (skipped when `config` has
+- **What:** defaults (`:496-632`) → `auto.conf` (skipped when `config` has
   `setting.autodetect=false`, found with `grep` before loading) → `config`.
 - **How:** `key=value`, split at the first `=`, blanks trimmed (`trim`,
-  `:516`), trailing `\r` removed; scalar values validated; an unknown key is
-  `die 2`; lists accumulate. `clean_path_setting` (`:501`) drops empty
+  `:659`), trailing `\r` removed; scalar values validated; an unknown key is
+  `die 2`; lists accumulate. `clean_path_setting` (`:644`) drops empty
   `PATH` elements (they would mean the project) and requires absolute or
   `~/` entries.
 - **Why:** `auto.conf` is regenerated, `config` belongs to the user.
-  `setting_defaults` (`:665`) and `CONFIG_LIST_KEYS` (`:664`) publish the
+  `setting_defaults` (`:808`) and `CONFIG_LIST_KEYS` (`:807`) publish the
   defaults and list keys for `autoinstall.sh --diff`.
 
 | Key | Default | Values | Variable |
@@ -148,18 +152,18 @@ dumps can hold secrets.
 | `setting.autodetect` | `true` | bool | `AUTODETECT` |
 | `setting.dotenv` | `mask` | `mask\|env\|visible` | `DOTENV` |
 | `setting.tool_homes` | `ro` | `ro\|rw` | `TOOL_HOMES_MODE` |
-| `setting.cache` | by policy (`cache_default`, `:1514`) | `session\|persist` | `CACHE_MODE` |
+| `setting.cache` | by policy (`cache_default`, `:1751`) | `session\|persist` | `CACHE_MODE` |
 | `env.pass`, `mount.ro`, `mount.rw`, `mount.tool`, `hide` | — | repeatable | `ENV_PASS`, `MOUNT_RO`, `MOUNT_RW`, `TOOL_HOMES`, `HIDE` |
 | `config.ro` / `config.rw` | — | a `~/.config` name | `CONFIG_RO` / `CONFIG_RW` **[AGENT]** |
 | `agent.rw` / `agent.tmp` | — / `agents` | agent-dir entries / `agents skills prompts themes` | **[AGENT]** |
 
-## 5. Install floors — `load_system_floors` (`:607`), `apply_system_floors` (`:639`) — `[CORE]` / `[PARITY-CHECK]`
+## 5. Install floors — `load_system_floors` (`:750`), `apply_system_floors` (`:782`) — `[CORE]` / `[PARITY-CHECK]`
 
 - **What:** in a system install the user's config and `--policy` can only
   tighten what was installed.
 - **How:** only with `SYSTEM_MODE`. `system.conf` accepts
   `security_policy`, `git_readonly`, `git_hardening` and `network`; any
-  other key, or a bad value, is `die 5`. `policy_rank` (`:635`): strict 2,
+  other key, or a bad value, is `die 5`. `policy_rank` (`:778`): strict 2,
   balanced 1, off 0. A policy below the floor warns and is raised; a
   floor's `git_readonly`/`git_hardening=true` and `network=none` win.
 - **Why:** an untrusted repository cannot lower the mode through `config`,
@@ -167,7 +171,7 @@ dumps can hold secrets.
 - **`[PARITY-CHECK]`:** claude's floors apply always (its `system.conf` is
   mandatory); Pi's only in a system install (DIVERT.md §5).
 
-## 6. Variable filters — `env_key_forbidden` (`:693`), `dotenv_key_forbidden` (`:718`) — `[CORE]` + `[AGENT-SPECIFIC]` lists
+## 6. Variable filters — `env_key_forbidden`, `dotenv_key_steers`, `dotenv_agent_key` — `[CORE]` + `[AGENT-SPECIFIC]` lists
 
 **`env_key_forbidden`**
 
@@ -177,7 +181,8 @@ dumps can hold secrets.
     `BUN_*`, `BASH_ENV`, `ENV`;
   - identity: `PROMPT_COMMAND`, `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`;
   - interpreters: `PYTHONPATH`, `PYTHONSTARTUP`, `PERL5OPT`, `PERL5LIB`,
-    `RUBYOPT`;
+    `PERLLIB`, `RUBYOPT`;
+  - the C library and Lua: `GCONV_PATH`, `GLIBC_TUNABLES`, `LUA_INIT*`;
   - Pi and the guard **[AGENT]**: `PI_CODING_AGENT_DIR`,
     `PI_CODING_AGENT_SESSION_DIR`, `PI_PACKAGE_DIR`, `PI_DOCKERIZED_*`,
     `PI_GUARD*`, `PI_TELEMETRY`, `PI_SELF_UPDATE_COMMAND`, `JITI_*`;
@@ -190,14 +195,19 @@ dumps can hold secrets.
 - **Why:** each of those names runs code, redirects git or ssh, or changes
   the guard (`SHELLOPTS=xtrace` with a `PS4` that substitutes a command).
 
-**`dotenv_key_forbidden` = `dotenv_key_steers` (`:719`) || `dotenv_agent_key` (`:756`)**
+**`dotenv_key_steers` (`:876`) and `dotenv_agent_key` (`:920`)** (`check_env_config` runs both, one message each)
 
 - **What:** used only with `setting.dotenv=env` (the project's `.env` is the
   repository's file).
   - `dotenv_key_steers`: all of the above, plus `PI_*`, `XDG_*`, `GIT_*`,
     editors and pagers, `TERM*`, proxies, `NODE_*`, CA bundles, `PYTHON*`,
     JVM options, Ruby, Cargo, Rust, Go, Docker, `KUBECONFIG`, gcloud and AWS
-    config files and endpoints, and the *endpoints* (`*_BASE_URL`, `*_HOST`,
+    config files and endpoints, package indexes and their tools (`PIP_*`,
+    `UV_*`, `YARN_*`, `COREPACK_*`, `POETRY_*`, `PIPENV_*`, `CONDA*`,
+    `RUBYGEMS_*`, `COMPOSER_*`, `HELM_*`, Terraform's CLI config), locale and
+    runtime hooks (`LOCPATH`, `NLSPATH`, `LUA_PATH*`, `LUA_CPATH*`,
+    `CURL_HOME`, `WGETRC`, `CLASSPATH`, `DOTNET_STARTUP_HOOKS`,
+    `DOTNET_ADDITIONAL_DEPS`, `CORECLR_*`, `COR_*`), and the *endpoints* (`*_BASE_URL`, `*_HOST`,
     `*_ENDPOINT`, …) of model providers. Whitelist: `NODE_ENV`,
     `PYTHONUNBUFFERED` and similar.
   - `dotenv_agent_key`: every name `@earendil-works/pi-ai` reads to pick and
@@ -215,7 +225,7 @@ dumps can hold secrets.
   `AWS_PROFILE`, `GOOGLE_CLOUD_PROJECT`, `CLOUDFLARE_ACCOUNT_ID`) pass on
   purpose (DIVERT.md §5, [RISKS.md](RISKS.md)).
 
-## 7. User environment validation — `check_env_config` (`:786`) — `[CORE]`
+## 7. User environment validation — `check_env_config` (`:983`) — `[CORE]`
 
 - **What:** validates `env.pass` (a valid name, not forbidden; otherwise
   `die 2`), and parses the project's `.env` (only with `dotenv=env`) and the
@@ -230,46 +240,66 @@ dumps can hold secrets.
 - **Order:** `main` calls it after `resolve_project` and before `preflight`
   (claude calls it inside its preflight).
 
-## 8. Arguments — `parse_args` (`:865`) — `[AGENT-SPECIFIC]`
+## 8. Arguments — `parse_args` (`:1061`) — `[AGENT-SPECIFIC]`
 
 - **What:** `--check`, `--audit` (the rest goes to `audit-report.mjs`),
   `--shell` (the rest goes to `bash`), `--dry-run`, `--policy[=]M`,
   `--help-guarded`. Everything else is an argument for Pi.
 - **How:** except for `--audit` and `--shell`, refuses `--no-extensions`,
   `-ne`, `--agent-dir`, `--session-dir`, and the subcommands
-  `install|remove|uninstall|update|config` (exit 2).
-- **Why:** they would bypass the guard or the sandboxed state, or change Pi
-  itself in a read-only agent dir.
+  `install|remove|uninstall|update|config|auth` (exit 2) when one is the
+  first word that is not an option or the word after the first `--`. Pi's
+  CLI is not in the toolbox to ask which options take a value, so this
+  fails closed: `pi -c update` is refused too (put a prompt in quotes, or
+  start it with another word).
+- **Why:** they would bypass the guard or the sandboxed state, change Pi
+  itself in a read-only agent dir, or (`auth`) write the credentials every
+  later session uses: logins happen outside the sandbox.
 
-## 9. Fail-closed preflight — `preflight` (`:941`)
+## 9. Fail-closed preflight — `preflight` (`:1164`)
 
+0. Before anything else, when executed (not sourced), `sanitize_path`
+   (`:99`) drops, with builtins only, the empty, relative and missing
+   entries of the caller's `PATH`; every entry inside the project by its
+   spelling (`lexical_path`), its target (`physical_path`, `cd -P`) or the
+   target of any leading part (a project link a session retargets, an
+   `.envrc`'s `PATH_add`), against the physical and the logical working
+   directory; and what a session writes outside the project (the agent dir
+   but its `AGENT_RO_FORCED` entries, `~/.cache/pi-guard`, the audit
+   directory). Then `hash -r`. `install.sh` and `autoinstall.sh` source the
+   launcher with `PI_GUARD_PATH_ONLY=1` first thing, which runs only this
+   and returns: every command the launcher runs (`readlink`,
+   `node`, `git`, `sha256sum`, `find`, …) comes from the rest.
 1. Resolves the **absolute** paths of `bwrap` and `timeout` once
    (`BWRAP_BIN`, `TIMEOUT_BIN`); requires `node` and `git`; the guard source
    and the manifest must exist.
-2. System mode: `lock_check` (`:913`).
+2. System mode: `lock_check` (`:1136`).
 3. The manifest: the file list equals it, `sha256sum --strict -c`, no
    symlink in the install.
-4. `selftest.mjs` in this session's policy (`node_clean`, `:939`, drops
+4. `selftest.mjs` in this session's policy (`node_clean`, `:1162`, drops
    `NODE_OPTIONS`, `NODE_PATH`, `NODE_REPL_EXTERNAL_MODULE`).
 5. `selftest.mjs --site`: `site.json` must name this home.
 6. `settings.json` exists and `ext-agent.mjs check` passes; `ext-agent.mjs
    missing` warns about packages the settings name but `npm/` lacks.
 7. System mode: a warning when `extensions/pi-security-guard` is not the
-   link to `/opt/pi-guard/guard`; a warning for every other extension.
+   link to `/opt/pi-guard/guard`. Both modes: a warning for every other
+   extension.
 
 | Function | Line | What it checks | Failure |
 |---|---|---|---|
-| `lock_check` | 913 | every file of `/opt/pi-guard` root-owned, not writable by the user, no `/022`; every ancestor root-owned and not writable unless sticky; `/opt/pi-guard` not reached through a symlink | exit 5 |
-| `require_timeout` | 1118 | the agent probes only run the `timeout` preflight resolved | exit 5 (internal) |
+| `lock_check` | 1136 | every file of `/opt/pi-guard` root-owned, not writable by the user, no `/022`; every ancestor root-owned and not writable unless sticky; `/opt/pi-guard` not reached through a symlink | exit 5 |
+| `require_timeout` | 1342 | the agent probes only run the `timeout` preflight resolved | exit 5 (internal) |
 
-- **Why:** the launcher never runs a `bwrap` or `timeout` planted in the
-  project or in an `.envrc`'s `PATH`, and never starts with a guard that
-  differs from what was installed.
+- **Why:** the launcher never runs a program planted in the project (or put
+  on `PATH` by an `.envrc` inside it) in place of `bwrap`, `timeout` or any
+  other command of its own, and never starts with a guard that differs from
+  what was installed. A `PATH` entry outside the project that the user (or an
+  approved `.envrc`) adds is trusted like the rest of the user's shell.
 - **`[PARITY-CHECK]`:** Pi applies `lock_check` only in system mode (a user
   install has nothing root-owned to check); its self-test is `selftest.mjs`
   (claude calls its hooks).
 
-## 10. Project — `resolve_project` (`:1069`) — `[CORE]` + `[AGENT]` dot dirs
+## 10. Project — `resolve_project` (`:1293`) — `[CORE]` + `[AGENT]` dot dirs
 
 - **What:** `PROJECT = readlink -m $PWD`, refused (exit 2) when it is
   `HOME_REAL`, `HOST_HOME_REAL` or an ancestor; when `protected_source`
@@ -278,11 +308,11 @@ dumps can hold secrets.
 - **How:** the installer's empty `~/.cache/pi-guard/verify.*` is admitted. A
   project under a session home that itself sits inside a host dot directory
   (`~/.local/share/toolbox-homes/dev`) is judged by the session home's list
-  only (`:1088`).
+  only (`:1312`).
 - **Why:** the project is mounted read-write; mounting the home or a
   start-up location would undo the sandbox.
 
-## 11. State and masking — `seed_state` (`:1020`), `mask_bind` (`:1053`)
+## 11. State and masking — `seed_state` (`:1244`), `mask_bind` (`:1277`)
 
 **`seed_state`** — `[AGENT]`: in a subshell with `umask 077`, creates
 `sessions/`, `auth.json`, `mcp-auth.json`, `trust.json`, `models-store.json`
@@ -299,11 +329,12 @@ warning when it cannot be written. An empty file reads as empty; `/dev/null`
 
 `main` runs `$AGENT_REAL/bin/pi` (the managed install's launcher; `--shell`:
 `/bin/bash --noprofile --norc`) and refuses a command that is not
-executable (`:2948`). `launch_env` appends `$AGENT_REAL/bin` to the
+executable (`:3341`, exit 5: a missing Pi is a guard failure, not a
+config error). `launch_env` appends `$AGENT_REAL/bin` to the
 session's `PATH`. There is no `PATH` search for Pi (claude's
 `resolve_claude` looks one up).
 
-## 13. End-to-end check — `e2e_key` (`:2824`), `e2e_run` (`:2838`), `e2e_check` (`:2860`) + `e2e-check.mjs` — `[AGENT-SPECIFIC]` (mechanism `[CORE]`)
+## 13. End-to-end check — `e2e_key` (`:3215`), `e2e_run` (`:3229`), `e2e_check` (`:3251`) + `e2e-check.mjs` — `[AGENT-SPECIFIC]` (mechanism `[CORE]`)
 
 - **What:** inside the **same** sandbox as the session, and with its
   environment, proves that the installed Pi loads this guard and sends tool
@@ -321,15 +352,18 @@ session's `PATH`. There is no `PATH` search for Pi (claude's
     under `/nonexistent-pi-guard-canary`), checks the audit records, starts
     a session without extensions and repeats, and warns about built-in tools
     the policy does not model.
-  - Status: 0 ok, 1 failure (`die 5`), 3 could not run (`die 5` with
-    `--check`, a warning in `run`), 4 not applicable (no managed Pi).
+  - Status: 0 ok, 1 failure (`die 5`), 3 could not run (`die 5` in both
+    modes: after a change nothing else proves Pi still asks the guard, so a
+    project that makes the check crash gets no unverified session; nothing
+    is stamped, the next start tries again), 4 not applicable (no managed
+    Pi).
   - The key hashes Pi's `install/current-version`, the manifest, policy,
     hardening, `allowed_tools`, `settings.json`, the npm package files and
     the `git/` and `extensions/` entries. Stored in `STATE_DIR/e2e.stamp`.
 - **Why:** the preflight proves the guard from outside; the e2e proves the
   real chain inside (mounts, environment, the guard bound from `/opt`).
 
-## 14. Diagnostics and summary — `summary` (`:2374`), `doctor` (`:2779`) and family — `[CORE]` (+ packages `[AGENT]`)
+## 14. Diagnostics and summary — `summary` (`:2763`), `doctor` (`:3170`) and family — `[CORE]` (+ packages `[AGENT]`)
 
 **`summary`**: project, install mode and floor, guard version and policy,
 network, Git, agents and signing, homes, dotenv (masked count) and audit
@@ -340,21 +374,21 @@ log, config counts, `Tools:` (toolchain homes and their mode), `Cache:`
 
 **`doctor`** (only `--check`, never fatal):
 
-- `doctor_languages` (`:2534`) / `doctor_tools` (`:2501`): the project's
+- `doctor_languages` (`:2923`) / `doctor_tools` (`:2890`): the project's
   languages and their compiler, package manager, LSP and formatter, through
-  `sandbox_which` (`:2427`: 0 visible, 1 on `PATH` but hidden, 2 not on
+  `sandbox_which` (`:2816`: 0 visible, 1 on `PATH` but hidden, 2 not on
   `PATH`).
-- `doctor_venv` (`:2575`): `.venv`/`venv` interpreters and `pyvenv.cfg`
+- `doctor_venv` (`:2964`): `.venv`/`venv` interpreters and `pyvenv.cfg`
   homes.
-- `doctor_mcp` (`:2609`) **[AGENT]**: Pi's MCP servers; a stdio command must
+- `doctor_mcp` (`:3000`) **[AGENT]**: Pi's MCP servers; a stdio command must
   be visible and every `${VAR}` passed.
-- `doctor_extensions` (`:2689`) **[AGENT]**: one section per installed
+- `doctor_extensions` (`:3080`) **[AGENT]**: one section per installed
   package (`agent.rw` entries, `config.ro/rw` directories, its variables).
 - Masked dotenv files and the audit log state.
-- `mount_hint` (`:2451`) proposes the exact config line, never one the
+- `mount_hint` (`:2840`) proposes the exact config line, never one the
   launcher would reject.
 
-## 15. Audit mode (`main`, `:2899-2908`) — `[CORE]`
+## 15. Audit mode (`main`, `:3291-3300`) — `[CORE]`
 
 - **What:** `pi-guarded --audit …` runs `node_clean
   $GUARD_SRC/audit-report.mjs --default-log ~/.local/state/pi-guard/audit.jsonl …`

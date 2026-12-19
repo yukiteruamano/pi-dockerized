@@ -3,7 +3,8 @@
 #
 # INI-style `key=value`, one per line; `#` starts a comment. Keys marked
 # (repeatable) add to a list. A leading `~` means $HOME (the toolbox home, not
-# the host's). The sandbox never sees this directory.
+# the host's). The sandbox never sees this directory, but for allow.json,
+# bound read-only where the guard reads it.
 #
 # Read in three layers: the launcher's defaults, then auto.conf (what
 # install.sh detected: PATH tools, toolchain and version-manager homes,
@@ -29,8 +30,10 @@
 # A question nobody can answer (no dialog: print mode, RPC) is a refusal.
 setting.security_policy=balanced
 
-# strict mode only: tools that are not asked about, comma-separated: `name`
-# or `name:scope+scope` (see SECURITY.md). The built-in refusals still apply.
+# Tools the strict mode does not ask about, comma-separated: `name` or
+# `name:scope+scope` (see SECURITY.md). A `name:tool=SLUG+...` scope (the
+# Composio batch tool) holds in every mode: a batch with another action is
+# refused. The built-in refusals still apply.
 setting.allowed_tools=
 
 # Mount the project's .git/.gitmodules (and nested ones) read-only. With false,
@@ -123,17 +126,22 @@ setting.ssh_agent=false
 # entry names it (so ssh, git and every program agree on one home). Always
 # there: ~/.local/bin, ~/.gitconfig (read-only), ~/.npm, ~/.pi-lens and
 # ~/.cache (read-write; pi-guard's, Claude's, Emacs's and the browsers' cache
-# dirs stay hidden).
+# dirs stay hidden, and so do, made empty when missing, what a shell, an
+# editor or a Git hook outside runs from there: pre-commit, nvim, zsh, fish,
+# gitstatus, plugin managers, npx's ~/.npm/_npx; powerlevel10k's files and
+# their .zwc are read-only).
 # Read-only (repeatable; install.sh detects the homes of pyenv, nvm, volta,
 # mise, asdf and sdkman):
 # mount.ro=~/.local/share/uv
-# Read-write, kept after the session (repeatable):
+# Read-write, kept after the session (repeatable). Never one that is or
+# holds a directory of setting.path or of the PATH pi-guarded starts with.
 # mount.rw=~/.m2
 
 # Toolchain homes (repeatable; install.sh detects Cargo's, rustup's, Go's,
-# Bun's, uv's and the pnpm store): read-only, or read-write with
+# Bun's, uv's, the pnpm store and pipenv's virtualenvs): read-only, or read-write with
 # setting.tool_homes=rw above, so downloads and builds persist in the toolbox
-# home. Their program directories (DIR/bin and PATH dirs inside) run outside
+# home. Their program directories (DIR/bin, and directories of setting.path or
+# of pi-guarded's own PATH inside) run outside
 # the sandbox too, so they are read-only whatever that setting says: `go
 # install`, `cargo install` and `bun add -g` are done outside the session
 # (inside, use the project: GOBIN=$PWD/bin, cargo install --root .tools,
@@ -161,8 +169,13 @@ setting.ssh_agent=false
 # mcp-auth.json, mcp.log, models-store.json and the detected package entries
 # (repeatable; install.sh adds memory, agent-memory, subagents.json,
 # powerline-footer and vibes for the packages that use them).
-# settings.json, npm/, extensions/, AGENTS.md, mcp.json, trust.json,
-# models.json and agents/ always stay read-only.
+# Never writable here (the launcher refuses them): settings.json, AGENTS.md,
+# mcp.json, trust.json, models.json, npm/, git/, extensions/, bin/,
+# install/, skills/, prompts/, themes/, agents/ and workflows/ (agents/ is a
+# discarded overlay by default, see agent.tmp). A linked settings.json,
+# mcp.json, ... is shown as the file it names, read-only; never one the
+# session writes (the project, a read-write mount, sessions/ ...), a
+# protected place, ~/.config itself or a directory config.ro refuses.
 # agent.rw=my-package-state
 
 # Agent-dir directories that are writable in the session but keep nothing (a
@@ -183,4 +196,6 @@ setting.ssh_agent=false
 # The audit log: every call the guard refused or asked about, one JSON line
 # each, in ~/.local/state/pi-guard/audit.jsonl (rotated at 5 MiB). Read it
 # with `pi-guarded --audit` (--since 7d, --rule ID, --verdict deny|ask,
-# --json, --export-corpus). The session cannot read or change it.
+# --json, --export-corpus). Tool calls naming it are refused; a program the
+# session runs can still write there (its directory is the session's), so it
+# is a review aid, not a tamper-proof record.

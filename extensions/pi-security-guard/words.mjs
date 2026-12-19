@@ -18,6 +18,29 @@ export const CODE_EXTENSIONS =
   "md|mdx|rst|adoc|html|htm|css|scss|sass|less|vue|svelte|astro|sql|ex|exs|erl|hs|lua|dart|" +
   "scala|clj|test|spec|stories|d|snap|enc";
 const CODE_TAIL = new RegExp(`^(?:\\.[\\w-]+)*\\.(?:${CODE_EXTENSIONS})$`, "i");
+// A secrets store in a data format, with a suffix or a backup extension
+// (`config/secrets.yml`, `secrets.prod.yaml`, `secrets.txt`, `.secrets`,
+// Google's `client_secret_123.json`).
+export const SECRETS_FILE =
+  // (One flat run for the suffix: `(?:[._-][\w-]+)*` was exponential on
+  // `secrets_a_a_…`.)
+  /^(?:client_secrets?(?:[._-][\w.-]*)?\.json|\.secrets?|secrets?(?:[._-][\w.-]*)?\.(?:ya?ml|json|toml|ini|env|properties|txt|conf|cfg))(?:\.(?:bak|old|orig|backup|save))?$/i;
+// Directories whose secrets-named files are no store: Helm chart templates,
+// translations, test data, CI workflows.
+const SECRET_SAFE_DIR =
+  /(?:^|\/)(?:templates|locales?|i18n|l10n|lang|langs|translations|messages|fixtures|__fixtures__|testdata|test-data|workflows)\//i;
+const TEMPLATE_WORD = new RegExp(`(?:^|[._-])(?:${"example|sample|template|dist|defaults"})(?:[._-]|$)`, "i");
+// Key names of a data model, not of a credential (`primary_key.csv`,
+// `sort_key.json`, `translation_key.json`), when the file has an extension.
+const DATA_KEY_STEM =
+  /(?:^|[_.-])(?:primary|foreign|sort|partition|range|hash|cache|lookup|translation|i18n|idempotency|composite|unique|public|keyboard|row|shard|object|index|search|map|dedup|natural|surrogate|cursor|join|group|order|routing|message|locale|label|field)[_-](?:key|priv)$/i;
+// A suffix a copy of a key gets (`deploy_key_prod`, `gcp_key_2024`,
+// `server-key-old`, `api_key_backup`): a number, a version, a stage.
+const KEY_COPY_SUFFIX =
+  /^(?:[_-](?:\d+|v\d+(?:\.\d+)*|prod|production|dev|development|staging|stage|test|qa|old|new|backup|bak|orig|copy|live|main|primary|secondary|current|prev|previous|latest))+$/i;
+// Extensions a copy of a key keeps (`api_key_backup.bak`, `server-key-old.pem`).
+export const KEY_BACKUP_EXTENSIONS = "bak|old|orig|backup|save|sav|pem|key|asc|gpg|der|p8";
+const KEY_BACKUP_TAIL = new RegExp(`^(?:\\.[\\w-]+)*\\.(?:${KEY_BACKUP_EXTENSIONS})$`, "i");
 
 // Template names of a dotenv file: they hold placeholders, not values.
 export const DOTENV_TEMPLATES = "example|sample|template|dist|defaults";
@@ -331,19 +354,44 @@ export function secretFileKind(word) {
   if (word.includes("://")) return undefined;
   // `@file` (curl), `host:file` (scp), `name=file`: the file is the last part.
   const base = baseName(word.split(/[=@:,<>]/).pop());
+  // No file name is longer than NAME_MAX (255): such a word names no file,
+  // and the name rules below stay bounded.
+  if (base.length > 255) return undefined;
   // A glob over key files (`certs/*.key`) names every one of them.
   if (/^[\w.*?\[\]-]*\.(?:pem|key)$/i.test(base)) return "pem";
   if (base === "" || /[^\w.-]/.test(base) || /\.pub$/i.test(base)) return undefined;
   if (/^[A-Z0-9_]+$/.test(base)) return undefined;
   const credentials = /^credentials((?:\.[\w-]+)*)$/i.exec(base);
   if (credentials) return CODE_TAIL.test(credentials[1]) || TEMPLATE_TAIL.test(credentials[1]) ? undefined : "named";
+  const path = word.split(/[=@:,<>]/).pop();
+  // A secrets store in a data format (Rails' `config/secrets.yml`), not
+  // `secretManager.ts`, `docs/secrets.md`, a template, a Helm chart's
+  // `templates/secret.yaml` or a locale's `secrets.json`; also any file
+  // right in a `secrets/` directory (`secrets/db_password`).
+  if (SECRETS_FILE.test(base) || /(?:^|\/)\.?secrets\/[^/]+$/i.test(path)) {
+    const ext = /((?:\.[\w-]+)*)$/.exec(base.replace(/^\./, ""))[1];
+    if (SECRET_SAFE_DIR.test(path) || TEMPLATE_WORD.test(base) || CODE_TAIL.test(ext)) return undefined;
+    return "named";
+  }
+  // A key file's copy with a backup or key extension (`server.pem.txt`).
+  if (/\.(?:pem|key|p12|pfx)(?:\.[\w-]+)*\.(?:bak|old|orig|backup|save|sav|txt|copy)$/i.test(base)) return "pem";
   const key = KEY_STEM.exec(base);
   if (!key) {
-    // A key-like name with a suffix (`api_key_backup`, `server-key-old`).
-    const suffixed = /^.*(?:_key|-key|_priv)[_-][\w-]*((?:\.[\w-]+)*)$/i.exec(base);
-    return suffixed && !CODE_TAIL.test(suffixed[1]) ? "named" : undefined;
+    // A key-like name with a suffix: a copy of the key (`api_key_backup`,
+    // `deploy_key_prod.json`, `gcp_key_2024.json`, `server-key-old`), with
+    // no extension, a backup or key one, or a data one for a copy's suffix.
+    // `api_key_settings.yaml`, `foreign_key_constraints.csv` and
+    // `ssh-key-setup.sh` are no key.
+    const suffixed = /^(.*(?:_key|-key|_priv))((?:[_-][A-Za-z0-9]+)+)((?:\.[\w-]+)*)$/i.exec(base);
+    if (!suffixed || DATA_KEY_STEM.test(suffixed[1])) return undefined;
+    const [, , suffix, ext] = suffixed;
+    if (ext === "" || KEY_BACKUP_TAIL.test(ext)) return "named";
+    return KEY_COPY_SUFFIX.test(suffix) && !CODE_TAIL.test(ext) && !TEMPLATE_TAIL.test(ext) && !/\.pub$/i.test(ext) ? "named" : undefined;
   }
   if (CODE_TAIL.test(key[2])) return undefined;
   if (SAFE_KEY_RE.test(key[1])) return undefined;
+  // A template (`api_key.example`) or a data model's key with an extension
+  // (`primary_key.csv`, `sort_key.json`) holds no key.
+  if (key[2] !== "" && (TEMPLATE_TAIL.test(key[2]) || DATA_KEY_STEM.test(key[1]))) return undefined;
   return /(?:_key|-key|_priv)$|^id_/i.test(key[1]) ? "named" : "bare";
 }

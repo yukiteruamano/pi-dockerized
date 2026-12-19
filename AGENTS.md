@@ -19,13 +19,20 @@ step.
   `~/.pi/agent/AGENTS.md` when absent). Without it everything is user-owned
   under `$HOME` (guard in the agent dir, manifest and support files in
   `~/.local/share/pi-guard`, launcher in `~/.local/bin`). Both modes detect
-  `~/.config/pi-guard/auto.conf` (PATH, mounts, toolchain homes as
-  `mount.tool`, `env.pass`, `agent.rw`), write the guard's `site.json`,
+  `~/.config/pi-guard/auto.conf` (PATH, mounts, toolchain homes, pipenv's
+  virtualenvs included, as `mount.tool`, `env.pass`, `agent.rw`), write the guard's `site.json`,
   seed/enforce `settings.json` and verify with `pi-guarded --check` and by
   starting Pi in the sandbox. `--dry-run` writes nothing; `--uninstall` removes it;
   `--print-auto-conf` prints the detection and nothing else (for `autoinstall.sh --diff`);
   `--check` (alone, or with `--system`) verifies the install read-only and
-  changes nothing (exit 1 on a problem).
+  changes nothing (exit 1 on a problem). `--system` installs only from a
+  git checkout whose install files (`install.sh`, `install-system.sh`,
+  `bin/`, `extensions/`, `policies/`, `share/`) equal `HEAD`
+  (`root_step_check`, through `safe_git`), and has root run `HEAD`'s
+  `install-system.sh` from a private copy in `~/.cache/pi-guard`
+  (`root_step_script`), printing its sha256. Like `autoinstall.sh`, it
+  first sources the launcher with `PI_GUARD_PATH_ONLY=1` (`sanitize_path`
+  only).
 - `autoinstall.sh` — the guided front end of `install.sh` (installs nothing
   itself): lists the missing requirements, asks (mode, floors, settings,
   AGENTS.md) when run without arguments in a terminal, shows a floor change
@@ -41,7 +48,10 @@ step.
   files in the expected layout, copies it to `/opt/pi-guard`, `root:root`,
   `0644`/`0755`, writes `manifest.sha256`, swaps it in. Runs no repo code.
 - `bin/pi-guarded` — the launcher (also sourced by `install.sh` for its
-  refusal lists; `main` runs only when executed). Loads config layers
+  refusal lists; `main` runs only when executed). When executed it first
+  cleans `PATH` (`sanitize_path`: empty, relative and missing entries,
+  those inside the project by spelling or target, and those a session
+  writes outside it dropped). Loads config layers
   (`auto.conf` → `config`) and the `system.conf` floors, checks root ownership
   (system mode), the manifest, the self-test and the settings, then builds the
   `bwrap` command (tmpfs homes and `/run/*`, home mounts through `MOUNT_MODE`
@@ -56,9 +66,11 @@ step.
   environment built as the `LAUNCH_ENV` list from the caller's environment
   (`CALLER_ENV`), never exported into the launcher's shell, with the time zone and the
   variables of `collect_env_pass`), runs the guard's end-to-end check in that
-  sandbox (`--check` always; a session when `e2e_key` changed) and reports
-  Git changes after the session. Exit 2 config errors, exit 5 guard/preflight
-  failures.
+  sandbox (`--check` always; a session when `e2e_key` changed; a check that
+  fails or cannot run stops either) and, with Git hardening, reports Git
+  changes after the session. `config_list_problems` judges `env.pass`,
+  `agent.rw` and `agent.tmp` for the launcher and `autoinstall.sh --diff`
+  alike. Exit 2 config errors, exit 5 guard/preflight failures.
 - `share/` — what the installer copies: `AGENTS.md` (sandbox rules for the
   model), `settings.base.json` (the settings' security keys), `ext-agent.mjs`
   (seed/enforce/check them; defaults to the `settings.base.json` next to it),
@@ -72,7 +84,7 @@ step.
   a command only carries: `blankGitMessages`, `blankDataWords`), `words.mjs`
   (word-level reading of a command), `destructive.mjs` (actions asked about
   in `balanced`/`off`, refused in `strict`), `questions.mjs` (push, rebase,
-  pipe-to-shell, the project's `.pi/`; uploads strict refuses), `tools.mjs`
+  pipe-to-shell, decode-exec, the project's `.pi/`; uploads strict refuses), `tools.mjs`
   (the modelled tools of Pi and its packages; local paths of any other
   tool), `audit.mjs` (the audit log) and `audit-report.mjs` (its reader,
   `pi-guarded --audit`), `shell.mjs` (de-obfuscation),
@@ -174,10 +186,11 @@ The real install needs the user's `sudo` password; never run it unasked.
   functions.
 - `install-system.sh` runs as root: no `node`, no sourcing, nothing from the
   stage but file checks and coreutils; `PATH` is reset.
-- Test seams (`PI_GUARD_SYSTEM_DIR`, `PI_DOCKERIZED_SITE_FILE`,
-  `PI_DOCKERIZED_BASE_SETTINGS`, and `PI_GUARD_ASSUME_TTY` for the questions
-  of `autoinstall.sh`) are honored only with `PI_DOCKERIZED_TEST=1`;
-  the root-ownership seam is never honored for root.
+- Test seams (`PI_GUARD_SYSTEM_DIR`, `PI_DOCKERIZED_SITE_FILE` — and only
+  for a guard with no `site.json` next to it —, `PI_DOCKERIZED_BASE_SETTINGS`,
+  `PI_GUARD_TEST_NO_OVERLAY`, and `PI_GUARD_ASSUME_TTY` for the questions of
+  `autoinstall.sh`) are honored only with `PI_DOCKERIZED_TEST=1`; the
+  root-ownership seam is never honored for root.
 - `autoinstall.sh` never installs or detects on its own: it calls
   `install.sh`, and takes defaults and accepted keys from the launcher
   (`setting_defaults`, `CONFIG_LIST_KEYS`, `load_config_file`,
@@ -198,8 +211,9 @@ in `config`) → `~/.config/pi-guard/config` (the user's, never rewritten) →
 `session` under `strict`, `persist` otherwise),
 `setting.env_file`, `setting.path`, `setting.autodetect`, and the repeatable
 `env.pass`, `mount.ro`, `mount.rw`, `mount.tool` (toolchain homes),
-`config.ro`, `config.rw` (one directory of `~/.config` by name), `agent.rw`,
-`agent.tmp`, `hide` (a directory or a file). A new key goes into
+`config.ro`, `config.rw` (one directory of `~/.config` by name), `agent.rw`
+(never an `AGENT_RO_FORCED` entry; the installer reads that list from the
+launcher), `agent.tmp`, `hide` (a directory or a file). A new key goes into
 `load_config_file`, into `setting_defaults` or `CONFIG_LIST_KEYS` (what
 `autoinstall.sh --diff` compares with) and into `share/config.example`; the
 install test checks the three agree. `system.conf` accepts only `security_policy`,
@@ -229,8 +243,10 @@ loader/runtime keys.
   only and never shown to the model.
 - `protected_source` (launcher) is the only gate for mounts and the project,
   and `persistence_target` for read-write ones (`persistence_fixed` for
-  toolchain homes, whose PATH directories are handled as `TOOL_BINS`): extend
-  their lists rather than special-casing callers. `HIDDEN_ALWAYS` lists what a toolbox shares
+  toolchain homes, whose PATH directories are handled as `TOOL_BINS`; it also
+  refuses a read-write mount over the launcher's own `PATH`,
+  `launcher_path_in`): extend their lists rather than special-casing
+  callers. `HIDDEN_ALWAYS` lists what a toolbox shares
   with the host and the sandbox never shows (all of `/run`, `/tmp`, the
   host's journal and core dumps). The launcher and installer write scratch
   files only to `~/.cache/pi-guard`, never the shared `/tmp`. Never mount the home,

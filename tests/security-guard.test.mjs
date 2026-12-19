@@ -778,6 +778,27 @@ check("shellVariants keeps the original", shellVariants("ls")[0] === "ls" && she
   });
   check("max-size command evaluates in bounded time", Date.now() - t1 < 15000, `${Date.now() - t1} ms`);
 
+  // Inputs that were exponential or quadratic in one rule (nested `eval`
+  // forms, a secrets name with many suffixes, the vendored `A.*B.*C`
+  // patterns): each must finish well inside the cap.
+  for (const [label, command] of [
+    ["nested eval", "x eval ".repeat(120) + "x"],
+    ["secrets name", "cat secrets" + "_a".repeat(40) + "!"],
+    ["secrets read", "cat " + ("secrets" + "_a".repeat(200) + ".x ").repeat(20)],
+    ["python -c while", "python -c " + "python -c ".repeat(3000)],
+  ]) {
+    const t2 = Date.now();
+    evaluateToolCall({
+      tool: "bash",
+      input: { command },
+      cwd: PROJECT,
+      unsafePatterns: selectRules(compile(loadRules("unsafe-tool-patterns.json")), "strict"),
+      injectionPatterns: [],
+      allowPatterns: [],
+    });
+    check(`adversarial input (${label}) evaluates in bounded time`, Date.now() - t2 < 5000, `${Date.now() - t2} ms`);
+  }
+
   // Per-value cap: contents under a known write schema are data, not targets,
   // so a huge edit body with a valid path is not a length refusal...
   const strictUnsafe = () =>
@@ -1951,13 +1972,19 @@ check("AGENT_DIR_RE: out of a package dir", AGENT_DIR_RE.test("cat ~/.pi/agent/g
     ["a && grep -- 'x' y | wc -l", "a && grep -- _ y | wc -l"],
     ["echo 'a .env' \"b\" c > 'auth.json'", "echo '' '' c > 'auth.json'"],
     ["printf '%s\\n' 'x' >> README.md; echo 'y' 2>&1", "printf '' '' >> README.md; echo '' 2>&1"],
-    // Left as they are: the pattern comes from an option, an option this
-    // reading does not know, a word that could expand, something that feeds
-    // or substitutes text, quoting it does not follow.
+    // A pattern from `-e`/`--regexp`: only those values are text, every
+    // positional word is a file.
+    ["grep -e x auth.json", "grep -e _ auth.json"],
+    ["grep --regexp=x auth.json", "grep --regexp=_ auth.json"],
+    ["grep -rn -e '.env' -e 'auth.json' docs/", "grep -rn -e _ -e _ docs/"],
+    ["grep .env -e .", "grep .env -e _"],
+    // Left as they are: the pattern comes from a file or follows the files, an
+    // option this reading does not know, a word that could expand, something
+    // that feeds or substitutes text, quoting it does not follow.
     ...[
-      "grep -e x auth.json",
+      "jq -n .env -f",
+      "ls -a | grep '^.env$' | xargs cat",
       "grep -f auth.json docs",
-      "grep --regexp=x auth.json",
       "grep -T x auth.json",
       "grep -d read x auth.json",
       "rg -g * auth.json",

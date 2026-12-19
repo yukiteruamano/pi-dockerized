@@ -113,6 +113,7 @@
         "cat-pem",
         "cat-key",
         "cat-credentials",
+        "cat-secret",
         "env-direct-6",
         "dd-devzero"
       ]
