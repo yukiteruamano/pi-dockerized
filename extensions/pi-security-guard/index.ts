@@ -103,6 +103,8 @@ import {
   rememberUi,
 } from "./process.mjs";
 import { SITE, effectiveGitHardening, effectivePolicy } from "./site.mjs";
+import { footerForIntent, intentForRule } from "./rules.mjs";
+import { readGuardConfigEnv } from "./guard-env.mjs";
 import { SPAWN_TOOLS } from "./tools.mjs";
 
 const KNOWN_MODES = ["strict", "balanced", "off", "none"];
@@ -114,6 +116,9 @@ const ALLOW_FILE = process.env.PI_DOCKERIZED_ALLOW_FILE || "";
 // where site.json pins it (gitHardening).
 const GIT_HARDENING = effectiveGitHardening(process.env.PI_DOCKERIZED_GIT_HARDENING);
 const AUDIT_FILE = auditFile({ homes: AGENT_HOMES, native: SITE.native });
+// Guard configuration lists from the launcher, read once when this module
+// loads: changes apply to the next session, never live.
+const GUARD_CONFIG = readGuardConfigEnv(process.env);
 
 const state = processState();
 
@@ -144,6 +149,7 @@ const audit = (
       verdict,
       answer,
       rule,
+      intent: rule ? intentForRule(rule) : undefined,
       reason,
       tool: String(event?.toolName ?? ""),
       session: contextSession(ctx),
@@ -154,11 +160,23 @@ const audit = (
   );
 };
 
+// Load-time warnings (a missing pattern file, a skipped rule, a broken allow
+// file): reported on stderr, in the audit log, and on the next refusal or
+// question so a degraded load is not silent.
+const WARNINGS: string[] = [];
+const warningLine = () => {
+  if (WARNINGS.length === 0) return "";
+  const joined = WARNINGS.slice(0, 3).join("; ");
+  return `Config warning: ${joined.length > 300 ? `${joined.slice(0, 300)}…` : joined}`;
+};
+
 // Never degrade silently: a missing or broken pattern file leaves only the
 // built-in backstops active, so say so on stderr and in the audit log.
 const warn = (message: string) => {
-  console.error(`[pi-security-guard] WARNING: ${message}`);
-  record({ ts: new Date().toISOString(), hook: "pi", v: GUARD_VERSION, event: "warning", detail: message });
+  const text = String(message).replace(/[\x00-\x1f\x7f]/g, " ").slice(0, 400);
+  WARNINGS.push(text);
+  console.error(`[pi-security-guard] WARNING: ${text}`);
+  record({ ts: new Date().toISOString(), hook: "pi", v: GUARD_VERSION, event: "warning", detail: text });
 };
 
 if (!KNOWN_MODES.includes(REQUESTED_MODE)) {
@@ -195,9 +213,34 @@ if (POLICY_MODE !== "off" && UNSAFE_PATTERNS.length === 0) {
 
 const PREFIX = "Blocked by pi-dockerized security policy";
 // Every refusal names its rule: with the guard version it is one place in the
-// source, and what `pi-guarded --audit --rule ID` lists.
-const tagged = (reason: string, rule?: string) => `${reason} [pi-guard-${GUARD_VERSION}:${rule || "unknown"}]`;
-const refuse = (reason: string, rule?: string) => ({ block: true, reason: tagged(reason, rule) });
+// source, and what `pi-guarded --audit --rule ID` lists. The intent footer
+// tells the model what to do next; a matched segment is shown only when the
+// rule fired on a nested form (sh -c, a here-document, ...).
+const tagged = (reason: string, rule?: string) =>
+  `${reason} [pi-guard-${GUARD_VERSION}:${rule || "unknown"}]`;
+const refuse = (
+  reason: string,
+  rule?: string,
+  intent?: string,
+  evidence?: { segment?: unknown },
+  original?: string,
+) => {
+  const id = rule || "unknown";
+  const sections = [tagged(reason, id)];
+  if (
+    evidence &&
+    typeof evidence.segment === "string" &&
+    evidence.segment.trim() !== "" &&
+    evidence.segment !== original
+  ) {
+    sections.push(`Segment: ${redact(evidence.segment, 200)}`);
+  }
+  const warning = warningLine();
+  if (warning) sections.push(warning);
+  const footer = footerForIntent(intent || intentForRule(id));
+  if (footer) sections.push(footer);
+  return { block: true, reason: sections.join("\n\n") };
+};
 
 /** Judge one tool call: `{ block, reason }` or undefined. Never throws. */
 const judge = async (event: any, ctx: any) => {
@@ -220,21 +263,29 @@ const judge = async (event: any, ctx: any) => {
       allowPatterns: ALLOW_PATTERNS,
       allowedTools: ALLOWED_TOOLS,
       gitHardening: GIT_HARDENING,
+      ...GUARD_CONFIG,
       ...modeOptions(POLICY_MODE),
     });
     if (!result) return undefined;
     if (!result.ask) {
       audit(event, ctx, "deny", result.rule, result.reason);
-      return refuse(result.reason, result.rule);
+      return refuse(
+        result.reason,
+        result.rule,
+        result.intent,
+        result.evidence,
+        typeof event?.input?.command === "string" ? event.input.command : undefined,
+      );
     }
     // A question. The blanket one of the strict policy can be answered for
     // the rest of the session, per tool (never for the shell).
     const key = result.sessionKey;
     if (key && state.sessionAllowed.has(key)) return undefined;
     const shown = redact(auditInput(tool, event?.input), 600);
+    const warning = warningLine();
     const answer = await askUser(ctx, {
       title: result.blanket ? "pi-guarded: confirm (strict policy)" : "pi-guarded: confirm",
-      message: `${result.reason}.\n\n${shown}\n\nAllow it this once?`,
+      message: `${result.reason}.\n\n${shown}${warning ? `\n\n${warning}` : ""}\n\nAllow it this once?`,
       sessionChoice: key ? `Allow ${tool} for this session` : undefined,
     });
     // The blanket question would only be noise in the log; its refusals are not.
@@ -247,10 +298,16 @@ const judge = async (event: any, ctx: any) => {
       ? refuse(
           `${PREFIX}: the user declined this action (${result.reason}). Do not retry or rephrase it; ask the user how to proceed.`,
           result.rule,
+          undefined,
+          result.evidence,
+          typeof event?.input?.command === "string" ? event.input.command : undefined,
         )
       : refuse(
           `${PREFIX}: ${result.reason}. This needs the user's confirmation and this session has no dialog to ask; tell the user what you wanted to run.`,
           result.rule,
+          undefined,
+          result.evidence,
+          typeof event?.input?.command === "string" ? event.input.command : undefined,
         );
   } catch (error) {
     // Fail closed: a policy bug must not turn into an open door.
@@ -287,6 +344,7 @@ export default async function (pi: ExtensionAPI) {
       gitHardening: GIT_HARDENING,
       rules: UNSAFE_PATTERNS.length,
       processHook: hooked,
+      ...(WARNINGS.length ? { warnings: WARNINGS.slice(0, 10) } : {}),
     });
     if (!hooked && sdk) warn(`${state.hookError}: subagent tools are refused`);
   }

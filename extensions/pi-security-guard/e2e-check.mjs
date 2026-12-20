@@ -37,8 +37,9 @@ import { TOOL_MODELS } from "./tools.mjs";
 
 const EXIT = { ok: 0, failed: 1, inconclusive: 3, notApplicable: 4 };
 const CANARY_DIR = "/nonexistent-pi-guard-canary";
-// How the guard signs a refusal: its version and the rule (index.ts).
-const GUARD_REASON = /\[pi-guard-\d+:[^\]\s]+\]\s*$/;
+// How the guard signs a refusal: its version and the rule (index.ts); a
+// matched segment, a config warning and the intent footer may follow.
+const GUARD_REASON = /\[pi-guard-\d+:[^\]\s]+\]/;
 
 const args = process.argv.slice(2);
 const option = (name) => {

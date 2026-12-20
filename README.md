@@ -82,6 +82,7 @@ Remove it with `./install.sh --system --uninstall`. Details:
 | [docs/GUARD-RULES.md](docs/GUARD-RULES.md) | every rule id a refusal or a question can name |
 | [SECURITY.md](SECURITY.md) | what is enforced, how to report a vulnerability |
 | [docs/THREAT-MODEL.md](docs/THREAT-MODEL.md) | assets, adversaries, threat matrix, residual risk |
+| [docs/RESIDUAL-RISK.md](docs/RESIDUAL-RISK.md) | accepted residual risks and known gaps, with their bounds and tests (JSON: `docs/residual-risk.json`) |
 | [docs/ARCHITECTURE_BLUEPRINT.md](docs/ARCHITECTURE_BLUEPRINT.md) | how it is built, part by part, and its parity with claude-dockerized |
 | [DIVERT.md](DIVERT.md) | every intentional difference from claude-dockerized |
 | [CHANGELOG.md](CHANGELOG.md) | changes per release and guard version |
@@ -103,6 +104,9 @@ node tests/security-guard.test.mjs  # policy, corpora (benign, hostile, tools, p
 node tests/guard-extension.test.mjs
 node tests/ext-agent.test.mjs
 node tests/threat-matrix.test.mjs   # docs/THREAT-MODEL.md and GUARD-RULES.md against the guard and the tests
+node tests/residual-risk.test.mjs   # residual-risk.json, RESIDUAL-RISK.md and hostile.json gaps against the code
+node tests/guard-config.test.mjs    # configured allow/deny paths, rule.off/rule.message, wrappers, command tools
+node tests/explain.test.mjs && node tests/rules-cli.test.mjs && node tests/status-report.test.mjs
 bash tests/pi-guarded.test.sh       # skips without usable bwrap
 ```
 

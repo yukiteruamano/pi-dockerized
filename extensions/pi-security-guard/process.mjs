@@ -29,6 +29,8 @@
 // Extensions run in this process with the user's permissions; this state is
 // no boundary against them, nor is anything else in the guard.
 
+import { footerForIntent } from "./rules.mjs";
+
 const KEY = Symbol.for("pi-security-guard.process");
 
 /** The process-wide state (created on first use). */
@@ -181,7 +183,7 @@ export function installProcessHook(sdk, judge) {
       );
     } catch (error) {
       // Fail closed: a guard that cannot judge must not wave the call through.
-      verdict = blocked(`Blocked by pi-dockerized security policy: guard error (${error?.message ?? error})`);
+      verdict = blocked(`Blocked by pi-dockerized security policy: guard error (${error?.message ?? error})\n\n${footerForIntent("stop_and_explain")}`);
     }
     return verdict?.block ? verdict : result;
   };

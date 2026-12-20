@@ -1031,6 +1031,8 @@ for i in $(seq 1 65); do rm -rf "$work/project/!$i"; done
 # The help text is the usage block.
 out=$("$launcher" --help-guarded 2>&1) || fail "--help-guarded succeeds"
 grep -q 'pi-guarded --policy MODE' <<<"$out" || fail "--help-guarded shows the whole usage ($out)"
+grep -q 'pi-guarded --explain' <<<"$out" || fail "--help-guarded documents --explain ($out)"
+grep -q 'pi-guarded --rules' <<<"$out" || fail "--help-guarded documents --rules ($out)"
 grep -q 'set -e' <<<"$out" && fail "--help-guarded shows no code ($out)"
 # --shell passes its arguments to bash; Pi's refusals are not about them.
 out=$(run_guarded --shell -c 'echo "shell-args-$1"' x ok 2>&1) || fail "--shell takes bash arguments ($out)"
@@ -1489,6 +1491,199 @@ probe yes 'test "$PI_DOCKERIZED_AUDIT_FILE" = off'
 out=$(run_guarded --check 2>&1) || fail "a linked audit directory does not stop the launch ($out)"
 grep -q 'audit log: .* is not a directory of yours' <<<"$out" || fail "an unusable audit directory is reported ($out)"
 rm -f "$HOME/.local/state/pi-guard"
+
+# --- --explain and --rules --------------------------------------------------------------
+# Offline lookups: no sandbox, no project, no preflight; the installed guard's
+# own policy files. --policy M before the mode changes the answer.
+out=$(run_guarded --explain --json 'rm -rf /' 2>&1) || fail "--explain runs ($out)"
+node -e '
+  const e = JSON.parse(process.argv[1]);
+  if (e.verdict !== "deny" || e.rule !== "backstop/system-destroy" || e.intent !== "hard_stop") process.exit(1);
+  if (!Array.isArray(e.stages) || !e.stages.some((s) => s.step === "shell backstops" && s.verdict === "deny")) process.exit(1);
+' "$out" || fail "--explain --json reports the deny, rule and stage ($out)"
+out=$(run_guarded --explain --json 'git status' 2>&1) || fail "--explain allows an ordinary command ($out)"
+node -e '
+  const e = JSON.parse(process.argv[1]);
+  if (e.verdict !== "allow" || e.rule !== null) process.exit(1);
+' "$out" || fail "--explain --json reports allow ($out)"
+out=$(run_guarded --explain 'cat .env' 2>&1) || fail "--explain prints human text ($out)"
+grep -q '^Verdict: deny$' <<<"$out" || fail "--explain human text reports the verdict ($out)"
+grep -q '^Rule: backstop/secret-path' <<<"$out" || fail "--explain human text reports the rule ($out)"
+grep -q '^Footer:' <<<"$out" || fail "--explain human text reports the footer ($out)"
+out=$(run_guarded --policy strict --explain --json 'ls -la' 2>&1) || fail "--explain with --policy strict runs ($out)"
+node -e '
+  const e = JSON.parse(process.argv[1]);
+  if (e.policy.effective !== "strict" || e.verdict !== "ask" || e.rule !== "strict/ask" || e.blanket !== true) process.exit(1);
+' "$out" || fail "--explain follows --policy strict ($out)"
+out=$(cd / && "$launcher" --explain --json 'git status' 2>&1) || fail "--explain runs outside a project ($out)"
+expect "--explain needs a command" 2 run_guarded --explain
+expect "--explain refuses an unknown option" 2 run_guarded --explain --nope ls
+expect "--explain refuses a missing --cwd" 2 run_guarded --explain --cwd "$work/missing" ls
+
+# --- guard configuration: paths, rules, messages, wrappers and command tools ------
+# The launcher validates the entries and exports the accepted lists to the
+# guard under PI_DOCKERIZED_*; --explain shows the result.
+cfg_add 'destructive.allow_paths=/svc-guard-test/allowed'
+out=$(run_guarded --explain --json 'rm -rf /svc-guard-test/allowed/sub' 2>&1) || fail "--explain with destructive.allow_paths runs ($out)"
+node -e '
+  const e = JSON.parse(process.argv[1]);
+  if (e.verdict !== "allow" || e.rule !== null) process.exit(1);
+' "$out" || fail "an allowed root makes a recursive delete ordinary ($out)"
+cfg_reset
+out=$(run_guarded --explain --json 'rm -rf /svc-guard-test/allowed/sub' 2>&1) || fail "--explain without allow path runs ($out)"
+node -e '
+  const e = JSON.parse(process.argv[1]);
+  if (e.verdict !== "ask" || e.rule !== "destructive/rm") process.exit(1);
+' "$out" || fail "without the allow path the delete is asked ($out)"
+status=0
+out=$(cfg_add 'destructive.allow_paths=/' && run_guarded --explain 'true' 2>&1) || status=$?
+[ "$status" = 2 ] && grep -q "cannot be /" <<<"$out" || fail "destructive.allow_paths=/ is refused (exit $status: $out)"
+cfg_reset
+status=0
+out=$(cfg_add 'destructive.allow_paths=~/../' && run_guarded --explain 'true' 2>&1) || status=$?
+[ "$status" = 2 ] && grep -q "home directory or a path above" <<<"$out" || fail "an allow path above the home is refused (exit $status: $out)"
+cfg_reset
+cfg_add 'secret.deny_paths=/svc-guard-test/secret'
+out=$(run_guarded --explain --json 'cat /svc-guard-test/secret/x' 2>&1) || fail "--explain with secret.deny_paths runs ($out)"
+node -e '
+  const e = JSON.parse(process.argv[1]);
+  if (e.verdict !== "deny" || e.rule !== "backstop/secret-deny-path") process.exit(1);
+' "$out" || fail "a secret deny path is refused in balanced ($out)"
+cfg_reset
+out=$(run_guarded --explain --json 'cat /svc-guard-test/secret/x' 2>&1) || fail "--explain without deny path runs ($out)"
+node -e '
+  const e = JSON.parse(process.argv[1]);
+  if (e.verdict !== "allow") process.exit(1);
+' "$out" || fail "without the deny path the read is allowed ($out)"
+status=0
+out=$(cfg_add 'secret.deny_paths=relative' && run_guarded --explain 'true' 2>&1) || status=$?
+[ "$status" = 2 ] && grep -q "must be absolute" <<<"$out" || fail "a relative deny path is refused (exit $status: $out)"
+cfg_reset
+out=$(run_guarded --explain --json 'rsync -a --delete src/ /svc-guard-test/out' 2>&1) || fail "--explain rsync runs ($out)"
+node -e '
+  const e = JSON.parse(process.argv[1]);
+  if (e.verdict !== "ask" || e.rule !== "destructive/rsync-delete") process.exit(1);
+' "$out" || fail "rsync --delete is asked by default ($out)"
+cfg_add 'rule.off=destructive/rsync-delete'
+out=$(run_guarded --explain --json 'rsync -a --delete src/ /svc-guard-test/out' 2>&1) || fail "--explain with rule.off runs ($out)"
+node -e '
+  const e = JSON.parse(process.argv[1]);
+  if (e.verdict !== "allow") process.exit(1);
+' "$out" || fail "rule.off disables a disablable destructive rule ($out)"
+status=0
+out=$(run_guarded --policy strict --explain 'true' 2>&1) || status=$?
+[ "$status" = 2 ] && grep -q 'rule.off cannot be used with the strict policy' <<<"$out" || fail "rule.off with --policy strict is refused (exit $status: $out)"
+cfg_reset
+status=0
+out=$(cfg_add 'rule.off=backstop/secret-path' && run_guarded --explain 'cat .env' 2>&1) || status=$?
+[ "$status" = 2 ] && grep -q 'cannot be disabled' <<<"$out" || fail "a catastrophic rule.off is refused (exit $status: $out)"
+cfg_reset
+cfg_add 'rule.off=destructive/rsync-delete' 'setting.security_policy=strict'
+status=0
+out=$(run_guarded --explain 'true' 2>&1) || status=$?
+[ "$status" = 2 ] && grep -q 'rule.off cannot be used with the strict policy' <<<"$out" || fail "rule.off with the strict policy is refused (exit $status: $out)"
+cfg_reset
+cfg_add 'rule.message=destructive/rm: custom delete text'
+out=$(run_guarded --explain --json 'rm -rf ~' 2>&1) || fail "--explain with rule.message runs ($out)"
+node -e '
+  const e = JSON.parse(process.argv[1]);
+  if (e.verdict !== "ask" || e.rule !== "destructive/rm" || e.reason !== "custom delete text") process.exit(1);
+' "$out" || fail "rule.message replaces the reason ($out)"
+status=0
+out=$(cfg_add 'rule.message=bad' && run_guarded --explain 'true' 2>&1) || status=$?
+[ "$status" = 2 ] && grep -q 'rule-id' <<<"$out" || fail "a malformed rule.message is refused (exit $status: $out)"
+cfg_reset
+out=$(run_guarded --explain --json 'mywrap rm -rf ~' 2>&1) || fail "--explain mywrap runs ($out)"
+node -e '
+  const e = JSON.parse(process.argv[1]);
+  if (e.verdict !== "allow") process.exit(1);
+' "$out" || fail "an undeclared wrapper is not peeled ($out)"
+cfg_add 'wrapper.pass=mywrap'
+out=$(run_guarded --explain --json 'mywrap rm -rf ~' 2>&1) || fail "--explain with wrapper.pass runs ($out)"
+node -e '
+  const e = JSON.parse(process.argv[1]);
+  if (e.verdict !== "ask" || e.rule !== "destructive/rm") process.exit(1);
+' "$out" || fail "wrapper.pass peels the wrapper ($out)"
+status=0
+out=$(cfg_add 'wrapper.pass=git' && run_guarded --explain 'true' 2>&1) || status=$?
+[ "$status" = 2 ] && grep -q 'reserved' <<<"$out" || fail "a reserved wrapper.pass is refused (exit $status: $out)"
+cfg_reset
+cfg_add 'tool.command=my_shell:workdir'
+expect "tool.command validates" 0 run_guarded --explain 'true'
+status=0
+out=$(cfg_add 'tool.command=bash' && run_guarded --explain 'true' 2>&1) || status=$?
+[ "$status" = 2 ] && grep -q 'built-in or modelled' <<<"$out" || fail "a built-in tool.command is refused (exit $status: $out)"
+cfg_reset
+# autoinstall --diff reports refused guard configuration lines too.
+cfg_add 'destructive.allow_paths=relative/path' 'rule.off=backstop/secret-path'
+status=0
+out=$(bash "$auto_install" --diff 2>&1) || status=$?
+[ "$status" = 1 ] && grep -q "destructive.allow_paths 'relative/path': must be absolute" <<<"$out" &&
+    grep -q "rule.off 'backstop/secret-path': cannot be disabled" <<<"$out" ||
+    fail "--diff reports refused guard config entries (exit $status: $out)"
+cfg_reset
+out=$(run_guarded --rules --json 2>&1) || fail "--rules runs ($out)"
+node -e '
+  const r = JSON.parse(process.argv[1]);
+  if (!Number.isInteger(r.guardVersion)) process.exit(1);
+  if (!r.catalog.some((x) => x.id === "backstop/secret-path" && x.intent === "hard_stop")) process.exit(1);
+  if (!r.ruleCounts || r.ruleCounts.builtin < 40 || r.ruleCounts.unsafe < 200) process.exit(1);
+  if (r.policy.effective !== "balanced") process.exit(1);
+' "$out" || fail "--rules --json lists the catalog and counts ($out)"
+out=$(run_guarded --policy off --rules --json 2>&1) || fail "--rules with --policy off runs ($out)"
+node -e '
+  const r = JSON.parse(process.argv[1]);
+  if (r.policy.effective !== "off" || r.ruleCounts.unsafeSelected !== 0) process.exit(1);
+' "$out" || fail "--rules follows --policy off ($out)"
+out=$(run_guarded --rules 2>&1) || fail "--rules prints human text ($out)"
+grep -q 'backstop/secret-path' <<<"$out" || fail "--rules human text lists a rule ($out)"
+grep -q 'hard_stop' <<<"$out" || fail "--rules human text shows the intent ($out)"expect "--rules refuses an unknown argument" 2 run_guarded --rules --nope
+
+# --- --status and --doctor ------------------------------------------------------------------
+# --status is a read-only report with no sandbox and no project; it validates
+# config lists and exits 2 on a bad one.
+out=$(run_guarded --status --json 2>/dev/null) || fail "--status --json runs ($out)"
+node -e '
+  const r = JSON.parse(process.argv[1]);
+  if (!Number.isInteger(r.guardVersion)) process.exit(1);
+  if (r.install.mode !== "user" || r.install.settings.ok !== true) process.exit(1);
+  if (r.policy.effective !== "balanced") process.exit(1);
+  if (r.git.hardening !== true) process.exit(1);
+  if (r.rules.builtin < 40 || r.rules.unsafe < 200 || r.rules.unsafeSelected === 0) process.exit(1);
+  if (!r.audit || typeof r.audit.path !== "string") process.exit(1);
+' "$out" || fail "--status --json reports the facts ($out)"
+out=$(run_guarded --status 2>&1) || fail "--status prints text ($out)"
+grep -q '^Guard: ' <<<"$out" || fail "--status names the guard ($out)"
+grep -q '^Policy: ' <<<"$out" || fail "--status names the policy ($out)"
+grep -q '^Rules: ' <<<"$out" || fail "--status counts the rules ($out)"
+cfg_add 'env.pass=STATUS_MISSING_KEY'
+out=$(run_guarded --status --json 2>/dev/null) || fail "--status with env.pass runs ($out)"
+node -e '
+  const r = JSON.parse(process.argv[1]);
+  if (!r.env.envPassMissing.includes("STATUS_MISSING_KEY")) process.exit(1);
+' "$out" || fail "--status names a missing env.pass variable ($out)"
+cfg_reset
+out=$(run_guarded --policy off --status --json 2>/dev/null) || fail "--status with --policy off runs ($out)"
+node -e '
+  const r = JSON.parse(process.argv[1]);
+  if (r.policy.effective !== "off" || r.rules.unsafeSelected !== 0) process.exit(1);
+' "$out" || fail "--status follows --policy off ($out)"
+out=$(cd / && "$launcher" --status --json 2>/dev/null) || fail "--status runs outside a project ($out)"
+expect "--status takes no arguments" 2 run_guarded --status extra
+expect "--json needs --status or --doctor" 2 run_guarded --json
+# --doctor is the preflight and the session diagnostics without the end-to-end check.
+rm -f "$HOME/.cache/pi-guard/e2e.stamp"
+out=$(run_guarded --doctor 2>&1) || fail "--doctor runs ($out)"
+grep -q 'Diagnostics:' <<<"$out" || fail "--doctor prints the diagnostics ($out)"
+grep -q 'checking that tool calls still reach the guard' <<<"$out" && fail "--doctor runs no end-to-end check ($out)"
+[ -e "$HOME/.cache/pi-guard/e2e.stamp" ] && fail "--doctor records no end-to-end check"
+out=$(run_guarded --doctor --json 2>/dev/null) || fail "--doctor --json runs ($out)"
+node -e '
+  const r = JSON.parse(process.argv[1]);
+  if (r.policy.effective !== "balanced" || !Array.isArray(r.doctor?.diagnostics)) process.exit(1);
+  if (r.doctor.ok !== true || !r.doctor.diagnostics.some((l) => /Diagnostics:/.test(l))) process.exit(1);
+' "$out" || fail "--doctor --json reports the diagnostics ($out)"
+expect "--doctor takes no arguments" 2 run_guarded --doctor extra
 
 # --- end-to-end check ------------------------------------------------------------------
 # The fake pi is no managed install: nothing to start, and the check says so.

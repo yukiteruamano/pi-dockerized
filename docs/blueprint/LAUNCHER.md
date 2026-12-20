@@ -156,6 +156,19 @@ dumps can hold secrets.
 | `env.pass`, `mount.ro`, `mount.rw`, `mount.tool`, `hide` | — | repeatable | `ENV_PASS`, `MOUNT_RO`, `MOUNT_RW`, `TOOL_HOMES`, `HIDE` |
 | `config.ro` / `config.rw` | — | a `~/.config` name | `CONFIG_RO` / `CONFIG_RW` **[AGENT]** |
 | `agent.rw` / `agent.tmp` | — / `agents` | agent-dir entries / `agents skills prompts themes` | **[AGENT]** |
+| `destructive.allow_paths` / `secret.deny_paths` | — | absolute or `~/...` path, no globs, never `/` or the home or a parent / guard dirs or host home | `DESTRUCTIVE_ALLOW_PATHS` / `SECRET_DENY_PATHS` |
+| `rule.off` / `rule.message` | — | disablable rule id / `RULE_ID: TEXT` (one line, <=400 chars) | `RULE_OFF` / `RULE_MESSAGES` |
+| `wrapper.pass` / `tool.command` | — | wrapper name / tool name with optional cwd field | `WRAPPER_PASS` / `TOOL_COMMAND` |
+
+Guard list keys are validated by `config_list_problems paths|rules` (the
+per-line parser stops at the first bad value): `config_path_problem`
+(absolute or `~/...`, no controls or globs, not `/`, home, home parent,
+host home, or for allow paths the guard's own directories),
+`export_guard_config_env` (canonical newline-separated `PI_DOCKERIZED_*`
+values to subshell children and sessions), `guard-config-check.mjs` for
+rule/wrapper/tool entries, and an explicit `die 2` when `rule.off` is set
+with `strict` (also ignored by the guard itself under strict). None of
+these keys is accepted in `system.conf`.
 
 ## 5. Install floors — `load_system_floors` (`:750`), `apply_system_floors` (`:782`) — `[CORE]` / `[PARITY-CHECK]`
 
@@ -228,6 +241,7 @@ dumps can hold secrets.
 ## 7. User environment validation — `check_env_config` (`:983`) — `[CORE]`
 
 - **What:** validates `env.pass` (a valid name, not forbidden; otherwise
+  `die 2`), the guard config lists (`config_list_problems paths` / `rules`,
   `die 2`), and parses the project's `.env` (only with `dotenv=env`) and the
   env file into `ENV_FILE_NAMES`/`ENV_FILE_VALUES` (`DOTENV_ENV_COUNT` first).
 - **How:**
@@ -240,12 +254,15 @@ dumps can hold secrets.
 - **Order:** `main` calls it after `resolve_project` and before `preflight`
   (claude calls it inside its preflight).
 
-## 8. Arguments — `parse_args` (`:1061`) — `[AGENT-SPECIFIC]`
+## 8. Arguments — `parse_args` (`:1077`) — `[AGENT-SPECIFIC]`
 
 - **What:** `--check`, `--audit` (the rest goes to `audit-report.mjs`),
-  `--shell` (the rest goes to `bash`), `--dry-run`, `--policy[=]M`,
-  `--help-guarded`. Everything else is an argument for Pi.
-- **How:** except for `--audit` and `--shell`, refuses `--no-extensions`,
+  `--explain` (the rest goes to `explain-cli.mjs`), `--rules` (the rest goes
+  to `rules-cli.mjs`), `--status`, `--doctor`, `--json` (with `--status` or
+  `--doctor`), `--shell` (the rest goes to `bash`), `--dry-run`,
+  `--policy[=]M`, `--help-guarded`. Everything else is an argument for Pi.
+- **How:** except for `--audit`, `--explain`, `--rules` and `--shell`,
+  refuses `--no-extensions`,
   `-ne`, `--agent-dir`, `--session-dir`, and the subcommands
   `install|remove|uninstall|update|config|auth` (exit 2) when one is the
   first word that is not an option or the word after the first `--`. Pi's
@@ -398,3 +415,33 @@ log, config counts, `Tools:` (toolchain homes and their mode), `Cache:`
   `lock_check` runs first.
 - **`[PARITY-CHECK]`:** claude runs neither `lock_check` nor its manifest
   check before `--audit`.
+
+## 15b. Explain and rules modes (`main`, `:3404-3425`) — `[CORE]`
+
+- **What:** `pi-guarded --explain …` runs `node_clean
+  $GUARD_SRC/explain-cli.mjs …` and `--rules …` runs `rules-cli.mjs`, with
+  no sandbox, no project and no preflight (config layers and floors are
+  loaded first; a config error still exits 2).
+- **How:** `node` and the CLI file must exist; in system mode `lock_check`
+  runs first; `PI_DOCKERIZED_POLICY`, `_GIT_HARDENING`, `_ALLOWED_TOOLS`,
+  `_ALLOW_FILE` and an empty `PI_DOCKERIZED_TEST` are exported to the child
+  in a subshell, never taken from the caller; `export_guard_config_env`
+  adds the accepted `destructive.allow_paths`, `secret.deny_paths`,
+  `rule.off`, `rule.message`, `wrapper.pass` and `tool.command` lists.
+  `--policy M` before the mode chooses the effective mode.
+
+## 15c. Status and doctor modes (`main`, `:3386-3402`, `:3453`) — `[CORE]`
+
+- **What:** `pi-guarded --status …` runs `status-report.mjs` after loading
+  config, floors and `--policy` and validating the config lists, with no
+  project, no sandbox and no preflight. `--doctor` follows the `--check`
+  path (resolve project, preflight, state, mount plan, diagnostics) and
+  stops after `doctor` instead of running the end-to-end check.
+- **How:** `gather_status_args` collects the shell-side facts (install mode,
+  guard path, settings check via `ext-agent.mjs`, `env.pass` names missing
+  from the caller environment, audit dir, policy, git hardening, dotenv,
+  env file) into `STATUS_ARGS` and `STATUS_ALLOW_FILE`; `status-report.mjs`
+  reads the policy files and prints text or `--json`; `export_guard_config_env`
+  passes the accepted guard configuration lists to it. `--doctor --json`
+  captures `doctor`'s output, pipes it to `status-report.mjs --doctor --json`
+  (diagnostics and warnings separated) and skips the summary.

@@ -34,7 +34,7 @@ import {
 // credentials src/`): secretNameLeak judges them by position. A project's own
 // `.npmrc` is configuration; the home's is refused by npmrcOutsideProject.
 export const SECRET_PATH_RE =
-  /(^|[\/\s'"=:(])[\w.-]*auth\.json([\s'"\/):;,]|$)|(^|[\/\s'"=:(])trust\.json([\s'"\/):;,]|$)|(^|[\/\s'"=:(])\.mcp-auth([\/\s'"=:;,]|$)|(^|[\/\s'"=:(])\.gitconfig([\s'"\/):;,]|$)|(^|[\/\s'"=:(])\.composio([\/\s'"=:;,]|$)|(^|[\/\s'"=:(])\.ssh(?!\/(?:[^\s'"\/):;]*\.pub|known_hosts2?|authorized_keys2?|allowed_signers)(?![\w.-]))([\/\s'"):;,]|$)|(^|[\/\s'"=:(])\.(?:git-credentials|netrc|aws|kube)([\s'"\/):;,]|$)|(^|[\/\s'"=:(])\.docker\/config\.json([\s'"):;,]|$)|(^|[\/\s'"=:(])id_(rsa|dsa|ecdsa|ed25519|ed25519_sk|ecdsa_sk|eddsa)([\s'"\/):;,]|$)|(^|[\/\s'"=:(])\.(?:config\/(?:gh|gcloud|google-chrome[\w-]*|chromium|BraveSoftware|microsoft-edge[\w-]*|vivaldi|opera|pi-guard|claude-guard|rpiv-web-tools)|local\/share\/keyrings|local\/state\/(?:pi|claude)-guard|password-store|mozilla|librewolf|waterfox|thunderbird|keychain)([\/\s'"):;,]|$)|(^|[\/\s'"=:(])\.gnupg(?!\/public-keys\.d(?![\w.-]))([\/\s'"):;,]|$)|\.var\/app\/[^\s'"\/]+\/config\/(?:google-chrome[\w-]*|chromium|BraveSoftware|microsoft-edge[\w-]*|vivaldi|opera)([\/\s'"):;,]|$)|(^|[\/\s'"=:(])\.claude(?:\.json|\/\.credentials\.json)([\s'"):;,]|$)|(^|[\/\s'"=:(])\.(?:(?:bash|zsh|python|psql|mysql|sqlite|node_repl)_history|pgpass|my\.cnf|vault-token)([\s'"):;,]|$)|(^|[\/\s'"=:(])fish_history([\s'"):;,]|$)|[\w.-]\.(?:p12|pfx|jks|keystore)([\s'"):;,]|$)/i;
+  /(^|[\/\s'"=:(])[\w.-]*auth\.json([\s'"\/):;,]|$)|(^|[\/\s'"=:(])trust\.json([\s'"\/):;,]|$)|(^|[\/\s'"=:(])\.mcp-auth([\/\s'"=:;,]|$)|(^|[\/\s'"=:(])\.gitconfig([\s'"\/):;,]|$)|(^|[\/\s'"=:(])\.composio([\/\s'"=:;,]|$)|(^|[\/\s'"=:(])\.ssh(?:\.(?:bak|backup|copy|disabled|old|orig|save|tmp))?(?!\/(?:[^\s'"\/):;]*\.pub|known_hosts2?|authorized_keys2?|allowed_signers)(?![\w.-]))([\/\s'"):;,]|$)|(^|[\/\s'"=:(])\.(?:git-credentials|netrc|aws|kube|gcp)(?:\.(?:bak|backup|copy|disabled|old|orig|save|tmp))?([\s'"\/):;,]|$)|(^|[\/\s'"=:(])\.pypirc(?:\.(?:bak|backup|copy|disabled|old|orig|save|tmp))?(?=[\s'"\/):;,]|$)|(^|[\/\s'"=:(])\.docker\/config\.json(?:\.(?:bak|backup|copy|disabled|old|orig|save|tmp))?([\s'"):;,]|$)|(^|[\/\s'"=:(])id_(rsa|dsa|ecdsa|ed25519|ed25519_sk|ecdsa_sk|eddsa)([\s'"\/):;,]|$)|(^|[\/\s'"=:(])\.(?:config\/(?:gh|gcloud|google-chrome[\w-]*|chromium|BraveSoftware|microsoft-edge[\w-]*|vivaldi|opera|pi-guard|claude-guard|rpiv-web-tools)|local\/share\/keyrings|local\/state\/(?:pi|claude)-guard|password-store|mozilla|librewolf|waterfox|thunderbird|keychain)([\/\s'"):;,]|$)|(^|[\/\s'"=:(])\.gnupg(?:\.(?:bak|backup|copy|disabled|old|orig|save|tmp))?(?!\/public-keys\.d(?![\w.-]))([\/\s'"):;,]|$)|\.var\/app\/[^\s'"\/]+\/config\/(?:google-chrome[\w-]*|chromium|BraveSoftware|microsoft-edge[\w-]*|vivaldi|opera)([\/\s'"):;,]|$)|(^|[\/\s'"=:(])\.claude(?:\.json|\/\.credentials\.json)([\s'"):;,]|$)|(^|[\/\s'"=:(])\.(?:(?:bash|zsh|python|psql|mysql|sqlite|node_repl)_history|pgpass|my\.cnf|vault-token)([\s'"):;,]|$)|(^|[\/\s'"=:(])fish_history([\s'"):;,]|$)|[\w.-]\.(?:p12|pfx|jks|keystore)([\s'"):;,]|$)/i;
 
 const LEAK_VERB =
   "cat|tac|less|more|head|tail|grep|egrep|fgrep|rg|sed|awk|cut|strings|xxd|od|" +
@@ -143,7 +143,7 @@ export function persistencePath(path) {
 // session. Root-owned in a system install; the user-mode manifest and the
 // support files live in ~/.local/share/pi-guard.
 const GUARD_TARGET =
-  "(?:\\/opt\\/(?:pi|claude)-guard|\\/etc\\/claude-code|\\.local\\/share\\/(?:pi-guard|claude)|\\.local\\/state\\/(?:pi|claude)-guard)(?:\\/|(?![\\w.-]))";
+  "(?:\\/opt\\/(?:pi|claude)-guard|\\/etc\\/claude-code|\\.local\\/share\\/(?:pi-guard|claude)|\\.local\\/state\\/(?:pi|claude)-guard|\\.config\\/pi-guard|\\.cache\\/pi-guard)(?:\\/|(?![\\w.-]))";
 
 // Calls of another language that write, copy, move or link a file.
 const CODE_WRITE_API =
@@ -472,7 +472,7 @@ export const DENY_BASH = [
     verb(/\brm\s+[^\n|;&]*\/\.\.(\/|$)/),
     // A find that deletes from the root (`find / -name '*.log' -delete`).
     verb(/\bfind(?:\s+-[HLP])*\s+\/+\s(?=(?:[^\n|;&]*\s)?(?:-delete\b|-(?:exec|execdir|ok|okdir)\s+(?:[\w./-]*\/)?(?:rm|shred|unlink|rmdir)\b))/),
-    program("mkfs(?:\\.\\w+)?"),
+    program("(?:mkfs(?:\\.\\w+)?|mke2fs|newfs(?:_\\w+)?)"),
     // dd onto a device node: a disk, a partition, a mapper or loop device.
     // Image files (`of=/tmp/pi/test.img`) and the sinks are ordinary.
     /\bdd\b[^|;&]*\bof=\/dev\/(?!(?:null|zero|full|stdout|stderr|tty)(?![\w-])|fd\/|shm\/)/,
@@ -482,7 +482,7 @@ export const DENY_BASH = [
     verb(/\bchmod\s+[^\n|;&]*\/\.\.(\/|$)/),
     verb(/\bchown\s+[^\n|;&]*\s\/([\s;|&*]|$)/),
     verb(/\bchown\s+[^\n|;&]*\/\.\.(\/|$)/),
-    />\s*\/dev\/(sd|nvme|hd)/,
+    />\s*\/dev\/(sd|nvme|hd|vd|xvd|mmcblk|md|dm-|loop|mapper\/|disk\/)/,
   ),
   ...named("proc-environ",
     // Any process environment, including /proc/<pid>/task/<tid>/environ.
@@ -2064,7 +2064,7 @@ export const ANCESTOR_SWEEP = [
 // outside the project (policy.mjs, which knows the working directory).
 export const NPMRC_READ = /(^|\/)\.npmrc$/i;
 const DENY_READ_BASE =
-  /^\/proc\/(?:[^/]+\/)+environ$|\.pem$|\.key$|(^|\/)auth\.json$|(^|\/)mcp-auth\.json$|(^|\/)trust\.json$|(^|\/)id_(rsa|dsa|ecdsa|ed25519|ed25519_sk|ecdsa_sk|eddsa)$|(^|\/)\.ssh(?:$|\/(?!(?:known_hosts2?|authorized_keys2?|allowed_signers|[^/]*\.pub)$))|(^|\/)\.mcp-auth(\/|$)|(^|\/)private-keys-v1\.d(\/|$)|(^|\/)\.gitconfig$|(^|\/)\.composio(\/|$)|(^|\/)\.(?:git-credentials|netrc)$|(^|\/)\.(?:aws|kube)(\/|$)|(^|\/)\.docker\/config\.json$|(^|\/)[\w.-]*(?:_key|-key|_priv)$|(^|\/)\.(?:config\/(?:gh|gcloud|google-chrome[^/]*|chromium|BraveSoftware|microsoft-edge[^/]*|vivaldi|opera|pi-guard|claude-guard|rpiv-web-tools)|local\/share\/(?:keyrings|containers)|local\/state\/(?:pi|claude)-guard|password-store|mozilla|librewolf|waterfox|thunderbird|keychain)(\/|$)|(^|\/)\.gnupg(?:$|\/(?!public-keys\.d(?:\/|$)))|(^|\/)\.var\/app\/[^/]+\/config\/(?:google-chrome[^/]*|chromium|BraveSoftware|microsoft-edge[^/]*|vivaldi|opera)(\/|$)|(^|\/)\.claude(?:\.json|\/\.credentials\.json)$|(^|\/)\.(?:(?:bash|zsh|python|psql|mysql|sqlite|node_repl)_history|pgpass|my\.cnf|vault-token)$|(^|\/)fish_history$|\.(?:p12|pfx|jks|keystore)$|^\/run\/host(\/|$)|^\/run\/user\/\d+(\/|$)|^\/run\/(?:dbus|systemd|pcscd|avahi-daemon|\.heim_org[\w.-]*)(\/|$)|^\/var\/log\/journal(\/|$)|^\/var\/lib\/systemd\/coredump(\/|$)/i;
+  /^\/proc\/(?:[^/]+\/)+environ$|\.pem$|\.key$|(^|\/)auth\.json$|(^|\/)mcp-auth\.json$|(^|\/)trust\.json$|(^|\/)id_(rsa|dsa|ecdsa|ed25519|ed25519_sk|ecdsa_sk|eddsa)$|(^|\/)\.ssh(?:\.(?:bak|backup|copy|disabled|old|orig|save|tmp))?(?:$|\/(?!(?:known_hosts2?|authorized_keys2?|allowed_signers|[^/]*\.pub)$))|(^|\/)\.mcp-auth(\/|$)|(^|\/)private-keys-v1\.d(\/|$)|(^|\/)\.gitconfig$|(^|\/)\.composio(\/|$)|(^|\/)\.(?:git-credentials|netrc|pypirc)(?:\.(?:bak|backup|copy|disabled|old|orig|save|tmp))?(?:\/|$)|(^|\/)\.(?:aws|kube|gcp)(?:\/|$)|(^|\/)\.docker\/config\.json(?:\.(?:bak|backup|copy|disabled|old|orig|save|tmp))?$|(^|\/)[\w.-]*(?:_key|-key|_priv)$|(^|\/)\.(?:config\/(?:gh|gcloud|google-chrome[^/]*|chromium|BraveSoftware|microsoft-edge[^/]*|vivaldi|opera|pi-guard|claude-guard|rpiv-web-tools)|local\/share\/(?:keyrings|containers)|local\/state\/(?:pi|claude)-guard|password-store|mozilla|librewolf|waterfox|thunderbird|keychain)(\/|$)|(^|\/)\.gnupg(?:$|\/(?!public-keys\.d(?:\/|$)))|(^|\/)\.var\/app\/[^/]+\/config\/(?:google-chrome[^/]*|chromium|BraveSoftware|microsoft-edge[^/]*|vivaldi|opera)(\/|$)|(^|\/)\.claude(?:\.json|\/\.credentials\.json)$|(^|\/)\.(?:(?:bash|zsh|python|psql|mysql|sqlite|node_repl)_history|pgpass|my\.cnf|vault-token)$|(^|\/)fish_history$|\.(?:p12|pfx|jks|keystore)$|^\/run\/host(\/|$)|^\/run\/user\/\d+(\/|$)|^\/run\/(?:dbus|systemd|pcscd|avahi-daemon|\.heim_org[\w.-]*)(\/|$)|^\/var\/log\/journal(\/|$)|^\/var\/lib\/systemd\/coredump(\/|$)/i;
 // What the `ls` tool may not list: the stores and key files of the base list,
 // not the composed name rules below (a project's `src/credentials/`).
 export const DENY_LIST = DENY_READ_BASE;

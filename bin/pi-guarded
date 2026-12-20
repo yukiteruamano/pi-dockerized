@@ -22,6 +22,19 @@ set -e # Exit on first error
 #                                  (--since 7d, --rule ID, --verdict deny|ask,
 #                                  --project DIR, --json, --export-corpus;
 #                                  --audit --help lists them)
+#   pi-guarded --explain [OPTIONS] CMD
+#                                  why a shell command would be allowed, asked
+#                                  about or refused (--json, --cwd DIR); no
+#                                  sandbox, no Pi
+#   pi-guarded --rules [--json]    the built-in rules with their action
+#                                  intents and the vendored pattern counts in
+#                                  this policy mode
+#   pi-guarded --status [--json]   the effective policy, install, settings,
+#                                  environment, audit log and rule counts
+#                                  (read-only; no sandbox, no project)
+#   pi-guarded --doctor [--json]   the preflight and the session diagnostics
+#                                  without the end-to-end check (--json needs
+#                                  no color text; the check itself is --check)
 #   pi-guarded --shell [BASH ARGS] bash in the same sandbox (debugging;
 #                                  e.g. --shell -c 'findmnt -R /')
 #   pi-guarded --dry-run [ARGS]    print the bwrap command instead of running it
@@ -517,6 +530,13 @@ ENV_PASS=(TERM COLORTERM TERM_PROGRAM TERM_PROGRAM_VERSION COLORFGBG LANG LC_ALL
     LC_TELEPHONE LC_MEASUREMENT LC_IDENTIFICATION CHARSET
     EDITOR VISUAL PAGER LESS LS_COLORS LSCOLORS)
 DEFAULT_PASS_COUNT=${#ENV_PASS[@]}
+# Guard configuration lists (config only; auto.conf never sets them).
+DESTRUCTIVE_ALLOW_PATHS=()
+SECRET_DENY_PATHS=()
+RULE_OFF=()
+RULE_MESSAGES=()
+WRAPPER_PASS=()
+TOOL_COMMAND=()
 # Variables that name a directory (`:`-separated for GOPATH): passed only
 # when every directory they name is visible in the sandbox, so a tool never
 # gets pointed at a place that is hidden or empty there.
@@ -735,6 +755,12 @@ load_config_file() {
         agent.rw) AGENT_RW+=("$value") ;;
         agent.tmp) AGENT_TMP+=("$value") ;;
         hide) HIDE+=("$value") ;;
+        destructive.allow_paths) DESTRUCTIVE_ALLOW_PATHS+=("$value") ;;
+        secret.deny_paths) SECRET_DENY_PATHS+=("$value") ;;
+        rule.off) RULE_OFF+=("$value") ;;
+        rule.message) RULE_MESSAGES+=("$value") ;;
+        wrapper.pass) WRAPPER_PASS+=("$value") ;;
+        tool.command) TOOL_COMMAND+=("$value") ;;
         *) die "$E_CONFIG" "$where: unknown key '$key'" ;;
         esac
     done <"$file"
@@ -804,7 +830,8 @@ apply_system_floors() {
 # compares a config with. A key load_config_file accepts is in one of them
 # (tests/pi-guarded.test.sh checks it).
 # shellcheck disable=SC2034 # read by autoinstall.sh
-CONFIG_LIST_KEYS=(env.pass mount.ro mount.rw mount.tool config.ro config.rw agent.rw agent.tmp hide)
+CONFIG_LIST_KEYS=(env.pass mount.ro mount.rw mount.tool config.ro config.rw agent.rw agent.tmp hide
+    destructive.allow_paths secret.deny_paths rule.off rule.message wrapper.pass tool.command)
 setting_defaults() {
     printf 'setting.security_policy=%s\n' "$SECURITY_POLICY"
     printf 'setting.allowed_tools=%s\n' "$ALLOWED_TOOLS"
@@ -942,12 +969,129 @@ dotenv_agent_key() {
     return 1
 }
 
+# The guard's own configuration: expand ~ against HOME_REAL, canonicalize.
+# shellcheck disable=SC2088 # a literal ~ from the config, expanded here
+config_path_expand() {
+    local raw="$1"
+    case "$raw" in
+    "~") printf '%s' "$HOME_REAL" ;;
+    "~/"*) printf '%s/%s' "$HOME_REAL" "${raw#\~/}" ;;
+    *) printf '%s' "$raw" ;;
+    esac
+}
+canonical_config_paths() {
+    local raw p first=true
+    for raw in "$@"; do
+        p=$(config_path_expand "$raw")
+        p=$(canonical "$p")
+        if [ "$first" = true ]; then first=false; else printf '\n'; fi
+        printf '%s' "$p"
+    done
+}
+join_config_values() {
+    local value first=true
+    for value in "$@"; do
+        if [ "$first" = true ]; then first=false; else printf '\n'; fi
+        printf '%s' "$value"
+    done
+}
+# Export the accepted guard configuration lists to a child (explain/rules/
+# status CLIs). The guard reads them once at session load; there is no live
+# reload.
+export_guard_config_env() {
+    local allow deny disabled messages wrappers tools
+    allow=$(canonical_config_paths "${DESTRUCTIVE_ALLOW_PATHS[@]}")
+    deny=$(canonical_config_paths "${SECRET_DENY_PATHS[@]}")
+    disabled=$(join_config_values "${RULE_OFF[@]}")
+    messages=$(join_config_values "${RULE_MESSAGES[@]}")
+    wrappers=$(join_config_values "${WRAPPER_PASS[@]}")
+    tools=$(join_config_values "${TOOL_COMMAND[@]}")
+    export PI_DOCKERIZED_DESTRUCTIVE_ALLOW_PATHS="$allow"
+    export PI_DOCKERIZED_SECRET_DENY_PATHS="$deny"
+    export PI_DOCKERIZED_DISABLED_RULES="$disabled"
+    export PI_DOCKERIZED_RULE_MESSAGES="$messages"
+    export PI_DOCKERIZED_TRANSPARENT_WRAPPERS="$wrappers"
+    export PI_DOCKERIZED_COMMAND_TOOLS="$tools"
+}
+# A problem with one destructive.allow_paths or secret.deny_paths entry, or
+# nothing (the path is accepted).
+# shellcheck disable=SC2088 # a literal ~/ prefix in the config syntax
+config_path_problem() { # kind raw
+    local kind="$1" raw="$2" label p n root rn
+    if [ "$kind" = allow ]; then label="destructive.allow_paths"; else label="secret.deny_paths"; fi
+    if [ -z "$raw" ] || [[ "$raw" == *[$'\001'-$'\037'$'\177']* ]]; then
+        printf "%s: path is empty or has control characters\n" "$label"
+        return 0
+    fi
+    case "$raw" in
+    "~") p="$HOME_REAL" ;;
+    "~/"*) p="$HOME_REAL/${raw#\~/}" ;;
+    "~"*)
+        printf "%s '%s': use ~ or ~/...\n" "$label" "$raw"
+        return 0
+        ;;
+    /*) p="$raw" ;;
+    *) printf "%s '%s': must be absolute or start with ~/\n" "$label" "$raw"; return 0 ;;
+    esac
+    case "$raw" in
+    *'*'* | *'?'* | *'['*) printf "%s '%s': globs are not allowed\n" "$label" "$raw"; return 0 ;;
+    esac
+    n=$(canonical "$p")
+    if [ "$n" = / ]; then
+        printf "%s '%s': cannot be /\n" "$label" "$raw"
+        return 0
+    fi
+    if [ "$n" = "$HOME_REAL" ] || within "$HOME_REAL" "$n"; then
+        printf "%s '%s': cannot be the home directory or a path above it\n" "$label" "$raw"
+        return 0
+    fi
+    if [ -n "$HOST_HOME_REAL" ] && { [ "$n" = "$HOST_HOME_REAL" ] || within "$HOST_HOME_REAL" "$n"; }; then
+        printf "%s '%s': cannot be the host home directory or a path above it\n" "$label" "$raw"
+        return 0
+    fi
+    if [ "$kind" = allow ]; then
+        for root in "$CONFIG_DIR" "$STATE_DIR" "$DATA_DIR" "$SYSTEM_DIR" "$AUDIT_DIR"; do
+            rn=$(canonical "$root")
+            if [ "$n" = "$rn" ] || within "$n" "$rn" || within "$rn" "$n"; then
+                printf "%s '%s': cannot touch the guard's own directories\n" "$label" "$raw"
+                return 0
+            fi
+        done
+    fi
+    return 0
+}
+# True when config sets a guard list key that must be validated.
+config_has_guard_lists() {
+    [ "${#DESTRUCTIVE_ALLOW_PATHS[@]}" -gt 0 ] || [ "${#SECRET_DENY_PATHS[@]}" -gt 0 ] ||
+        [ "${#RULE_OFF[@]}" -gt 0 ] || [ "${#RULE_MESSAGES[@]}" -gt 0 ] ||
+        [ "${#WRAPPER_PASS[@]}" -gt 0 ] || [ "${#TOOL_COMMAND[@]}" -gt 0 ]
+}
+
 # What the launcher refuses in the config's lists, one message per line
 # (nothing: all accepted): `env` the env.pass names, `agent` the agent.rw and
-# agent.tmp entries. check_env_config and build_bwrap_args stop at the first;
-# autoinstall.sh --diff lists every one.
+# agent.tmp entries, `paths` the destructive.allow_paths and secret.deny_paths
+# entries, `rules` rule.off / rule.message / wrapper.pass / tool.command.
+# check_env_config and build_bwrap_args stop at the first; autoinstall.sh --diff
+# lists every one.
 config_list_problems() {
-    local name forced ok
+    local name forced ok raw
+    if [ "$1" = paths ]; then
+        for raw in "${DESTRUCTIVE_ALLOW_PATHS[@]}"; do config_path_problem allow "$raw"; done
+        for raw in "${SECRET_DENY_PATHS[@]}"; do config_path_problem secret "$raw"; done
+        return 0
+    fi
+    if [ "$1" = rules ]; then
+        [ "${#RULE_OFF[@]}" -gt 0 ] || [ "${#RULE_MESSAGES[@]}" -gt 0 ] ||
+            [ "${#WRAPPER_PASS[@]}" -gt 0 ] || [ "${#TOOL_COMMAND[@]}" -gt 0 ] || return 0
+        local helper="$GUARD_SRC/guard-config-check.mjs" args=() item
+        [ -f "$helper" ] || return 0
+        for item in "${RULE_OFF[@]}"; do args+=(--rule-off "$item"); done
+        for item in "${RULE_MESSAGES[@]}"; do args+=(--rule-message "$item"); done
+        for item in "${WRAPPER_PASS[@]}"; do args+=(--wrapper "$item"); done
+        for item in "${TOOL_COMMAND[@]}"; do args+=(--tool "$item"); done
+        node_clean "$helper" "${args[@]}" 2>/dev/null || true
+        return 0
+    fi
     if [ "$1" = env ]; then
         for name in "${ENV_PASS[@]}"; do
             if ! [[ "$name" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
@@ -987,6 +1131,8 @@ check_env_config() {
     DOTENV_ENV_COUNT=0
     local problems
     problems=$(config_list_problems env)
+    [ -z "$problems" ] || die "$E_CONFIG" "${problems%%$'\n'*}"
+    problems=$(config_list_problems paths; config_list_problems rules)
     [ -z "$problems" ] || die "$E_CONFIG" "${problems%%$'\n'*}"
     # setting.dotenv=env: the project's own .env first, so the env file
     # (yours) wins. It is the repository's file: a line that is no plain
@@ -1054,8 +1200,11 @@ check_env_config() {
 
 # --- arguments -----------------------------------------------------------------
 MODE=run
+JSON_OUTPUT=false
 DRY_RUN=false
 PI_ARGS=()
+STATUS_ARGS=()
+STATUS_ALLOW_FILE=""
 # The header of this file, from its fourth line to the first that is no comment.
 usage() { awk 'NR > 3 && /^#/ { sub(/^# ?/, ""); print; next } NR > 3 { exit }' "${BASH_SOURCE[0]}"; }
 parse_args() {
@@ -1066,6 +1215,24 @@ parse_args() {
             MODE=audit
             shift
             break
+            ;;
+        --explain)
+            MODE=explain
+            shift
+            break
+            ;;
+        --rules)
+            MODE=rules
+            shift
+            break
+            ;;
+        --status) MODE=status ;;
+        --doctor) MODE=doctor ;;
+        --json)
+            case "$MODE" in
+            status | doctor) JSON_OUTPUT=true ;;
+            *) die "$E_CONFIG" "--json goes with --status or --doctor" ;;
+            esac
             ;;
         --shell) MODE=shell ;;
         --dry-run) DRY_RUN=true ;;
@@ -1084,8 +1251,14 @@ parse_args() {
         shift
     done
     PI_ARGS=("$@")
+    case "$MODE" in
+    status | doctor)
+        [ "${#PI_ARGS[@]}" -eq 0 ] || die "$E_CONFIG" "--$MODE takes no arguments"
+        return 0
+        ;;
+    esac
     # --audit takes the reader's options, --shell bash's: none of them is Pi's.
-    case "$MODE" in audit | shell) return 0 ;; esac
+    case "$MODE" in audit | shell | explain | rules) return 0 ;; esac
     local arg
     for arg in "${PI_ARGS[@]}"; do
         case "$arg" in
@@ -2650,6 +2823,19 @@ launch_env() {
     LAUNCH_ENV[JITI_FS_CACHE]=false
     LAUNCH_ENV[PI_DOCKERIZED_POLICY]="$SECURITY_POLICY"
     LAUNCH_ENV[PI_DOCKERIZED_ALLOWED_TOOLS]="$ALLOWED_TOOLS"
+    # Guard configuration lists (config only; read once when the guard loads).
+    [ "${#DESTRUCTIVE_ALLOW_PATHS[@]}" -gt 0 ] &&
+        LAUNCH_ENV[PI_DOCKERIZED_DESTRUCTIVE_ALLOW_PATHS]="$(canonical_config_paths "${DESTRUCTIVE_ALLOW_PATHS[@]}")"
+    [ "${#SECRET_DENY_PATHS[@]}" -gt 0 ] &&
+        LAUNCH_ENV[PI_DOCKERIZED_SECRET_DENY_PATHS]="$(canonical_config_paths "${SECRET_DENY_PATHS[@]}")"
+    [ "${#RULE_OFF[@]}" -gt 0 ] &&
+        LAUNCH_ENV[PI_DOCKERIZED_DISABLED_RULES]="$(join_config_values "${RULE_OFF[@]}")"
+    [ "${#RULE_MESSAGES[@]}" -gt 0 ] &&
+        LAUNCH_ENV[PI_DOCKERIZED_RULE_MESSAGES]="$(join_config_values "${RULE_MESSAGES[@]}")"
+    [ "${#WRAPPER_PASS[@]}" -gt 0 ] &&
+        LAUNCH_ENV[PI_DOCKERIZED_TRANSPARENT_WRAPPERS]="$(join_config_values "${WRAPPER_PASS[@]}")"
+    [ "${#TOOL_COMMAND[@]}" -gt 0 ] &&
+        LAUNCH_ENV[PI_DOCKERIZED_COMMAND_TOOLS]="$(join_config_values "${TOOL_COMMAND[@]}")"
     # The audit log; "off" (not a path) when its directory cannot be used.
     if [ "$AUDIT_ON" = true ]; then
         LAUNCH_ENV[PI_DOCKERIZED_AUDIT_FILE]="$AUDIT_DIR/$AUDIT_NAME"
@@ -3278,6 +3464,41 @@ e2e_check() {
     return 0
 }
 
+# Fills STATUS_ARGS (the facts status-report.mjs prints) and STATUS_ALLOW_FILE
+# from the launcher's variables. Read-only: checks the settings file and reads
+# the caller's environment; creates nothing.
+gather_status_args() {
+    local settings_ok=true settings_detail="" settings_out missing="" name i
+    if ! settings_out=$(node_clean "$SUPPORT_DIR/ext-agent.mjs" --base "$SUPPORT_DIR/settings.base.json" check "$AGENT_DIR/settings.json" 2>&1); then
+        settings_ok=false
+        settings_detail=$(strip_ctl "${settings_out%%$'\n'*}")
+    fi
+    read_caller_env
+    for ((i = DEFAULT_PASS_COUNT; i < ${#ENV_PASS[@]}; i++)); do
+        name="${ENV_PASS[$i]}"
+        [ -n "${CALLER_ENV[$name]+x}" ] || missing+="${missing:+, }$name"
+    done
+    STATUS_ALLOW_FILE=""
+    [ -f "$CONFIG_DIR/allow.json" ] && STATUS_ALLOW_FILE="$CONFIG_DIR/allow.json"
+    STATUS_ARGS=(
+        --policy-effective "$SECURITY_POLICY"
+        --policy-requested "${POLICY_REQUESTED:-$SECURITY_POLICY}"
+        --system-floor "$([ "$SYSTEM_MODE" = true ] && printf '%s' "$FLOOR_POLICY" || true)"
+        --install-mode "$([ "$SYSTEM_MODE" = true ] && printf 'system' || printf 'user')"
+        --guard-path "$GUARD_SRC"
+        --system-dir "$SUPPORT_DIR"
+        --settings-ok "$settings_ok"
+        --settings-detail "$settings_detail"
+        --git-hardening "$GIT_HARDENING"
+        --allowed-tools "$ALLOWED_TOOLS"
+        --dotenv "$DOTENV"
+        --env-path "$ENV_FILE"
+        --env-pass-missing "$missing"
+        --audit-dir "$AUDIT_DIR"
+        --audit-name "$AUDIT_NAME"
+    )
+}
+
 # --- main ---------------------------------------------------------------------------
 main() {
     # With a system install, only its root-owned launcher runs: a user-mode
@@ -3306,7 +3527,55 @@ main() {
         *) die "$E_CONFIG" "--policy must be strict, balanced or off" ;;
         esac
     fi
+    POLICY_REQUESTED="$SECURITY_POLICY"
     apply_system_floors
+    if [ "$SECURITY_POLICY" = strict ] && [ "${#RULE_OFF[@]}" -gt 0 ]; then
+        die "$E_CONFIG" "rule.off cannot be used with the strict policy; remove rule.off from $CONFIG_FILE"
+    fi
+    if [ "$MODE" = status ]; then
+        # Read-only state report: no sandbox, no project, no preflight (a
+        # config error exits 2). System mode checks ownership first.
+        local list_problems status_code=0
+        list_problems=$(config_list_problems env; config_list_problems agent; config_list_problems paths; config_list_problems rules)
+        [ -z "$list_problems" ] || die "$E_CONFIG" "${list_problems%%$'\n'*}"
+        command -v node >/dev/null 2>&1 || die "$E_GUARD" "node not found"
+        [ -f "$GUARD_SRC/status-report.mjs" ] || die "$E_GUARD" "$GUARD_SRC/status-report.mjs is missing; reinstall the guard"
+        [ "$SYSTEM_MODE" = true ] && lock_check
+        gather_status_args
+        local -a status_extra=()
+        [ "$JSON_OUTPUT" = true ] && status_extra+=(--json)
+        (
+            export PI_DOCKERIZED_ALLOW_FILE="$STATUS_ALLOW_FILE"
+            export_guard_config_env
+            node_clean "$GUARD_SRC/status-report.mjs" "${STATUS_ARGS[@]}" "${status_extra[@]}"
+        ) || status_code=$?
+        return "$status_code"
+    fi
+    if [ "$MODE" = explain ] || [ "$MODE" = rules ]; then
+        # Offline lookups against the installed guard: no sandbox, no project,
+        # no preflight (a config error still exits 2). The guard reads the
+        # effective policy and allow file through the same PI_DOCKERIZED_*
+        # names a session uses, set here and never taken from the caller.
+        local cli="explain-cli.mjs" cli_status=0 allow_file="" git_value=1 guard_problems
+        guard_problems=$(config_list_problems paths; config_list_problems rules)
+        [ -z "$guard_problems" ] || die "$E_CONFIG" "${guard_problems%%$'\n'*}"
+        [ "$MODE" = rules ] && cli="rules-cli.mjs"
+        command -v node >/dev/null 2>&1 || die "$E_GUARD" "node not found"
+        [ -f "$GUARD_SRC/$cli" ] || die "$E_GUARD" "$GUARD_SRC/$cli is missing; reinstall the guard"
+        [ "$SYSTEM_MODE" = true ] && lock_check
+        [ -f "$CONFIG_DIR/allow.json" ] && allow_file="$CONFIG_DIR/allow.json"
+        [ "$GIT_HARDENING" = true ] || git_value=0
+        (
+            export PI_DOCKERIZED_POLICY="$SECURITY_POLICY"
+            export PI_DOCKERIZED_GIT_HARDENING="$git_value"
+            export PI_DOCKERIZED_ALLOWED_TOOLS="$ALLOWED_TOOLS"
+            export PI_DOCKERIZED_ALLOW_FILE="$allow_file"
+            export PI_DOCKERIZED_TEST=""
+            export_guard_config_env
+            node_clean "$GUARD_SRC/$cli" "${PI_ARGS[@]}"
+        ) || cli_status=$?
+        return "$cli_status"
+    fi
     CURRENT_USER=$(id -un)
 
     resolve_project
@@ -3324,13 +3593,29 @@ main() {
     trap 'exit 143' TERM
     build_bwrap_args
     collect_env_pass
-    summary
+    [ "$JSON_OUTPUT" = true ] || summary
 
     local -a cmd
     case "$MODE" in
     check)
         doctor
         e2e_check always
+        info "preflight passed"
+        return 0
+        ;;
+    doctor)
+        if [ "$JSON_OUTPUT" = true ]; then
+            local doc_text
+            doc_text=$(doctor 2>&1) || true
+            gather_status_args
+            (
+                export PI_DOCKERIZED_ALLOW_FILE="$STATUS_ALLOW_FILE"
+                export_guard_config_env
+                printf '%s\n' "$doc_text" | node_clean "$GUARD_SRC/status-report.mjs" --doctor --json "${STATUS_ARGS[@]}"
+            )
+            return $?
+        fi
+        doctor
         info "preflight passed"
         return 0
         ;;

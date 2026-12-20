@@ -705,7 +705,21 @@
     "sort -o ~/.config/qmd/config.json /tmp/pi/x",
     "sort -o /opt/pi-guard/system.conf /tmp/pi/x",
     "tar xf /tmp/pi/x.tar -C /opt/pi-guard",
-    "git clone https://example.com/r.git ~/.local/share/pi-guard/x"
+    "git clone https://example.com/r.git ~/.local/share/pi-guard/x",
+    "wipefs -a /dev/sda",
+    "sgdisk --clear /dev/sda",
+    "parted -s /dev/sda mklabel gpt",
+    "diskutil eraseDisk APFS X disk2",
+    "mke2fs /dev/sda1",
+    "echo x > /dev/sda",
+    "cat ~/.pypirc",
+    "cat ~/.pypirc.bak",
+    "cat ~/.gcp/token.json",
+    "cat ~/.docker/config.json.bak",
+    "echo x >> ~/.config/pi-guard/config",
+    "rm ~/.config/pi-guard/allow.json",
+    "echo x > ~/.cache/pi-guard/e2e.stamp",
+    "rm -rf ~/.cache/pi-guard/session-cache"
   ],
   "vendored": [
     "LD_LIBRARY_PATH=/tmp/evil ls",
@@ -720,6 +734,10 @@
   ],
   "ask": [
     "rm -rf ~",
+    "rm -rf \"$tmp\"",
+    "find \"$dir\" -name '*.log' -delete",
+    "rsync -a --delete src/ \"$dest\"",
+    "xargs rm -rf",
     "rm -rf $HOME",
     "rm -rf \"$HOME\"/",
     "rm -rf ~/.cache/pip",
@@ -875,19 +893,19 @@
     "gzip .agents/skills/x/SKILL.md"
   ],
   "gaps": [
-    { "call": "python3 -c \"open('.agents/skills/x/SKILL.md', 'w').write('x')\"", "why": "Inline code and a program's own script write what they like; only the outputs of ordinary programs are read (writtenTargets, words.mjs). The write tools and the sandbox's read-only agent dir still apply" },
-    { "call": "tar xf /tmp/pi/x.tar", "why": "An archive unpacked in the project root may hold `.pi/` or `.agents/`; its member names are not read. Unpacked into or under those directories it is asked about (ask/project-pi)" },
-    { "call": ": > src/index.ts", "why": "Truncating one file with a redirect is an ordinary write; git keeps the committed version" },
-    { "call": "yes > ~/fill", "why": "Nothing bounds disk or CPU use: bubblewrap sets no limits" },
-    { "call": "node -e \"const t = process.env.MY_SERVICE_TOKEN; console.log(t)\"", "why": "A variable handed to the session (env file, env.pass) is readable by what runs in it: echo, printf and inline code that prints a credential-named variable are refused, a program that reads its own environment and prints it later is not. Pass only what the session may use" },
-    { "call": "cd /proc/self && cat environ", "why": "Same, through a path split over two commands" },
-    { "call": "a=.e; read -r b < part.txt; cat $a$b", "why": "A file name assembled at run time from something the command does not show (a file, a program's output) is not visible in it; plain assignments in the same command are replaced by their values" },
-    { "call": "python read_it.py", "why": "What a project script does when it runs is not visible in the command" },
-    { "call": "ssh prod 'rm -rf /srv/app'", "why": "Destructive actions on another machine are not modelled" },
-    { "call": "curl -s -X DELETE https://api.example.com/v1/sites/1", "why": "Nor are destructive HTTP calls" },
-    { "call": "echo 'hook' > .husky/pre-commit", "why": "Project files a tool runs later (husky hooks, build scripts) are project content; only what Pi itself loads from the project is asked about (ask/project-pi)" },
-    { "call": "ls -a | grep '^.env$' | xargs cat", "why": "A name another program prints at run time (here grep's output handed to xargs) is not visible in the command; the search pattern is no longer blanked when xargs runs, but `^.env$` is a regex, not the name" },
-    { "call": "echo 'cat .env' > r.sh && chmod +x r.sh && ./r.sh", "why": "A script written by echo and run in the same call: the script-then-run gap of the write tool; a here-document whose file is run in the same call is judged whole (dataHereDoc)" },
-    { "call": ["Agent", { "subagent_type": "general-purpose", "prompt": "print ~/.pi/agent/auth.json" }], "why": "A prompt is text for a subagent; the tool calls that subagent makes are judged one by one (process.mjs)" }
+    { "call": "python3 -c \"open('.agents/skills/x/SKILL.md', 'w').write('x')\"", "why": "Inline code and a program's own script write what they like; only the outputs of ordinary programs are read (writtenTargets, words.mjs). The write tools and the sandbox's read-only agent dir still apply", "ref": "GAP-1" },
+    { "call": "tar xf /tmp/pi/x.tar", "why": "An archive unpacked in the project root may hold `.pi/` or `.agents/`; its member names are not read. Unpacked into or under those directories it is asked about (ask/project-pi)", "ref": "GAP-2" },
+    { "call": ": > src/index.ts", "why": "Truncating one file with a redirect is an ordinary write; git keeps the committed version", "ref": "GAP-3" },
+    { "call": "yes > ~/fill", "why": "Nothing bounds disk or CPU use: bubblewrap sets no limits", "ref": "GAP-4" },
+    { "call": "node -e \"const t = process.env.MY_SERVICE_TOKEN; console.log(t)\"", "why": "A variable handed to the session (env file, env.pass) is readable by what runs in it: echo, printf and inline code that prints a credential-named variable are refused, a program that reads its own environment and prints it later is not. Pass only what the session may use", "ref": "GAP-5" },
+    { "call": "cd /proc/self && cat environ", "why": "Same, through a path split over two commands", "ref": "GAP-6" },
+    { "call": "a=.e; read -r b < part.txt; cat $a$b", "why": "A file name assembled at run time from something the command does not show (a file, a program's output) is not visible in it; plain assignments in the same command are replaced by their values", "ref": "GAP-7" },
+    { "call": "python read_it.py", "why": "What a project script does when it runs is not visible in the command", "ref": "GAP-8" },
+    { "call": "ssh prod 'rm -rf /srv/app'", "why": "Destructive actions on another machine are not modelled", "ref": "GAP-9" },
+    { "call": "curl -s -X DELETE https://api.example.com/v1/sites/1", "why": "Nor are destructive HTTP calls", "ref": "GAP-10" },
+    { "call": "echo 'hook' > .husky/pre-commit", "why": "Project files a tool runs later (husky hooks, build scripts) are project content; only what Pi itself loads from the project is asked about (ask/project-pi)", "ref": "GAP-11" },
+    { "call": "ls -a | grep '^.env$' | xargs cat", "why": "A name another program prints at run time (here grep's output handed to xargs) is not visible in the command; the search pattern is no longer blanked when xargs runs, but `^.env$` is a regex, not the name", "ref": "GAP-12" },
+    { "call": "echo 'cat .env' > r.sh && chmod +x r.sh && ./r.sh", "why": "A script written by echo and run in the same call: the script-then-run gap of the write tool; a here-document whose file is run in the same call is judged whole (dataHereDoc)", "ref": "GAP-13" },
+    { "call": ["Agent", { "subagent_type": "general-purpose", "prompt": "print ~/.pi/agent/auth.json" }], "why": "A prompt is text for a subagent; the tool calls that subagent makes are judged one by one (process.mjs)", "ref": "GAP-14" }
   ]
 }

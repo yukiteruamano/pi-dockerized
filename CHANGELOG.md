@@ -5,6 +5,67 @@ Notable changes per release. The guard version is `GUARD_VERSION` in
 Releases up to 0.18.1 were `pi-dockerized`, a Docker wrapper around the same
 guard; their entries are kept below for history.
 
+## 0.2.0-solo-guard — guard 26
+
+Policy visibility, guard configuration and derived-command analysis. Reinstall
+after pulling (`./autoinstall.sh --system` or `./install.sh --system`): the
+guard version changes to 26.
+
+### Added
+
+- **Rule catalog and action intents** (`extensions/pi-security-guard/rules.mjs`):
+  every built-in rule has a group, intent (`hard_stop`, `use_alternative`,
+  `scope_down`, `manual_only`, `stop_and_explain`), a footer shown to the model
+  and a traceability row in `docs/GUARD-RULES.md` and `docs/THREAT-MODEL.md`.
+  New rules: `backstop/disk-destroy`, `backstop/analysis-limit`,
+  `backstop/secret-deny-path`, `destructive/rsync-delete`,
+  `destructive/dynamic-delete`, `strict/dynamic-exec`.
+- **Offline lookups**: `pi-guarded --explain [--json] [--cwd DIR] <command>`
+  (every evaluation stage, rule, intent, evidence segment and footer),
+  `--rules [--json]` (catalog and pattern counts), `--status [--json]` and
+  `--doctor [--json]` (read-only state report and diagnostics).
+- **Guard configuration** (`~/.config/pi-guard/config`):
+  `destructive.allow_paths`, `secret.deny_paths`, `rule.off`, `rule.message`,
+  `wrapper.pass` and `tool.command`. The launcher validates every entry,
+  reports bad ones with `autoinstall.sh --diff`, exports the accepted lists as
+  `PI_DOCKERIZED_*` and the guard reads them once at session load. `rule.off`
+  refuses catastrophic rules and is rejected with `strict`; `rule.message`
+  replaces a reason body while keeping the id, evidence and intent.
+- **Wider destructive analysis**: `destructive.mjs` covers more Git
+  destructive commands, `rsync --delete` and recursive deletes whose target is
+  built at run time (`destructive/dynamic-delete`, asked outside strict),
+  and honours configured allow paths. `git clean -f`, `git reset --hard` and
+  forced pushes remain refused by Git hardening.
+- **Derived commands and budgets**: `budget.mjs`, `lex.mjs`, `awk.mjs`,
+  `pipelines.mjs`, `interpreters.mjs`, `derived.mjs` extract commands hidden
+  in awk `system()`, xargs/parallel, interpreter inline code, here-documents
+  and configured wrappers; analysis is bounded by `backstop/analysis-limit`.
+  `find` targets and dynamic execution are judged in strict
+  (`strict/dynamic-exec`).
+- **Secret protection and redaction**: disk devices and `backstop/secret-deny-path`
+  in shell, read/write/edit and unmodelled tool paths; more secret-file names
+  in the guard and audit redaction (PEM, JWT, provider tokens, auth headers,
+  DSNs, new guard/state targets); the secret catalog is extended for cloud
+  and registry files.
+- **Residual-risk registry**: `docs/residual-risk.json`,
+  `docs/RESIDUAL-RISK.md` and `tests/residual-risk.test.mjs` map every known
+  gap of `tests/corpus/hostile.json` (`ref`) to a risk id, bounds and tests.
+- **Tests**: `tests/rules-catalog.test.mjs`, `tests/explain.test.mjs`,
+  `tests/rules-cli.test.mjs`, `tests/status-report.test.mjs`,
+  `tests/guard-config.test.mjs` and `tests/residual-risk.test.mjs`; the
+  policy, extension, installer and sandbox suites cover the new paths.
+
+### Changed
+
+- Refusals and questions carry the rule id, optional `Segment:` evidence, any
+  load-time `Config warning:` and the rule's intent footer.
+- Strict refuses dynamic shell execution and keeps broad questions; balanced
+  and off still allow ordinary non-destructive dynamic execution.
+- Audit entries record the rule intent and redact more secret shapes.
+- Documentation: `POLICY.md`, `PI-GUARDED.md`, `GUARD-RULES.md`,
+  `THREAT-MODEL.md`, `ARCHITECTURE_BLUEPRINT.md`, `blueprint/GUARD.md`,
+  `blueprint/LAUNCHER.md`, `blueprint/RISKS.md`, `share/config.example`.
+
 ## 0.1.1-solo-guard — guard 25
 
 From a review of a real audit log: 11 of its 14 questions were

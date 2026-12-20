@@ -193,6 +193,42 @@ setting.ssh_agent=false
 # gets a private /tmp with /tmp/pi as its scratch dir).
 # hide=/var/log
 
+# Guard configuration: paths (repeatable; absolute or ~/..., no globs, never
+# /, the home or a parent, or the guard's own directories).
+# destructive.allow_paths: roots where a recursive delete is treated like the
+# scratch directory (no question in balanced; strict still refuses dynamic
+# targets). They never relax backstops or secret rules.
+# destructive.allow_paths=~/builds
+# secret.deny_paths: extra roots refused by every mode as
+# backstop/secret-deny-path in shell commands, the read/write tools and
+# unmodelled tool paths.
+# secret.deny_paths=~/vault
+
+# Guard rules: read once when the session loads the guard; a change applies
+# to the next session (there is no live reload).
+# rule.off=<rule-id>   disable a built-in rule (repeatable): only
+#                      non-catastrophic destructive/* rules and ask/* rules
+#                      that strict does not refuse; never backstop/*, guard/*,
+#                      strict/* or catastrophic rules (rm, find-delete, git,
+#                      dotenv-overwrite, code-delete). Refused with the strict
+#                      policy.
+# rule.message=<rule-id>: <text>   replace the reason shown for one rule
+#                      (one line, up to 400 characters; the rule id still
+#                      names the rule in the audit log and the tag).
+# rule.off=destructive/rsync-delete
+# rule.message=destructive/rm: deleting that path would lose uncommitted work; ask first
+
+# Wrappers and tools declared by you (repeatable, validated).
+# wrapper.pass=<name>  a wrapper script/command to peel like env/command:
+#                      `name git status` is judged as `git status`; reserved
+#                      names (git, rm, find, rsync, xargs, parallel, shells,
+#                      interpreters, ...) are refused.
+# tool.command=<name>[:<cwd-field>]  an extension tool whose `command` field is
+#                      a shell command (and an optional working-directory
+#                      field); built-in/modelled names are refused.
+# wrapper.pass=mywrap
+# tool.command=my_shell:workdir
+
 # The audit log: every call the guard refused or asked about, one JSON line
 # each, in ~/.local/state/pi-guard/audit.jsonl (rotated at 5 MiB). Read it
 # with `pi-guarded --audit` (--since 7d, --rule ID, --verdict deny|ask,

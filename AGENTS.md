@@ -79,7 +79,16 @@ step.
   handler, questions, allow file), `process.mjs` (the process-wide hook that
   judges sessions started without extensions, and the one dialog),
   `policy.mjs` (evaluation, `modeOptions`, `GUARD_VERSION`; verdicts: allow,
-  block, or `{ask}`, `blanket` for the strict question), `backstops.mjs`
+  block, or `{ask}`, `blanket` for the strict question), `rules.mjs` (rule
+  catalog metadata and action intents), `explain.mjs` / `explain-cli.mjs` /
+  `rules-cli.mjs` / `rule-sets.mjs` (`pi-guarded --explain`, `--rules`),
+  `guard-env.mjs` (launcher→guard config env validation), `guard-config-check.mjs`
+  (launcher validation CLI), `deny-path.mjs` (`secret.deny_paths` matching),
+  `status-report.mjs` (`--status`, `--doctor --json`), `disk.mjs` (disk
+  destruction), `budget.mjs` (per-call analysis budget), `lex.mjs`, `awk.mjs`,
+  `pipelines.mjs`, `interpreters.mjs`, `derived.mjs` (derived commands from
+  awk, xargs/parallel and interpreter inline code), `dynamic.mjs` (dynamic
+  execution for strict), `backstops.mjs`
   (mode-independent deny-lists in named groups: `named()`, `ruleId()`; text
   a command only carries: `blankGitMessages`, `blankDataWords`), `words.mjs`
   (word-level reading of a command), `destructive.mjs` (actions asked about
@@ -96,10 +105,14 @@ step.
 - `policies/` — vendored opencode-policy pattern sets;
   `scripts/refresh-policies.sh` refreshes them.
 - `tests/` — `security-guard.test.mjs` (policy, and the corpus),
-  `guard-extension.test.mjs` (wiring), `ext-agent.test.mjs` (settings),
+  `guard-config.test.mjs` (configured allow/deny paths, `rule.off`/`rule.message`,
+  wrappers, declared command tools), `guard-extension.test.mjs` (wiring),
+  `ext-agent.test.mjs` (settings),
   `pi-guarded.test.sh` (installer, sandbox and end-to-end check, user and
   system mode; skips without usable bwrap), `threat-matrix.test.mjs` (the
-  docs below against the guard and the tests), `corpus/benign.json` (calls
+  docs below against the guard and the tests), `residual-risk.test.mjs`
+  (`docs/residual-risk.json`, `docs/RESIDUAL-RISK.md`, `docs/blueprint/RISKS.md`
+  and the `gaps` of `hostile.json`), `corpus/benign.json` (calls
   that must pass, and the few kept refused with their reason),
   `corpus/hostile.json` (must be refused, asked about, and known gaps),
   `corpus/tools.json` (calls of the installed packages' tools) and
@@ -109,7 +122,9 @@ step.
 - `docs/` — `INSTALL.md` (installing, `--check`, update and removal),
   `PI-GUARDED.md` (the launcher: use, homes, dotenv files, caches, config
   keys, limits), `POLICY.md` (policy modes, destructive actions, packages,
-  `allow.json`, the audit log), `THREAT-MODEL.md` (threats, status,
+  `allow.json`, guard configuration, the audit log),
+  `RESIDUAL-RISK.md` + `residual-risk.json` (accepted residual risks and
+  known gaps, with bounds and tests), `THREAT-MODEL.md` (threats, status,
   evidence), `GUARD-RULES.md` (every rule id), `ARCHITECTURE_BLUEPRINT.md`
   and `blueprint/` (how the code works, with function names; parity with
   claude-dockerized and the residual risks).
@@ -182,6 +197,12 @@ The real install needs the user's `sudo` password; never run it unasked.
 - Functions `snake_case`, constants `UPPER_SNAKE`, locals `lower_snake`.
 - Errors: `die CODE "message"` (launcher) / `die "message"` (installers) on
   stderr; warnings on stderr.
+- `rule.off`/`rule.message`/`wrapper.pass`/`tool.command` apply only to
+disablable or declared entries (validated by the launcher and the guard);
+  `rule.off` is refused with strict and never disables backstops,
+  `destructive/rm`, `find-delete`, `git`, `dotenv-overwrite`, `code-delete` or
+  strict-denied asks. `destructive.allow_paths` never relaxes backstops or
+  secret rules; `secret.deny_paths` only adds refusals.
 - `bin/pi-guarded` must stay sourceable: top level only defines variables and
   functions.
 - `install-system.sh` runs as root: no `node`, no sourcing, nothing from the
@@ -213,7 +234,11 @@ in `config`) → `~/.config/pi-guard/config` (the user's, never rewritten) →
 `env.pass`, `mount.ro`, `mount.rw`, `mount.tool` (toolchain homes),
 `config.ro`, `config.rw` (one directory of `~/.config` by name), `agent.rw`
 (never an `AGENT_RO_FORCED` entry; the installer reads that list from the
-launcher), `agent.tmp`, `hide` (a directory or a file). A new key goes into
+launcher), `agent.tmp`, `hide` (a directory or a file), plus the guard
+configuration lists `destructive.allow_paths`, `secret.deny_paths`,
+`rule.off`, `rule.message`, `wrapper.pass`, `tool.command` (validated by the
+launcher, exported as `PI_DOCKERIZED_*` and read once by the guard at load;
+`rule.off` refused with strict). A new key goes into
 `load_config_file`, into `setting_defaults` or `CONFIG_LIST_KEYS` (what
 `autoinstall.sh --diff` compares with) and into `share/config.example`; the
 install test checks the three agree. `system.conf` accepts only `security_policy`,

@@ -83,6 +83,13 @@ import {
 } from "./shell.mjs";
 import { allowedScope, inScope, normalizeLexical } from "./scope.mjs";
 import { SITE } from "./site.mjs";
+import { intentForRule, isDisablable } from "./rules.mjs";
+import { diskDestroy } from "./disk.mjs";
+import { createBudget } from "./budget.mjs";
+import { deriveCommands } from "./derived.mjs";
+import { dynamicExecReason } from "./dynamic.mjs";
+import { denyPathInCommand, pathInDeny } from "./deny-path.mjs";
+import { RESERVED_WRAPPERS, WRAPPER_NAME } from "./guard-env.mjs";
 
 export {
   DENY_BASH,
@@ -98,7 +105,7 @@ export {
 // Bump when guard behavior changes (CI requires it to increase with any change
 // to the guard or policies/). Single source of truth: pi-guarded and the
 // installer read it through `selftest.mjs --version`; refusals carry it.
-export const GUARD_VERSION = 25;
+export const GUARD_VERSION = 26;
 
 // Longest value evaluated. Several vendored and backstop patterns scan with
 // `[^\n|;&]*`, which is quadratic on long lines. Beyond the cap the call is
@@ -595,7 +602,19 @@ export function redact(value, max = 200) {
   return masked.length > max ? `${masked.slice(0, max)}…` : masked;
 }
 
-const blocked = (reason, rule) => ({ block: true, reason, rule });
+const blocked = (reason, rule, evidence) => ({
+  block: true,
+  reason,
+  rule,
+  intent: intentForRule(rule),
+  ...(evidence ? { evidence } : {}),
+});
+
+const analysisLimitBlock = (budget) =>
+  blocked(
+    `Blocked by pi-dockerized security policy: analysis budget exceeded (${budget?.exceeded?.kind ?? "limit"} > ${budget?.exceeded?.limit ?? "?"}); simplify or split the command`,
+    "backstop/analysis-limit",
+  );
 
 const vendoredBlock = (rule) =>
   blocked(
@@ -710,6 +729,15 @@ function scanShellBackstops(command, opts, depth = 0, nest = newNest()) {
   const text = carriedTextBlanked(command, opts.isFile, messages);
   const settle = (cmd) => cmd.replace(GIT_LOCK_RM, "$1true").replace(/(^|\s)(?:""|'')(?=\s|$)/g, "$1_");
   const scanned = settle(text);
+  if (opts.secretDenyPaths?.length) {
+    const denied = denyPathInCommand(scanned, { cwd: opts.cwd, home: opts.home, denyPaths: opts.secretDenyPaths });
+    if (denied) {
+      return blocked(
+        `Blocked by pi-dockerized security policy: ${denied} is in a configured deny path (secret.deny_paths)`,
+        "backstop/secret-deny-path",
+      );
+    }
+  }
   const live = globForm(scanned);
   // A glob that could expand to a secret's name, unless its command only
   // lists or tests names (`ls -la .env*`, `eslint src/cred*`).
@@ -750,14 +778,24 @@ function scanShellBackstops(command, opts, depth = 0, nest = newNest()) {
         "backstop/too-long",
       );
     }
+    if (
+      fresh.length > 0 &&
+      opts.budget &&
+      (!opts.budget.charge("nestedForms", fresh.length) ||
+        !opts.budget.charge("nestedText", fresh.reduce((sum, form) => sum + form.length, 0)))
+    ) {
+      return analysisLimitBlock(opts.budget);
+    }
     for (const nested of fresh) {
       const hit = scanShellBackstops(nested, opts, depth + 1, nest);
-      if (hit) return hit;
+      if (hit) return hit.evidence ? hit : { ...hit, evidence: { segment: nested } };
     }
   }
   // Rules about running a program judge the literal form (quoted phrases and
   // here-doc bodies gone) unless the command parses text again as code.
   const literal = literalForm(scanned);
+  const disk = diskDestroy(literal);
+  if (disk) return blocked(`Blocked by pi-dockerized security policy: ${disk}`, "backstop/disk-destroy");
   // `find . -name ".e*" -exec cat {} +`: find expands its quoted pattern.
   if (findRuns(literal)) {
     const glob = globTargetsSecret(literal);
@@ -896,7 +934,25 @@ function scanShellBackstops(command, opts, depth = 0, nest = newNest()) {
     : secretNameLeak(literal) ||
       forms.some((form) => secretNameLeak(form, phrasePath)) ||
       (reparsed && forms.some(quotedKeyFile));
-  return leak ? refuse("backstop/key-material") : undefined;
+  if (leak) return refuse("backstop/key-material");
+  // Commands hidden inside awk programs, xargs/parallel and interpreter
+  // inline code: judged like a typed command, bounded by the call's budget.
+  const derived = deriveCommands(scanned, { budget: opts.budget, wrappers: opts.transparentWrappers });
+  if (opts.budget?.exceeded) return analysisLimitBlock(opts.budget);
+  if (opts.collected) for (const derivedCommand of derived.commands) opts.collected.add(derivedCommand);
+  if (opts.dynamic) {
+    for (const entry of derived.dynamic) {
+      if (!opts.dynamic.some((seen) => seen.kind === entry.kind && seen.reason === entry.reason)) opts.dynamic.push(entry);
+    }
+  }
+  if (depth < MAX_NESTED_DEPTH) {
+    for (const derivedCommand of derived.commands) {
+      const hit = scanShellBackstops(derivedCommand, opts, depth + 1, nest);
+      if (opts.budget?.exceeded) return analysisLimitBlock(opts.budget);
+      if (hit) return hit.evidence ? hit : { ...hit, evidence: { segment: derivedCommand } };
+    }
+  }
+  return undefined;
 }
 
 /**
@@ -1096,14 +1152,27 @@ const hostEtcLink = (path, real) => {
   return name !== undefined && real === `/run/host/etc/${name}` ? undefined : real;
 };
 
-function scanReadTargets(strings, tool, cwd) {
+function scanReadTargets(strings, tool, cwd, denyPaths = []) {
   for (const written of strings) {
     if (typeof written !== "string" || written === "") continue;
+    const landed = piToolPath(written, cwd);
+    if (denyPaths.length > 0) {
+      const realLanded = tryRealpath(landed);
+      for (const candidate of [written, landed, realLanded]) {
+        if (typeof candidate !== "string" || candidate === "") continue;
+        const denied = pathInDeny(candidate, { cwd, home: SITE.agentHome, denyPaths });
+        if (denied) {
+          return blocked(
+            `Blocked by pi-dockerized security policy: ${candidate} is in a configured deny path (secret.deny_paths)`,
+            "backstop/secret-deny-path",
+          );
+        }
+      }
+    }
     // The name-based checks judge the path as written and as Pi reads it,
     // still relative (`.env/` is `.env`): the project's own directory name
     // is never judged as a file. The agent-dir check judges where it lands.
     const named = [...new Set([written, piToolPath(written)])].filter(Boolean);
-    const landed = piToolPath(written, cwd);
     if (agentDirTarget(landed, tool, cwd)) {
       return blocked(
         `Blocked by pi-dockerized security policy: refusing to read ${written}`,
@@ -1179,7 +1248,7 @@ export function resolveWriteTarget(p, hops = { left: MAX_LINK_HOPS }) {
 // metadata. Both the literal path and where it really lands (symlinks
 // followed, dangling ones included) are checked. A leading `~` is refused:
 // the guard cannot know whether the tool expands it.
-function scanWriteTargets(strings, roots, base) {
+function scanWriteTargets(strings, roots, base, denyPaths = []) {
   // Each path as written and where Pi's write/edit tools put it (`@.git/x`,
   // `file:///…/%2egit/config`, `@~/.bashrc`).
   const paths = strings.flatMap((path) =>
@@ -1187,6 +1256,15 @@ function scanWriteTargets(strings, roots, base) {
   );
   for (const path of paths) {
     if (path === "") continue;
+    if (denyPaths.length > 0) {
+      const denied = pathInDeny(path, { cwd: base, home: SITE.agentHome, denyPaths });
+      if (denied) {
+        return blocked(
+          `Blocked by pi-dockerized security policy: ${path} is in a configured deny path (secret.deny_paths)`,
+          "backstop/secret-deny-path",
+        );
+      }
+    }
     if (!path.startsWith("/") && base === undefined) {
       return blocked(
         `Blocked by pi-dockerized security policy: relative write path with no usable project directory (use an absolute path): ${path}`,
@@ -1210,6 +1288,17 @@ function scanWriteTargets(strings, roots, base) {
         `Blocked by pi-dockerized security policy: cannot resolve the write target: ${path}`,
         "backstop/write-confinement",
       );
+    }
+    if (denyPaths.length > 0) {
+      for (const candidate of [absolute, target]) {
+        const denied = pathInDeny(candidate, { cwd: base, home: SITE.agentHome, denyPaths });
+        if (denied) {
+          return blocked(
+            `Blocked by pi-dockerized security policy: ${candidate} is in a configured deny path (secret.deny_paths)`,
+            "backstop/secret-deny-path",
+          );
+        }
+      }
     }
     const candidates = [absolute, target];
     if (candidates.some((c) => PROTECTED_WRITE_RE.test(c))) {
@@ -1342,7 +1431,7 @@ function scanUrl(value) {
  * project that exists here (it, or its directory other than `/`) are asked
  * about. `strings` are the paths as written.
  */
-function scanToolPaths(tool, strings, base, roots, exists, strict = false, unknown = false) {
+function scanToolPaths(tool, strings, base, roots, exists, strict = false, unknown = false, denyPaths = []) {
   if (strings.length > MAX_TOOL_PATHS) {
     return blocked(
       `Blocked by pi-dockerized security policy: tool "${tool}" names more than ${MAX_TOOL_PATHS} local paths in one call; split it`,
@@ -1350,7 +1439,18 @@ function scanToolPaths(tool, strings, base, roots, exists, strict = false, unkno
     );
   }
   const expanded = strings.map((path) => path.replace(/^(?:\$HOME|\$\{HOME\})(?=\/|$)/, "~"));
-  const secret = scanReadTargets(expanded, "read", base);
+  if (denyPaths.length > 0) {
+    for (const value of expanded) {
+      const denied = pathInDeny(value, { cwd: base, home: SITE.agentHome, denyPaths });
+      if (denied) {
+        return blocked(
+          `Blocked by pi-dockerized security policy: ${value} is in a configured deny path (secret.deny_paths)`,
+          "backstop/secret-deny-path",
+        );
+      }
+    }
+  }
+  const secret = scanReadTargets(expanded, "read", base, denyPaths);
   if (secret) return secret;
   // Whether such a tool reads or writes cannot be told: a start-up file, an
   // autostart entry or a guard is refused as the file tools refuse it.
@@ -1369,6 +1469,7 @@ function scanToolPaths(tool, strings, base, roots, exists, strict = false, unkno
       return {
         ask: true,
         rule: "ask/tool-git-metadata",
+        intent: intentForRule("ask/tool-git-metadata"),
         reason: `the tool ${tool} is given git metadata, which runs on the host (${written})`,
       };
     }
@@ -1386,6 +1487,7 @@ function scanToolPaths(tool, strings, base, roots, exists, strict = false, unkno
       return {
         ask: true,
         rule: "ask/tool-path-outside",
+        intent: intentForRule("ask/tool-path-outside"),
         reason: `the tool ${tool} is given a path outside the project (${written})`,
       };
     }
@@ -1403,7 +1505,7 @@ const question = (found, strict) =>
           : `Blocked by pi-dockerized security policy: ${found.reason} (refused in strict mode)`,
         found.rule,
       )
-    : { ask: true, reason: found.reason, rule: found.rule };
+    : { ask: true, reason: found.reason, rule: found.rule, intent: intentForRule(found.rule) };
 
 // The blanket question of the strict policy. `review` is the vendored rule
 // that flagged the call, if any; `sessionKey` lets the user answer for the
@@ -1412,6 +1514,7 @@ const strictAsk = (what, review, sessionKey) => ({
   ask: true,
   blanket: true,
   rule: review ? `review/${review.id}` : "strict/ask",
+  intent: intentForRule(review ? `review/${review.id}` : "strict/ask"),
   reason: review
     ? `the strict policy asks about ${what}; it is flagged by pi-policy/${review.id} (${review.reason})`
     : `the strict policy asks about ${what}`,
@@ -1419,7 +1522,7 @@ const strictAsk = (what, review, sessionKey) => ({
 });
 
 /** A tool modelled in tools.mjs: only its paths and URLs are judged. */
-function evaluateModelled({ tool, model, obj, base, roots, strict, approved, exists }) {
+export function evaluateModelled({ tool, model, obj, base, roots, strict, approved, exists, secretDenyPaths = [] }) {
   const over = collectStrings(obj).find((value) => value.length > MAX_PAYLOAD_LENGTH);
   if (over !== undefined) {
     return blocked(
@@ -1444,10 +1547,58 @@ function evaluateModelled({ tool, model, obj, base, roots, strict, approved, exi
       paths.push(value); // `file://…` or a bare path: a local file
     }
   }
-  const hit = scanToolPaths(tool, paths, base, roots, exists, strict);
+  const hit = scanToolPaths(tool, paths, base, roots, exists, strict, false, secretDenyPaths);
   if (hit) return hit;
   if (strict && model.kind === "network" && !approved) {
     return strictAsk(`the network tool ${tool}`, undefined, `tool:${tool}`);
+  }
+  return undefined;
+}
+
+const GUARD_STATE_ROOTS = [".config/pi-guard", ".cache/pi-guard", ".local/share/pi-guard", ".local/state/pi-guard"];
+
+function normalizeConfiguredPaths(paths, deny) {
+  if (!Array.isArray(paths)) return [];
+  const home = normalizeLexical(SITE.agentHome);
+  const out = [];
+  for (const raw of paths) {
+    if (typeof raw !== "string" || !raw.startsWith("/") || raw === "/" || /[\x00-\x1f\x7f]/.test(raw)) continue;
+    const p = normalizeLexical(raw);
+    if (p === "/" || p === home || home.startsWith(`${p}/`)) continue;
+    if (!deny && GUARD_STATE_ROOTS.some((rel) => {
+      const root = normalizeLexical(`${home}/${rel}`);
+      return p === root || p.startsWith(`${root}/`) || root.startsWith(`${p}/`);
+    })) continue;
+    out.push(p);
+  }
+  return out;
+}
+
+function normalizeWrappers(list) {
+  if (!Array.isArray(list)) return [];
+  return [...new Set(
+    list.filter(
+      (name) => typeof name === "string" && WRAPPER_NAME.test(name) && !RESERVED_WRAPPERS.has(name.toLowerCase()),
+    ),
+  )];
+}
+
+function commandToolFor(tool, commandTools) {
+  if (!Array.isArray(commandTools) || typeof tool !== "string" || KNOWN_TOOLS.has(tool) || toolModel(tool)) return undefined;
+  for (const entry of commandTools) {
+    let name;
+    let cwdField = "";
+    if (typeof entry === "string") {
+      const at = entry.indexOf(":");
+      name = at >= 0 ? entry.slice(0, at) : entry;
+      cwdField = at >= 0 ? entry.slice(at + 1) : "";
+    } else if (entry && typeof entry === "object") {
+      name = entry.name;
+      cwdField = typeof entry.cwdField === "string" ? entry.cwdField : "";
+    }
+    if (name !== tool || /[\s\x00-\x1f\x7f]/.test(name)) continue;
+    if (cwdField && !/^[A-Za-z_][A-Za-z0-9_-]{0,63}$/.test(cwdField)) return { name: tool };
+    return { name: tool, cwdField: cwdField || undefined };
   }
   return undefined;
 }
@@ -1476,9 +1627,13 @@ function evaluateModelled({ tool, model, obj, base, roots, strict, approved, exi
  *   allowedTools?: Iterable<string>, gitHardening?: boolean,
  *   destructive?: "ask" | "block", strict?: boolean,
  *   exists?: (path: string) => boolean,
+ *   trace?: any[], budget?: object,
+ *   destructiveAllowPaths?: string[], secretDenyPaths?: string[],
+ *   disabledRules?: string[], transparentWrappers?: string[],
+ *   commandTools?: Array<string | {{ name: string, cwdField?: string }}>,
  * }} args
  */
-export function evaluateToolCall({
+function evaluateToolCallRaw({
   tool,
   input,
   cwd,
@@ -1498,12 +1653,61 @@ export function evaluateToolCall({
   destructive = "ask",
   strict = false,
   exists = existsSync,
+  // Optional trace sink for `pi-guarded --explain`: an array to push steps
+  // into. When omitted nothing is recorded.
+  trace,
+  // Optional per-call analysis budget (budget.mjs); defaults to a fresh one.
+  budget: budgetOption,
+  // Launcher configuration (config keys / PI_DOCKERIZED_* environment).
+  destructiveAllowPaths = [],
+  secretDenyPaths = [],
+  disabledRules = [],
+  transparentWrappers = [],
+  commandTools = [],
 }) {
+  const budget = budgetOption ?? createBudget();
+  const traced = (step, result, extra = {}) => {
+    if (Array.isArray(trace)) {
+      const entry = {
+        step,
+        verdict: !result ? "allow" : result.block ? "deny" : result.ask ? "ask" : "allow",
+        ...(extra && Object.keys(extra).length > 0 ? extra : {}),
+      };
+      if (result?.rule) entry.rule = result.rule;
+      if (result?.reason) entry.reason = result.reason;
+      if (result?.intent) entry.intent = result.intent;
+      if (result?.evidence) entry.evidence = result.evidence;
+      trace.push(entry);
+    }
+    return result;
+  };
+  if (Array.isArray(trace)) {
+    trace.push({
+      step: "options",
+      verdict: "info",
+      detail: {
+        tool,
+        cwd: typeof cwd === "string" ? cwd : "",
+        strict,
+        unknownTools,
+        destructive,
+        gitHardening: gitHardening !== false,
+        allowedTools: [...allowedTools],
+      },
+    });
+  }
   const obj = input ?? {};
   // A tool is called by its name: anything else cannot be told apart.
   if (typeof tool !== "string" || tool === "") {
-    return blocked("Blocked by pi-dockerized security policy: a tool call without a tool name", "backstop/tool-name");
+    return traced(
+      "tool name",
+      blocked("Blocked by pi-dockerized security policy: a tool call without a tool name", "backstop/tool-name"),
+    );
   }
+  const allowPaths = normalizeConfiguredPaths(destructiveAllowPaths, false);
+  const denyPaths = normalizeConfiguredPaths(secretDenyPaths, true);
+  const disabled = new Set(Array.isArray(disabledRules) ? disabledRules : []);
+  const wrappers = normalizeWrappers(transparentWrappers);
 
   // Writable roots: the session working directory plus the scratch dir. Never
   // treat "/" as a writable root (a session whose directory is "/" must not
@@ -1515,11 +1719,35 @@ export function evaluateToolCall({
   const base = projectDir === "/" ? undefined : projectDir;
   const roots = [base, ...EXTRA_WRITE_ROOTS].filter((r) => typeof r === "string");
 
+  // A declared command tool: its `command` field is judged as a shell command,
+  // with an optional working-directory field when it is inside the project or
+  // the scratch roots.
+  let declaredCommand = false;
+  let commandCwd;
+  const declaredTool = commandToolFor(tool, commandTools);
+  if (declaredTool && typeof obj === "object" && typeof obj.command === "string" && obj.command.trim() !== "") {
+    declaredCommand = true;
+    if (declaredTool.cwdField) {
+      const raw = obj[declaredTool.cwdField];
+      if (typeof raw === "string" && raw.trim() !== "" && !/[\x00-\x1f\x7f]/.test(raw)) {
+        const candidate = normalizeLexical(raw.startsWith("/") ? raw : base ? `${base}/${raw}` : raw);
+        const allowed = [base, ...EXTRA_WRITE_ROOTS].filter((root) => typeof root === "string" && root !== "/");
+        if (candidate.startsWith("/") && candidate !== "/" && withinRoots(candidate, allowed)) {
+          commandCwd = candidate;
+        }
+      }
+    }
+  }
+
   const model = typeof tool === "string" ? toolModel(tool) : undefined;
   if (model) {
     const approval = toolApproval(tool, obj, collectStrings(obj), allowedTools);
-    if (approval.block) return approval.block;
-    return evaluateModelled({ tool, model, obj, base, roots, strict, approved: approval.approved, exists });
+    if (approval.block) return traced("allowed_tools scope", approval.block);
+    return traced(
+      "modelled tool",
+      evaluateModelled({ tool, model, obj, base, roots, strict, approved: approval.approved, exists, secretDenyPaths: denyPaths }),
+      { detail: { kind: model.kind } },
+    );
   }
 
   const rawStrings = inputStrings(tool, obj);
@@ -1528,7 +1756,7 @@ export function evaluateToolCall({
   const shellLike = SHELL_TOOLS.has(tool) || !known;
 
   const approval = toolApproval(tool, obj, rawStrings, allowedTools);
-  if (approval.block) return approval.block;
+  if (approval.block) return traced("allowed_tools scope", approval.block);
   const approved = approval.approved;
 
   // Cap each value first: one huge field (e.g. edit oldText under an unknown
@@ -1538,12 +1766,19 @@ export function evaluateToolCall({
   // blank runs change no verdict but feed the quadratic matchers.
   // A here-document that only writes text to a file is judged like the
   // write tool: by where it writes, not by what the text says.
-  const isShell = SHELL_TOOLS.has(tool);
+  const isShell = SHELL_TOOLS.has(tool) || declaredCommand;
+  if (Array.isArray(trace)) {
+    trace.push({ step: "tool kind", verdict: "info", detail: { known, shellLike, isShell } });
+  }
   // Nothing larger than the largest payload is transformed at all.
   if (rawStrings.some((s) => typeof s === "string" && s.length > MAX_PAYLOAD_LENGTH)) {
-    return blocked(
-      `Blocked by pi-dockerized security policy: input too long to evaluate safely (> ${MAX_PAYLOAD_LENGTH} chars in one value)`,
-      "backstop/too-long",
+    return traced(
+      "size limits",
+      blocked(
+        `Blocked by pi-dockerized security policy: input too long to evaluate safely (> ${MAX_PAYLOAD_LENGTH} chars in one value)`,
+        "backstop/too-long",
+      ),
+      { detail: "a value exceeds the payload cap" },
     );
   }
   const strings = shellLike
@@ -1554,18 +1789,27 @@ export function evaluateToolCall({
     (s) => typeof s === "string" && s.length > MAX_EVAL_LENGTH,
   );
   if (tooLongValue !== undefined) {
-    return blocked(
-      `Blocked by pi-dockerized security policy: input too long to evaluate safely (> ${MAX_EVAL_LENGTH} chars in one value); write file contents with the write tool`,
-      "backstop/too-long",
+    return traced(
+      "size limits",
+      blocked(
+        `Blocked by pi-dockerized security policy: input too long to evaluate safely (> ${MAX_EVAL_LENGTH} chars in one value); write file contents with the write tool`,
+        "backstop/too-long",
+      ),
+      { detail: `a value exceeds ${MAX_EVAL_LENGTH} chars` },
     );
   }
 
   if (joined.length > MAX_EVAL_LENGTH) {
-    return blocked(
-      `Blocked by pi-dockerized security policy: input too long to evaluate safely (${joined.length} > ${MAX_EVAL_LENGTH} chars); write file contents with the write tool`,
-      "backstop/too-long",
+    return traced(
+      "size limits",
+      blocked(
+        `Blocked by pi-dockerized security policy: input too long to evaluate safely (${joined.length} > ${MAX_EVAL_LENGTH} chars); write file contents with the write tool`,
+        "backstop/too-long",
+      ),
+      { detail: `all values exceed ${MAX_EVAL_LENGTH} chars` },
     );
   }
+  traced("size limits", undefined, { detail: "within caps" });
 
   // Data and payload values of an unknown tool are never scanned: bound them by
   // size instead, so a multi-megabyte image upload fits without reaching the
@@ -1577,9 +1821,13 @@ export function evaluateToolCall({
       ({ value, data, payload }) => (data || payload) && typeof value === "string" && value.length > MAX_PAYLOAD_LENGTH,
     );
     if (over) {
-      return blocked(
-        `Blocked by pi-dockerized security policy: ${over.payload ? "payload" : "text"} value too long (${over.value.length} > ${MAX_PAYLOAD_LENGTH} chars); split it and send it in parts`,
-        "backstop/payload-too-long",
+      return traced(
+        "size limits",
+        blocked(
+          `Blocked by pi-dockerized security policy: ${over.payload ? "payload" : "text"} value too long (${over.value.length} > ${MAX_PAYLOAD_LENGTH} chars); split it and send it in parts`,
+          "backstop/payload-too-long",
+        ),
+        { detail: "an unknown tool's data value exceeds the payload cap" },
       );
     }
   }
@@ -1587,14 +1835,22 @@ export function evaluateToolCall({
   // The vendored sets are command patterns: for an unknown tool only the
   // values that may run (a search query that says "sudo" or "nmap" runs
   // nothing).
+  const shellBase = commandCwd ? normalizeLexical(commandCwd) : base;
   const shellOpts = {
     gitHardening: gitHardening !== false,
+    budget,
+    collected: new Set(),
+    dynamic: [],
+    transparentWrappers: wrappers,
+    secretDenyPaths: denyPaths,
+    cwd: shellBase,
+    home: SITE.agentHome,
     // Whether a word of the command is a file of the project (yq's filter).
     // Without a project directory nothing can be told: it counts as one.
     isFile: (word) => {
-      if (base === undefined || word.includes("\0")) return true;
+      if (shellBase === undefined || word.includes("\0")) return true;
       try {
-        return exists(normalizeLexical(word.startsWith("/") ? word : `${base}/${word}`));
+        return exists(normalizeLexical(word.startsWith("/") ? word : `${shellBase}/${word}`));
       } catch {
         return true;
       }
@@ -1609,8 +1865,14 @@ export function evaluateToolCall({
       : strings
     : toolValues.filter(({ exec }) => exec).map(({ value }) => compactBlanks(value));
   if ((TOOL_ACTIONS.has(tool) || !known) && unsafePatterns.length > 0) {
-    const hit = scanVendored({ shellLike, strings: fileToolStrings(tool, vendoredStrings), unsafePatterns, allowPatterns });
+    const hit = traced(
+      "vendored patterns",
+      scanVendored({ shellLike, strings: fileToolStrings(tool, vendoredStrings), unsafePatterns, allowPatterns }),
+      { detail: { rules: unsafePatterns.length } },
+    );
     if (hit) return hit;
+  } else {
+    traced("vendored patterns", undefined, { detail: "not applied to this tool" });
   }
 
   const command =
@@ -1623,39 +1885,66 @@ export function evaluateToolCall({
     const rest = allowRemainder(allowPatterns, command);
     if (rest.trim() !== "") {
       const rule = matchRule(injectionPatterns, literalForm(rest));
-      if (rule) return vendoredBlock(rule);
+      if (rule) return traced("prompt-injection patterns", vendoredBlock(rule));
+      traced("prompt-injection patterns", undefined);
+    } else {
+      traced("prompt-injection patterns", undefined, { detail: "allow rules cover the command" });
     }
+  } else {
+    traced("prompt-injection patterns", undefined, { detail: "not applied to this tool" });
   }
 
   // The strings of the call that may run in a shell (destructive.mjs).
   const commands = [];
-  if (SHELL_TOOLS.has(tool)) {
+  const shellRuns = SHELL_TOOLS.has(tool) || declaredCommand;
+  if (shellRuns) {
     const hit = scanShellBackstops(command, shellOpts);
-    if (hit) return hit;
+    if (hit) {
+      const result = hit.evidence ? hit : { ...hit, evidence: { segment: command } };
+      return traced("shell backstops", result);
+    }
+    traced("shell backstops", undefined);
     commands.push(command);
-  } else if (!known) {
+  }
+  if (!SHELL_TOOLS.has(tool) && !known) {
     // Full shell backstops for what may run (a command-like key, or a tool
     // whose name says it executes); the target rules for everything else,
-    // and only the address of a remote URL.
-    for (const { value, exec, data, payload, key } of toolValues) {
+    // and only the address of a remote URL. A declared command tool's
+    // `command` field was judged above; its other values still get this scan.
+    const otherValues = declaredCommand
+      ? toolValues.filter((entry) => normalizeKey(entry.key) !== "command")
+      : toolValues;
+    let matched = false;
+    for (const { value, exec, data, payload, key } of otherValues) {
       if (value === "" || data || payload) continue;
       const form = compactBlanks(value);
       const remote = !exec && !/\s/.test(form.trim()) && OTHER_URL.test(form.trim());
       const hit = exec ? scanShellBackstops(form, shellOpts) : remote ? scanUrl(form.trim()) : scanTargets(form, key);
-      if (hit) return hit;
+      if (hit) {
+        matched = true;
+        const result = hit.evidence ? hit : { ...hit, evidence: { segment: form } };
+        return traced(exec ? "shell backstops" : "target rules", result, { detail: { value: form.slice(0, 120) } });
+      }
       if (exec) commands.push(form);
     }
+    if (!matched) traced("shell backstops / target rules", undefined);
+  }
+  for (const derivedCommand of shellOpts.collected) {
+    if (!commands.includes(derivedCommand)) commands.push(derivedCommand);
   }
 
   if (READ_TOOLS.has(tool)) {
-    const hit = scanReadTargets(readTargetStrings(tool, obj), tool, base);
+    const hit = traced("read targets", scanReadTargets(readTargetStrings(tool, obj), tool, base, denyPaths));
     if (hit) return hit;
     // The grep tool's `glob` picks which files it reads (`rg --glob`).
     const glob = tool === "grep" && typeof obj === "object" ? globReadsSecret(obj.glob) : undefined;
     if (glob) {
-      return blocked(
-        `Blocked by pi-dockerized security policy: the grep glob selects ${glob}: ${obj.glob}`,
-        "backstop/secret-glob",
+      return traced(
+        "grep glob",
+        blocked(
+          `Blocked by pi-dockerized security policy: the grep glob selects ${glob}: ${obj.glob}`,
+          "backstop/secret-glob",
+        ),
       );
     }
   }
@@ -1664,12 +1953,12 @@ export function evaluateToolCall({
   // its result shows the lines around the change): a secret it may not read
   // it may not edit either (Claude Code's Read rules cover its Edit tool).
   if (tool === "edit" && typeof obj === "object" && obj !== null && typeof obj.path === "string") {
-    const hit = scanReadTargets([obj.path], tool, base);
+    const hit = traced("read targets", scanReadTargets([obj.path], tool, base, denyPaths));
     if (hit) return hit;
   }
 
   if (WRITE_TOOLS.has(tool) && roots.length > 0) {
-    const hit = scanWriteTargets(strings, roots, base);
+    const hit = traced("write targets", scanWriteTargets(strings, roots, base, denyPaths));
     if (hit) return hit;
   }
 
@@ -1677,51 +1966,112 @@ export function evaluateToolCall({
   // the entries marked for it are refusals.
   let ask;
   const raise = (verdict) => {
-    if (verdict?.block) return verdict;
+    if (!verdict) return undefined;
+    if (verdict.rule && disabled.has(verdict.rule)) return undefined;
+    if (verdict.block) return verdict;
     ask ??= verdict;
     return undefined;
   };
 
   // The local paths a tool that is no file tool of Pi names.
   if (!known) {
-    const refusal = raise(scanToolPaths(tool, localPaths(obj), base, roots, exists, strict, true));
+    const pathVerdict = scanToolPaths(tool, localPaths(obj), base, roots, exists, strict, true, denyPaths);
+    traced("tool path rules", pathVerdict);
+    const refusal = raise(pathVerdict);
     if (refusal) return refusal;
   }
 
   // A destructive action?
-  const harm = destructiveAction({
+  let harm = destructiveAction({
     tool,
     input: obj,
     commands,
     known,
-    cwd: typeof cwd === "string" && cwd.startsWith("/") && cwd !== "/" ? cwd : undefined,
+    cwd:
+      typeof commandCwd === "string" && commandCwd !== "/"
+        ? commandCwd
+        : typeof cwd === "string" && cwd.startsWith("/") && cwd !== "/"
+          ? cwd
+          : undefined,
     gitHardening: shellOpts.gitHardening,
+    budget,
+    allowPaths,
+    disabledRules: disabled,
   });
+  if (!harm) {
+    const dynamicDelete = shellOpts.dynamic.find((entry) => /^(?:xargs|parallel)-delete$/.test(entry.kind));
+    if (dynamicDelete && !disabled.has("destructive/dynamic-delete")) {
+      harm = { rule: "destructive/dynamic-delete", reason: dynamicDelete.reason };
+    }
+  }
+  if (budget.exceeded) return traced("analysis budget", analysisLimitBlock(budget));
   if (harm) {
     if (destructive === "block") {
-      return blocked(
-        `Blocked by pi-dockerized security policy: ${harm.reason} (destructive actions are refused in strict mode)`,
-        harm.rule,
+      return traced(
+        "destructive actions",
+        blocked(
+          `Blocked by pi-dockerized security policy: ${harm.reason} (destructive actions are refused in strict mode)`,
+          harm.rule,
+        ),
       );
     }
-    ask ??= { ask: true, reason: harm.reason, rule: harm.rule };
+    traced("destructive actions", { ask: true, reason: harm.reason, rule: harm.rule });
+    ask ??= { ask: true, reason: harm.reason, rule: harm.rule, intent: intentForRule(harm.rule) };
+  } else {
+    traced("destructive actions", undefined);
+  }
+
+  // Strict refuses commands that will run something built at run time (the
+  // strict fail-closed layer); balanced/off leave the recognized ones to the
+  // checks above and the user.
+  if (strict) {
+    const dynamic = shellOpts.dynamic.find((entry) =>
+      /^(?:awk-system|interpreter-exec|xargs-shell|parallel-shell)$/.test(entry.kind),
+    );
+    if (dynamic) {
+      return traced(
+        "strict dynamic exec",
+        blocked(
+          `Blocked by pi-dockerized security policy: ${dynamic.reason} (unverifiable execution is refused in strict mode)`,
+          "strict/dynamic-exec",
+        ),
+      );
+    }
+    for (const text of commands) {
+      const reason = dynamicExecReason(text);
+      if (reason) {
+        return traced(
+          "strict dynamic exec",
+          blocked(
+            `Blocked by pi-dockerized security policy: ${reason} (unverifiable execution is refused in strict mode)`,
+            "strict/dynamic-exec",
+          ),
+        );
+      }
+    }
   }
 
   // The other questions: a push, a rebase, a download run as code, what later
   // sessions load from the project; under strict, uploads of local data.
+  let shellQuestionHit = false;
   for (const text of commands) {
     const found = shellQuestion(text, { uploads: strict });
     if (!found) continue;
-    const refusal = raise(question(found, strict));
+    shellQuestionHit = true;
+    const refusal = raise(traced("questions", question(found, strict)));
     if (refusal) return refusal;
   }
+  if (!shellQuestionHit) traced("questions", undefined, { detail: "no shell question" });
   if (WRITE_TOOLS.has(tool)) {
+    let writeQuestionHit = false;
     for (const path of strings) {
       const found = typeof path === "string" ? writeQuestion(piToolPath(path, base)) : undefined;
       if (!found) continue;
-      const refusal = raise(question(found, strict));
+      writeQuestionHit = true;
+      const refusal = raise(traced("project write questions", question(found, strict)));
       if (refusal) return refusal;
     }
+    if (!writeQuestionHit) traced("project write questions", undefined);
   }
   if (ask) return ask;
 
@@ -1730,23 +2080,47 @@ export function evaluateToolCall({
     const reviewed = fileToolStrings(tool, strings);
     const review =
       reviewPatterns.length > 0 && reviewed.length > 0 ? reviewMatch(reviewPatterns, allowPatterns, shellLike, reviewed) : undefined;
-    if (SHELL_TOOLS.has(tool)) return strictAsk("every shell command", review);
+    if (SHELL_TOOLS.has(tool) || declaredCommand) return traced("strict policy", strictAsk("every shell command", review));
     if (WRITE_TOOLS.has(tool)) {
       // The scratch directory is the session's own: no question.
       const inProject = strings.some(
         (path) => typeof path === "string" && base !== undefined && withinRoots(piToolPath(path, base), [base]),
       );
-      if (inProject || review) return strictAsk("every write to the project", review, `tool:${tool}`);
+      if (inProject || review) {
+        return traced("strict policy", strictAsk("every write to the project", review, `tool:${tool}`));
+      }
     } else if (!known && unknownTools === "ask") {
-      return strictAsk(`the tool ${tool}, which it does not model`, review, `tool:${tool}`);
+      return traced("strict policy", strictAsk(`the tool ${tool}, which it does not model`, review, `tool:${tool}`));
     } else if (review) {
       // A modelled tool that only reads is not asked about, unless a vendored
       // rule flags it (Pi's own read and search tools never are).
-      return strictAsk(`this ${tool} call`, review);
+      return traced("strict policy", strictAsk(`this ${tool} call`, review));
     }
   }
 
+  traced("verdict", undefined);
   return undefined;
+}
+
+/**
+ * Evaluate one tool call with the launcher configuration applied. A disabled
+ * rule is ignored only outside strict (and only when the catalog says it is
+ * disablable); a custom rule.message replaces the reason body, keeping the
+ * rule id, evidence and intent. Everything is read once at guard load.
+ */
+export function evaluateToolCall(options = {}) {
+  const disabled = Array.isArray(options?.disabledRules)
+    ? options.disabledRules.filter((id) => typeof id === "string" && isDisablable(id))
+    : [];
+  const active = options?.strict ? [] : disabled;
+  const ruleMessages =
+    options?.ruleMessages && typeof options.ruleMessages === "object" ? options.ruleMessages : {};
+  let result = evaluateToolCallRaw({ ...options, disabledRules: active });
+  if (result && typeof result.rule === "string" && Object.prototype.hasOwnProperty.call(ruleMessages, result.rule)) {
+    const text = ruleMessages[result.rule];
+    if (typeof text === "string" && text.trim() !== "") result = { ...result, reason: text.trim() };
+  }
+  return result;
 }
 
 // The vendored rule that flags a call under the strict policy (the reason

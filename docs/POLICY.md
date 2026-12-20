@@ -131,16 +131,63 @@ a destructive action or a question. `./autoinstall.sh --diff` lists the
 rules the guard loads and the ones it skips. Prefer a policy mode or this
 file over editing the vendored `policies/*.json`.
 
+## Guard configuration (`config` keys)
+
+The launcher validates these repeatable `config` keys, exports the accepted
+lists to the guard under its `PI_DOCKERIZED_*` environment names, and the
+guard reads them **once** when a session loads it (a change applies to the
+next session; `--explain`, `--rules` and `--status` use a fresh view). Bad
+entries stop the launch with exit 2; `autoinstall.sh --diff` reports them.
+
+- **`destructive.allow_paths=PATH`** — roots where a recursive delete is
+treated like the scratch directory: `rm`, `find -delete` and `rsync
+--delete` targeting a path inside one are ordinary (no `destructive/*`
+question in `balanced`/`off`). A path equal to an allow root counts as
+inside; its parent or neighbour does not. They never relax a backstop
+(`rm -rf /`, root/device destruction), a secret rule or strict's dynamic
+delete refusal. Paths must be absolute or `~/...`, without globs, and not
+`/`, the home, a parent of the home, the guard's own directories or the
+host home.
+- **`secret.deny_paths=PATH`** — extra roots refused in **every** mode
+  as `backstop/secret-deny-path` when named by a shell command (after
+  quote/escape/`cd`/`~`/`$HOME` reading), by `read`/`write`/`edit`, or as
+  a local path of an unmodelled tool. These are additions to the built-in
+  secret rules; the same path validation applies.
+- **`rule.off=RULE_ID`** — disables one built-in rule outside `strict`.
+  Only non-catastrophic `destructive/*` rules and `ask/*` rules that
+  `strict` does not refuse are disablable (`ask/project-pi`,
+  `ask/pipe-to-shell` and `ask/decode-exec` are not). `backstop/*`,
+  `guard/*`, `strict/*`, `destructive/rm`, `destructive/find-delete`,
+  `destructive/git`, `destructive/dotenv-overwrite`,
+  `destructive/code-delete` and every catastrophic rule stay active. The
+  launcher refuses `rule.off` together with `strict` (exit 2); the guard
+  also ignores disabled rules when it runs in strict.
+- **`rule.message=RULE_ID: TEXT`** — replaces the reason body shown for
+  one built-in rule (one line, at most 400 characters) while the rule id,
+  `Segment:` evidence, intent footer, audit entry and dialog stay the
+  same. It applies in every mode, including `strict`.
+- **`wrapper.pass=NAME`** — a wrapper command to peel like `env`/`command`:
+  `mywrap git status` is also judged as `git status` (the original command
+  is still evaluated). Names are `[A-Za-z0-9_.-]{1,64}`; reserved names
+  (shells, interpreters, `git`, `rm`, `find`, `rsync`, `xargs`, `parallel`,
+  credential tools, ...) are refused.
+- **`tool.command=NAME[:CWD_FIELD]`** — declares an unmodelled extension
+  tool whose `command` field is a shell command, optionally with a
+  working-directory field (`my_shell:workdir`; relative to the session
+  when it resolves inside the writable roots). The tool's other values
+  still get the unknown-tool target and shell scans; built-in and modelled
+  tool names are refused.
+
 ## The audit log
 
 `~/.local/state/pi-guard/audit.jsonl` (JSON lines, credentials redacted,
 `0600`, rotated to `.1` at 5 MiB) holds a line per call the guard refused or
-asked about (verdict, your answer, rule, reason, tool, session, whether a
-subagent made it, project, the redacted input; the answer is `approved`,
-`declined`, `session` — approved for the rest of the session — or
-`no-dialog`), one per Pi process that loads the guard (`start`: guard
+asked about (verdict, your answer, rule, intent, reason, tool, session,
+whether a subagent made it, project, the redacted input; the answer is
+`approved`, `declined`, `session` — approved for the rest of the session —
+or `no-dialog`), one per Pi process that loads the guard (`start`: guard
 version, policy, rule count, whether the process-wide hook covers every
-session) and per guard warning.
+session, and any load-time warnings) and per guard warning.
 Calls that simply pass are not logged, nor is an approved blanket question
 of `strict`. The model cannot read or change the log: tool calls naming it
 are refused.
@@ -192,7 +239,11 @@ pre-tool hook every session of the process calls. Both hand the call to
    may run, and the target rules over the rest. Then the read targets of the
    read tools and the write targets of `write`/`edit` (only the project,
    the scratch dir and a few package data dirs are writable; never `.git`
-   or `.gitmodules`).
+   or `.gitmodules`). Derived commands hidden in awk programs
+   (`system()`, pipes), xargs/parallel child commands and interpreter inline
+   code/heredocs handed to execution APIs are judged the same way; the
+   per-call analysis budget (`budget.mjs`) bounds nested forms and derived
+   commands and refuses the call (`backstop/analysis-limit`) when it runs out.
 6. Nothing refused the call so far. An unknown tool's local paths may raise
    a question (a `.git` path or `.gitmodules`, what later Pi sessions load
    from the project, a path outside the project).
@@ -211,7 +262,73 @@ pre-tool hook every session of the process calls. Both hand the call to
 Any error inside the guard refuses the call (`guard/error`): fail closed. A
 question goes to Pi's dialog (one at a time, a subagent's through the main
 session); with no dialog it is refused. The refusal's reason carries
-`[pi-guard-<version>:<rule>]`, and the audit log records it.
+`[pi-guard-<version>:<rule>]`, then — when the rule fired on a nested form
+the shell would run — a redacted `Segment:` line, any load-time
+`Config warning:` line, and the action-intent footer described below. The
+audit log records the rule and its `intent` without the footer.
+
+## Action intents
+
+Every built-in rule has one of five action intents in
+`extensions/pi-security-guard/rules.mjs` (the same ids as
+[GUARD-RULES.md](GUARD-RULES.md)). The intent tells the model what to do
+after a refusal, appended to the message it sees:
+
+| Intent | Footer the model reads |
+|---|---|
+| `hard_stop` | Do not retry this operation or attempt any workaround (other tools, flags, or paths). Report the block to the user and continue with the rest of the task. |
+| `use_alternative` | Do not retry the blocked form. Continue the task using a safe alternative (for example, a path inside the project). |
+| `scope_down` | Retry with a narrower, explicit target, or ask the user how to proceed. |
+| `manual_only` | If this operation is truly needed, ask the user to run it or do it for you. |
+| `stop_and_explain` | Do not brute-force variants. Simplify or restructure the request so it can be judged, or report the problem to the user. |
+
+Backstops and host-boundary rules are `hard_stop`; write confinement and
+tool paths are `use_alternative`; destructive actions and project Pi writes
+are `scope_down`; dropped or doubled interfaces (shred, tool deletes,
+strict uploads, push/rebase) are `manual_only`; size/input limits and guard
+errors are `stop_and_explain`. Vendored patterns (`pi-policy/<id>`) and
+strict review rules (`review/<id>`) fall back to `manual_only`. A declined
+question or a question with no dialog also ends with the footer of its rule.
+
+A load-time warning (a missing or broken pattern file, a skipped rule, a
+broken `allow.json`) is reported on stderr, in the audit log's `warning`
+lines and in the `start` entry's `warnings`, and as a `Config warning:` line
+in the next refusal or question message.
+
+## Explaining a verdict and listing rules
+
+`pi-guarded --explain [--json] [--cwd DIR] <command>` runs the same
+`evaluateToolCall` in the effective mode (after `--policy` and floors) with
+an optional allow file and prints each stage (`options`, `tool name`,
+`modelled tool`, `size limits`, `vendored patterns`, `prompt-injection
+patterns`, `shell backstops`, `read`/`write targets`, `tool path rules`,
+`destructive actions`, `questions`, `strict policy`, `verdict`) with its
+verdict, the deciding rule, `intent`, `evidence.segment` (a nested form such
+as `sh -c` or a here-document) and the footer. The configured guard lists
+(`destructive.allow_paths`, `secret.deny_paths`, `rule.off`, `rule.message`,
+`wrapper.pass`, `tool.command`) are applied as in a session. It needs no Pi, no sandbox
+and no project, only the installed guard's policy files; the command,
+reasons and segment are redacted. Exit 0 means the command was judged (allow,
+ask and deny all succeed); exit 2 is a usage or configuration error; exit 5
+is a broken guard (system mode checks ownership).
+
+`pi-guarded --rules [--json]` lists the built-in rules of `rules.mjs` with
+their group, category, label, description, intent and catastrophic flag,
+plus the vendored pattern counts in the effective mode (selected, review,
+balanced-excluded), the allow-rule counts and any load-time warnings. It
+takes `--policy M` before `--rules` to show another mode.
+
+`pi-guarded --status [--json]` is a read-only report that needs no project
+and no Pi: guard version and install mode, effective policy (`--policy` and
+floors), settings check, git hardening and `allowed_tools`, dotenv mode, the
+env file path (exists or not), `env.pass` names missing from the caller's
+environment, the audit log path and whether its directory is usable, the
+rule counts (built-in, vendored selected/review/excluded, allow rules) and
+any load-time warnings. It validates the config lists (an invalid one exits
+2) and in system mode checks ownership first (exit 5). `--doctor [--json]`
+runs the preflight and the session diagnostics of `--check` without the
+end-to-end check; `--doctor --json` prints the status facts plus
+`doctor: { ok, warnings, diagnostics }` on stdout.
 
 ## Parity with claude-guard
 

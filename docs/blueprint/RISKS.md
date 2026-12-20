@@ -8,7 +8,10 @@ that bounds it. It adds no new finding. The threat model is the source of
 truth for the wording; a change there belongs here too.
 
 Ids are local to this page (`R-n`). They do not match claude-dockerized's
-`RISKS.md` ids, which list that project's own findings.
+`RISKS.md` ids, which list that project's own findings. The machine-readable
+registry is [../residual-risk.json](../residual-risk.json) (view:
+[../RESIDUAL-RISK.md](../RESIDUAL-RISK.md)); `tests/residual-risk.test.mjs`
+keeps the two in step.
 
 ## 1. From THREAT-MODEL §5
 
@@ -30,6 +33,12 @@ Ids are local to this page (`R-n`). They do not match claude-dockerized's
 | R-18 | **The launcher's own commands run in the calling environment.** Outside the sandbox `pi-guarded` (and `install.sh`) run `git`, `node`, `find`, `sha256sum`, … with the caller's environment: only `PATH` is cleaned (`sanitize_path`) and `NODE_OPTIONS`/`NODE_PATH` dropped for `node`; what the user's shell exports (an `.envrc` of the project included: `GIT_*`, `BASH_ENV`, …) reaches them | `sanitize_path` (`:99`); `node_clean` (`:1162`); `safe_git` in `install.sh` for the root step; the session itself gets only `launch_env`'s list (`:2604`). Leave a project's `.envrc` unapproved | T-40 |
 | R-19 | **Git metadata deeper than the binds and the report.** Nested repositories are bound read-only down to `GIT_SCAN_DEPTH` (4) levels and the post-session report looks four levels further; one created deeper still is neither bound nor reported | The guard refuses writing under any `.git` component or `.gitmodules` (file tools and shell redirects); `git_watch_report` (`:2737`) | T-01 |
 | R-17 | **The terminal is shared.** Without `--new-session` (Fedora's `dev.tty.legacy_tiocsti=0`) the session keeps the controlling terminal and writes escape sequences to it: OSC 52 sets the clipboard, OSC 8 makes links, and a terminal with remote control enabled (kitty's) may accept commands | TIOCSTI injection itself is off in the kernel, or `--new-session` is added (`build_bwrap_args`); keep a terminal's remote control off for `pi-guarded` | — |
+| R-20 | **Archive member names are not read.** An archive unpacked in the project root may hold `.pi/` or `.agents/` | Unpacked into or under those directories it is asked about (`ask/project-pi`, `questions.mjs`); the sandbox's agent dir is read-only (`add_home_mounts`, `bin/pi-guarded`) | T-40 |
+| R-21 | **Truncating a tracked file is an ordinary write.** `: > src/index.ts` is not a destructive question | Git keeps the committed version; the post-session report (`git_watch_report`) names changed metadata | T-41 |
+| R-22 | **No disk or CPU limits inside the sandbox.** `yes > ~/fill` can fill the home tmpfs or a writable project | bubblewrap sets no resource limits (`BWRAP`, `bin/pi-guarded`); timeouts bound only the launcher's own commands | — |
+| R-23 | **Remote destructive actions are not modelled.** `ssh prod 'rm -rf /srv/app'`, `curl -X DELETE …` | Outside the command-text rules (`destructiveAction`, `scanShellBackstops`) | T-41 |
+| R-24 | **Project files a tool runs later are project content.** Hooks and build scripts (`.husky/pre-commit`) are not what Pi loads | Only the project's `.pi/` and `.agents/` entries are asked about (`shellQuestion`, `questions.mjs`) | T-40 |
+| R-25 | **A subagent prompt is text; its tool calls are judged.** A prompt can ask a subagent to read a secret | Every tool call the subagent makes is judged one by one by the process-wide hook (`installProcessHook`, `process.mjs`; `evaluateToolCall`, `policy.mjs`) | T-50 |
 
 ## 2. From DIVERT.md
 
@@ -42,5 +51,8 @@ Ids are local to this page (`R-n`). They do not match claude-dockerized's
 ## 3. Keeping this page current
 
 When THREAT-MODEL §5 or DIVERT.md gains or drops an accepted risk, add or
-remove its row here. `tests/threat-matrix.test.mjs` checks the threat model
-and the rule catalog against the guard; this page has no test of its own.
+remove its row here and in [../residual-risk.json](../residual-risk.json)
+(and [../RESIDUAL-RISK.md](../RESIDUAL-RISK.md)). `tests/threat-matrix.test.mjs`
+checks the threat model and the rule catalog against the guard;
+`tests/residual-risk.test.mjs` checks this page, the registry, the threat ids
+and the known gaps of `tests/corpus/hostile.json`.

@@ -503,6 +503,8 @@ config_problems() {
         AGENT_RW_DEFAULT=()
         config_list_problems env
         config_list_problems agent
+        config_list_problems paths
+        config_list_problems rules
     ) || true
 }
 

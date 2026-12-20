@@ -101,6 +101,7 @@ const suites = {
   wiring: read("tests", "guard-extension.test.mjs"),
   policy: read("tests", "security-guard.test.mjs"),
   settings: read("tests", "ext-agent.test.mjs"),
+  config: read("tests", "guard-config.test.mjs"),
 };
 // A rule that needs a real file tree, a dialog or a broken guard is proven by
 // a test of its own, which names it.
@@ -135,7 +136,7 @@ for (const { id, status, evidence } of threats) {
   }
   // `suite: "test name", "another"` up to the next `;`.
   let tests = 0;
-  for (const [, suite, list] of evidence.matchAll(/\b(sandbox|wiring|policy|settings):\s*((?:"(?:[^"\\]|\\.)*"(?:,\s*)?)+)/g)) {
+  for (const [, suite, list] of evidence.matchAll(/\b(sandbox|wiring|policy|settings|config):\s*((?:"(?:[^"\\]|\\.)*"(?:,\s*)?)+)/g)) {
     for (const [, quoted] of list.matchAll(/"((?:[^"\\]|\\.)*)"/g)) {
       tests++;
       const text = quoted.replace(/\\(.)/g, "$1");

@@ -3,8 +3,8 @@
 // One JSON line per refusal and per question, so the rules can be tuned from
 // what they really refuse (`pi-guarded --audit`, audit-report.mjs):
 //
-//   {"ts","hook":"pi","v","mode","verdict":"deny|ask","answer","rule","reason",
-//    "tool","session","agent","project","input","truncated"}
+//   {"ts","hook":"pi","v","mode","verdict":"deny|ask","answer","rule",
+//    "intent","reason","tool","session","agent","project","input","truncated"}
 //
 // `rule` is the guard's own rule (`backstop/secret-path`, `ask/git-push`) or a
 // vendored one (`pi-policy/<id>`); with `v` (GUARD_VERSION) it names one place
@@ -66,6 +66,7 @@ const SECRET_NAME =
   "(?:TOKEN|SECRET|PASSWORD|PASSWD|PASSPHRASE|APIKEY|API[_-]?KEY|ACCESS[_-]?KEY|PRIVATE[_-]?KEY|CREDENTIAL|AUTH)";
 const REDACTIONS = [
   /\b((?:Bearer|Basic)\s+)[A-Za-z0-9._~+/=-]{4,}/gi,
+  /((?:^|\s)(?:authorization|cookie|x-api-key|api-key)\s*:\s*(?:(?:Bearer|Basic|Token|token)\s+)?)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;\r\n]+)/gi,
   /((?:^|\s)(?:-u|--user|--proxy-user)(?:\s+|=)["']?[^\s:"']+:)[^\s"']+/g,
   new RegExp(
     `((?:^|\\s)--?[A-Za-z0-9-]*${SECRET_NAME}(?!-stdin|-file|-path)[A-Za-z0-9-]*\\s+)(?:"[^"]*"|'[^']*'|(?![-<>|&;])[^\\s"']+)`,
@@ -75,7 +76,12 @@ const REDACTIONS = [
     `(\\b[A-Za-z0-9_-]*${SECRET_NAME}[A-Za-z0-9_-]*["']?\\s*[=:]\\s*)(?:"[^"]*"|'[^']*'|[^\\s"'&;|)]+)`,
     "gi",
   ),
-  /\b(gh[pousr]_|github_pat_|glpat-|sk-|xox[abprs]-|AKIA)[A-Za-z0-9_-]{8,}/g,
+  /\b(gh[pousr]_|github_pat_|glpat-|sk-|xox[abprs]-|AKIA|ASIA)[A-Za-z0-9_-]{8,}/g,
+  /\b((?:npm_|pypi-|rk_(?:live|test)_|sk_(?:live|test)_|gsk_|xai-|pplx-|bastn_|tgp_v1_|flp_|wfr_|tp-|psk-))[A-Za-z0-9_-]{8,}/g,
+  /(\b)eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\b/g,
+  /(^|[\s\S]?)-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g,
+  /(\b(?:DATABASE|POSTGRES|POSTGRESQL|MYSQL|MARIADB|REDIS|MONGO(?:DB)?)_(?:URL|URI|DSN|CONNECTION_STRING)\s*=\s*)("[^"]*"|'[^']*'|[^\s]+)/gi,
+  /(\b[A-Za-z0-9_]*(?:DSN|CONNECTION_STRING)\s*=\s*)("[^"]*"|'[^']*'|[^\s]+)/gi,
   /(:\/\/[^/:@\s]+:)[^@/\s]+(?=@)/g,
   /(:\/\/)[^/:@\s]{16,}(?=@)/g,
   /([?&](?:sig|signature|key|code|X-Amz-Signature|X-Amz-Credential|X-Amz-Security-Token)=)[^&\s"']+/gi,
@@ -95,7 +101,7 @@ const clean = (value, max) =>
     .slice(0, max);
 
 /** The log line of one verdict (an object; see the header). */
-export function auditEntry({ version, mode, verdict, answer, rule, reason, tool, session, agent, project, input }) {
+export function auditEntry({ version, mode, verdict, answer, rule, intent, reason, tool, session, agent, project, input }) {
   const redacted = auditRedact(String(input ?? "").slice(0, 65536));
   const truncated = redacted.length > AUDIT_INPUT_MAX;
   return {
@@ -106,6 +112,7 @@ export function auditEntry({ version, mode, verdict, answer, rule, reason, tool,
     verdict,
     ...(answer ? { answer } : {}),
     rule: clean(rule || "unknown", 120),
+    ...(intent ? { intent: clean(intent, 40) } : {}),
     reason: clean(auditRedact(reason ?? ""), 400),
     tool: clean(tool, 120),
     session: clean(session, 120),

@@ -119,8 +119,10 @@ extension (`extensions/pi-security-guard/`) and the bubblewrap sandbox
   `curl -X DELETE`) is not asked about; neither is truncating a tracked file
   (`: > src/index.ts`). `tests/corpus/hostile.json` (`gaps`) lists the known
   ones, and the test suite fails when one starts being caught so the list
-  stays true. Approving a dialog is the user's decision: the guard does not
-  second-guess it.
+  stays true. The full accepted-risk registry (ids, bounds, gaps, tests) is
+  [docs/RESIDUAL-RISK.md](docs/RESIDUAL-RISK.md) and its JSON form
+  [docs/residual-risk.json](docs/residual-risk.json). Approving a dialog is
+  the user's decision: the guard does not second-guess it.
 - **The end-to-end check uses Pi's SDK, not a model turn.** It proves the
   guard is loaded and that Pi's pre-tool hook reaches it; it cannot prove
   that a future Pi calls that hook for every tool it adds. It warns about

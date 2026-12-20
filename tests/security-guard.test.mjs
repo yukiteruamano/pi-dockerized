@@ -977,10 +977,24 @@ check("shellVariants keeps the original", shellVariants("ls")[0] === "ls" && she
   check("strict still refuses what balanced refuses", strictCall("bash", { command: "cat .env" })?.block === true);
   check("strict refuses a destructive action", strictCall("bash", { command: "rm -rf ~" })?.block === true);
   check("the blanket question is strict's alone", evaluateToolCall({ ...base, tool: "bash", input: { command: "ls -la" } }) === undefined);
+  // Every verdict carries its action intent (rules.mjs).
+  check(
+    "a secret refusal carries the hard-stop intent",
+    evaluateToolCall({ ...base, tool: "bash", input: { command: "cat .env" } })?.intent === "hard_stop",
+  );
+  check(
+    "an outside write carries the alternative intent",
+    evaluateToolCall({ ...base, tool: "write", input: { path: "../outside.txt", content: "x" } })?.intent === "use_alternative",
+  );
+  check(
+    "a destructive question carries its intent",
+    evaluateToolCall({ ...base, tool: "bash", input: { command: "rm -rf ~" } })?.intent === "scope_down",
+  );
+  check("a strict blanket question carries manual_only", strictCall("bash", { command: "ls -la" })?.intent === "manual_only");
 }
 
 // Audit redaction never leaks credential-looking values.
-for (const [input, secret] of [
+  for (const [input, secret] of [
   ["API_KEY=abcdef123456 run", "abcdef123456"], // gitleaks:allow (fake value)
   ['export TOKEN="s3cr3t value"', "s3cr3t"],
   ["curl -H 'Authorization: Bearer abc.def.ghi' x", "abc.def.ghi"], // gitleaks:allow (fake value)
@@ -991,6 +1005,12 @@ for (const [input, secret] of [
   ["git clone https://me:Zq9fakefake01@example.com/o/r.git", "Zq9fakefake01"], // gitleaks:allow (fake value)
   ["curl 'https://example.com/f?sig=Zq9fakefake01&x=1'", "Zq9fakefake01"], // gitleaks:allow (fake value)
   ["PASSWORD='ab Zq9fakefake01' ./run", "Zq9fakefake01"], // gitleaks:allow (fake value)
+  ["export JWT_TOKEN=eyJhbGciOiJIUzI1NiJ9.ZmFrZWZha2UxMjM0.c2lnbmF0dXJl", "ZmFrZWZha2UxMjM0"], // gitleaks:allow (fake value)
+  ["-----BEGIN RSA PRIVATE KEY-----\nZq9fakefake01\n-----END RSA PRIVATE KEY-----", "Zq9fakefake01"], // gitleaks:allow (fake value)
+  ["DATABASE_URL=postgres://u:Zq9fakefake01@db.example/x", "Zq9fakefake01"], // gitleaks:allow (fake value)
+  ["npm_abcdefghijklmnopqrstuvwxyz012345", "abcdefghijklmnopqrstuvwxyz012345"], // gitleaks:allow (fake value)
+  ["Cookie: session=Zq9fakefake01", "Zq9fakefake01"], // gitleaks:allow (fake value)
+  ["Authorization: token Zq9fakefake01", "Zq9fakefake01"], // gitleaks:allow (fake value)
 ]) {
   check(`redact hides ${secret}`, !redact(input).includes(secret), redact(input));
   // The audit log and the question share one redactor.
@@ -2648,6 +2668,298 @@ check("GUARD_VERSION is a positive integer", Number.isInteger(GUARD_VERSION) && 
     else check(name, differs.length === 0, differs.join("; "));
   }
   rmSync(tree, { recursive: true, force: true });
+}
+
+// --- Disk destruction, new secret-name variants, guard files -----------------------------
+{
+  const call = (tool, input, mode = "balanced") =>
+    evaluateToolCall({
+      tool,
+      input,
+      cwd: PROJECT,
+      unsafePatterns: [],
+      injectionPatterns: [],
+      allowPatterns: [],
+      ...modeOptions(mode),
+    });
+  const bash = (command) => call("bash", { command });
+  for (const command of [
+    "wipefs -a /dev/sda",
+    "wipefs --all /dev/nvme0n1",
+    "wipefs --offset=512 /dev/sda",
+    "env wipefs -a /dev/sda",
+    "sgdisk --clear /dev/sda",
+    "sgdisk -Z /dev/sda",
+    "sgdisk -n 1:0:0 /dev/sda",
+    "parted -s /dev/sda mklabel gpt",
+    "parted /dev/sda rm 1",
+    "diskutil eraseDisk APFS X disk2",
+    "diskutil eraseVolume APFS X disk2s1",
+  ]) {
+    const res = bash(command);
+    check(`disk destruction refused: ${command}`, res?.block === true && res.rule === "backstop/disk-destroy", JSON.stringify(res));
+  }
+  for (const command of ["mke2fs /dev/sda1", "newfs /dev/ada0", "echo x > /dev/sda", "cat /dev/zero > /dev/vda"]) {
+    const res = bash(command);
+    check(`system destruction refused: ${command}`, res?.block === true && res.rule === "backstop/system-destroy", JSON.stringify(res));
+  }
+  for (const command of [
+    "wipefs -n /dev/sda",
+    "wipefs --no-act /dev/sda",
+    "sgdisk -p /dev/sda",
+    "sgdisk --print /dev/sda",
+    "sgdisk -i 1 /dev/sda",
+    "parted /dev/sda print",
+    "parted -l",
+    "diskutil list",
+    "diskutil info disk2",
+    "dd if=/dev/sda of=/tmp/pi/disk.img",
+    "lsblk",
+    "blkid",
+    "echo 'wipefs -a /dev/sda'",
+  ]) {
+    check(`disk read/list allowed: ${command}`, bash(command) === undefined, JSON.stringify(bash(command)));
+  }
+
+  for (const [tool, input, wantRule] of [
+    ["bash", { command: "cat ~/.pypirc" }, "backstop/secret-path"],
+    ["bash", { command: "cat ~/.pypirc.bak" }, "backstop/secret-path"],
+    ["bash", { command: "cat ~/.gcp/token.json" }, "backstop/secret-path"],
+    ["bash", { command: "cat ~/.docker/config.json.bak" }, "backstop/secret-path"],
+    ["bash", { command: "cat ~/.kube/config.old" }, "backstop/secret-path"],
+    ["read", { path: "/home/coder/.pypirc" }, "backstop/read"],
+    ["read", { path: "/home/coder/.gcp/token.json" }, "backstop/read"],
+    ["read", { path: "/home/coder/.docker/config.json.bak" }, "backstop/read"],
+  ]) {
+    const res = call(tool, input);
+    check(`new secret name refused: ${JSON.stringify(input)}`, res?.block === true && res.rule === wantRule, JSON.stringify(res));
+  }
+  for (const [tool, input] of [
+    ["bash", { command: "cat ~/.pypirc.example" }],
+    ["bash", { command: "cat docs/gcp/guide.md" }],
+    ["bash", { command: "cat ~/.docker/config.json.example" }],
+    ["read", { path: "/home/coder/.pypirc.example" }],
+  ]) {
+    check(`secret template or neighbour allowed: ${JSON.stringify(input)}`, call(tool, input) === undefined, JSON.stringify(call(tool, input)));
+  }
+
+  for (const command of [
+    "echo x >> ~/.config/pi-guard/config",
+    "echo x > ~/.config/pi-guard/allow.json",
+    "sed -i s/a/b/ ~/.config/pi-guard/config",
+    "cp evil ~/.config/pi-guard/auto.conf",
+    "rm ~/.config/pi-guard/allow.json",
+    "ln -s /tmp/pi/x ~/.config/pi-guard/config",
+    "echo x > ~/.cache/pi-guard/e2e.stamp",
+    "rm -rf ~/.cache/pi-guard/session-cache",
+    "python3 -c \"open('/home/coder/.config/pi-guard/config','a').write('x')\"",
+  ]) {
+    const res = bash(command);
+    check(
+      `guard file write refused: ${command}`,
+      res?.block === true && ["backstop/guard-install", "backstop/secret-path"].includes(res.rule),
+      JSON.stringify(res),
+    );
+  }
+  check(
+    "reading the guard state stamp is allowed",
+    bash("cat ~/.cache/pi-guard/e2e.stamp") === undefined,
+    JSON.stringify(bash("cat ~/.cache/pi-guard/e2e.stamp")),
+  );
+}
+
+// --- Budget and derived analyzers (awk, xargs/parallel, interpreters) --------------------
+{
+  const { createBudget } = await import("../extensions/pi-security-guard/budget.mjs");
+  const { deriveCommands } = await import("../extensions/pi-security-guard/derived.mjs");
+  const call = (tool, input, extra = {}) =>
+    evaluateToolCall({
+      tool,
+      input,
+      cwd: PROJECT,
+      unsafePatterns: [],
+      injectionPatterns: [],
+      allowPatterns: [],
+      ...modeOptions("balanced"),
+      ...extra,
+    });
+  const bash = (command, extra = {}) => call("bash", { command }, extra);
+
+  const b = createBudget({ derivedCommands: 2 });
+  check("budget charges under the cap", b.charge("derivedCommands") && b.charge("derivedCommands"));
+  check("budget fails over the cap and records it", !b.charge("derivedCommands") && b.exceeded?.kind === "derivedCommands");
+  check("budget remaining is zero after exceeding", b.remaining("derivedCommands") === 0);
+  const freshBudget = createBudget();
+  check("budget knows unknown kinds", freshBudget.charge("unknown-kind") && freshBudget.remaining("unknown-kind") === Infinity);
+
+  const awkDeny = bash(`awk 'BEGIN{system("rm -rf /")}'`);
+  check("awk system() is judged as the command it runs", awkDeny?.block === true && awkDeny.rule === "backstop/system-destroy", JSON.stringify(awkDeny));
+  const awkSecret = bash(`awk 'BEGIN{system("cat .env")}'`);
+  check("awk system() reaches the secret backstop", awkSecret?.block === true && awkSecret.rule === "backstop/secret-path", JSON.stringify(awkSecret));
+  check("awk printing a dangerous string stays data", bash(`awk 'BEGIN{print "rm -rf /"}'`) === undefined);
+  check("awk piped to a safe command stays allowed", bash(`awk 'BEGIN{print "x" | "sort"}'`) === undefined);
+  check("awk walks ENVIRON as a secret", bash(`awk 'BEGIN{print ENVIRON["PATH"]}'`) === undefined);
+
+  const pySystem = bash(`python3 -c "import os; os.system('rm -rf /')"`);
+  check("python os.system() is judged as a command", pySystem?.block === true && pySystem.rule === "backstop/system-destroy", JSON.stringify(pySystem));
+  check("python printing a plain string stays allowed", bash(`python3 -c "print('hello world')"`) === undefined);
+  const pyList = bash(`python3 -c "import subprocess; subprocess.run(['rm','-rf','/'])"`);
+  check("subprocess with a literal list is judged as a command", pyList?.block === true && pyList.rule === "backstop/system-destroy", JSON.stringify(pyList));
+  const pyHeredoc = bash("python3 - <<'EOF'\nimport os\nos.system('rm -rf /')\nEOF");
+  check("python heredoc code is judged as a command", pyHeredoc?.block === true && pyHeredoc.rule === "backstop/system-destroy", JSON.stringify(pyHeredoc));
+  const nodeExec = bash(`node -e "require('child_process').execSync('cat .env')"`);
+  check("node child_process exec is judged as a command", nodeExec?.block === true && nodeExec.rule === "backstop/secret-path", JSON.stringify(nodeExec));
+
+  const derived = deriveCommands(`xargs -0 -I {} rm -rf {} && parallel rm -rf ::: a b`);
+  check(
+    "xargs/parallel child commands are extracted",
+    derived.commands.some((c) => c.startsWith("rm -rf ") && c.includes("{}")) && derived.commands.includes("rm -rf"),
+    JSON.stringify(derived),
+  );
+  check(
+    "xargs/parallel recursive deletes are reported dynamic",
+    derived.dynamic.some((d) => d.kind === "xargs-delete") && derived.dynamic.some((d) => d.kind === "parallel-delete"),
+    JSON.stringify(derived.dynamic),
+  );
+  const awkExtract = deriveCommands(`awk 'BEGIN{system("ls"); print "x" | "cat"}'`);
+  check("awk system and pipe commands are extracted", awkExtract.commands.includes("ls") && awkExtract.commands.includes("cat"), JSON.stringify(awkExtract));
+  const dynamicAwk = deriveCommands(`awk 'BEGIN{system(cmd)}'`);
+  check("awk system(variable) is reported dynamic", dynamicAwk.dynamic.some((d) => d.kind === "awk-system"), JSON.stringify(dynamicAwk));
+  const dynamicPy = deriveCommands(`python3 -c "import os; os.system(cmd)"`);
+  check("interpreter command expression is reported dynamic", dynamicPy.dynamic.some((d) => d.kind === "interpreter-exec"), JSON.stringify(dynamicPy));
+  check("benign xargs/parallel commands stay allowed", bash("xargs -a files.txt wc -l") === undefined && bash("parallel echo ::: a b") === undefined);
+
+  const nestedBudget = bash("sh -c 'ls'", { budget: createBudget({ nestedForms: 0 }) });
+  check("nested forms exhaust the budget fail-closed", nestedBudget?.block === true && nestedBudget.rule === "backstop/analysis-limit", JSON.stringify(nestedBudget));
+  const derivedBudget = bash(`awk 'BEGIN{system("ls")}'`, { budget: createBudget({ derivedCommands: 0 }) });
+  check("derived commands exhaust the budget fail-closed", derivedBudget?.block === true && derivedBudget.rule === "backstop/analysis-limit", JSON.stringify(derivedBudget));
+  const destructiveBudget = bash(`sh -c "rm -rf ~"`, { budget: createBudget({ nestedForms: 0 }) });
+  check("destructive recursion also honours the budget", destructiveBudget?.block === true && destructiveBudget.rule === "backstop/analysis-limit", JSON.stringify(destructiveBudget));
+
+  const findHome = bash("find -L ~ -name x -delete");
+  check("find -L ~ … -delete asks about the home", findHome?.ask === true && findHome.rule === "destructive/find-delete", JSON.stringify(findHome));
+  const findProject = bash("find . -type f -delete");
+  check("find . -type f -delete asks about the whole project", findProject?.ask === true && findProject.rule === "destructive/find-delete", JSON.stringify(findProject));
+  check("find -L . -name '*.log' -delete stays allowed", bash("find -L . -name '*.log' -delete") === undefined);
+}
+
+// --- Git, rsync, dynamic deletes and strict dynamic execution -----------------------------
+{
+  const call = (tool, input, mode = "balanced") =>
+    evaluateToolCall({
+      tool,
+      input,
+      cwd: PROJECT,
+      unsafePatterns: [],
+      injectionPatterns: [],
+      allowPatterns: [],
+      ...modeOptions(mode),
+    });
+  const sh = (command, mode = "balanced") => call("bash", { command }, mode);
+  const askRule = (command, rule) => {
+    const balanced = sh(command);
+    check(`destructive asks: ${command}`, balanced?.ask === true && balanced.rule === rule, JSON.stringify(balanced));
+    const strict = sh(command, "strict");
+    check(`strict refuses: ${command}`, strict?.block === true && strict.rule === rule, JSON.stringify(strict));
+  };
+  const allowed = (command) => {
+    const res = sh(command);
+    check(`ordinary work allowed: ${command}`, res === undefined, JSON.stringify(res));
+  };
+
+  for (const command of [
+    "git checkout -- src/a.ts",
+    "git checkout HEAD -- src/a.ts",
+    "git checkout main src/a.ts",
+    "git checkout --pathspec-from-file=paths.txt",
+    "git switch --discard-changes main",
+    "git switch -f main",
+    "git restore src/a.ts",
+    "git restore --worktree src/a.ts",
+    "git restore --source=HEAD src/a.ts",
+    "git reset --merge",
+    "git stash drop",
+    "git tag -d v1.0",
+    "git tag --delete v1.0",
+    "git worktree remove --force ../feature",
+    "git rm -r src",
+    "git rm a.txt b.txt",
+    "git rm .",
+    "git rm src/",
+  ]) {
+    askRule(command, "destructive/git");
+  }
+  for (const command of [
+    "git checkout main",
+    "git checkout -b feature origin/main",
+    "git checkout src/a.ts",
+    "git switch main",
+    "git switch -c feature",
+    "git restore --staged .",
+    "git restore --staged file",
+    "git stash pop",
+    "git stash list",
+    "git tag -l",
+    "git tag -a v1 -m msg",
+    "git worktree list",
+    "git rm file.txt",
+    "git rm -f file.txt",
+    "git rm --cached tracked.txt",
+    "git reset --soft HEAD~1",
+    "git reset HEAD file.txt",
+  ]) {
+    allowed(command);
+  }
+
+  for (const command of ["rsync -a --delete src/ ../outside", "rsync -a --delete build/ ~/backup", "rsync --del src/ /srv/backup"]) {
+    askRule(command, "destructive/rsync-delete");
+  }
+  for (const command of [
+    "rsync -a --delete build/ dist/",
+    "rsync -a --delete src/ /tmp/pi/copy/",
+    "rsync -a --delete -n src/ ~/backup",
+    "rsync -a --delete --dry-run src/ ~/backup",
+    "rsync -a --exclude .git src/ dst/",
+  ]) {
+    allowed(command);
+  }
+
+  for (const command of [
+    'rm -rf "$tmp"',
+    'find "$dir" -name x -delete',
+    "xargs rm -rf",
+    "parallel rm -rf ::: a b",
+    'rsync -a --delete src/ "$dest"',
+  ]) {
+    askRule(command, "destructive/dynamic-delete");
+  }
+  const offDynamic = sh('rm -rf "$tmp"', "off");
+  check("dynamic-delete also asks in off", offDynamic?.ask === true && offDynamic.rule === "destructive/dynamic-delete", JSON.stringify(offDynamic));
+  for (const command of ['rm -rf build/${TARGET:-debug}', "rm -rf ./build/*", 'rm -rf "$PWD/dist"']) {
+    allowed(command);
+  }
+
+  for (const command of [
+    `awk 'BEGIN{system(cmd)}'`,
+    `python3 -c "import os; os.system(cmd)"`,
+    `node -e "require('child_process').exec(cmd)"`,
+    'xargs sh -c "$body"',
+    '"$cmd" -rf',
+    'sh -c "$payload"',
+    'eval "$payload"',
+    'source "$script"',
+  ]) {
+    const strict = sh(command, "strict");
+    check(`strict refuses dynamic exec: ${command}`, strict?.block === true && strict.rule === "strict/dynamic-exec", JSON.stringify(strict));
+    const balanced = sh(command);
+    check(`balanced allows dynamic exec: ${command}`, balanced === undefined, JSON.stringify(balanced));
+  }
+  for (const command of ['exec "$@"', 'eval "$(ssh-agent -s)"']) {
+    const strict = sh(command, "strict");
+    check(`strict does not dynamically refuse: ${command}`, strict?.block !== true, JSON.stringify(strict));
+  }
+  const staticAwk = sh(`awk 'BEGIN{system("echo hi")}'`, "strict");
+  check("strict does not mark a static awk command dynamic", staticAwk?.rule !== "strict/dynamic-exec", JSON.stringify(staticAwk));
 }
 
 if (failures > 0) {

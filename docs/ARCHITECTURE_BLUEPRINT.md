@@ -8,7 +8,7 @@
 | Item | Value |
 |---|---|
 | Branch / tree analysed | `solo-guard`, release 0.1.1-solo-guard (see [CHANGELOG.md](../CHANGELOG.md)) |
-| Guard | `extensions/pi-security-guard/`, `GUARD_VERSION = 25` (`policy.mjs`; the value at release is in CHANGELOG.md) |
+| Guard | `extensions/pi-security-guard/`, `GUARD_VERSION = 26` (`policy.mjs`; the value at release is in CHANGELOG.md) |
 | Policy data | `policies/VERSION` = `2` (vendored opencode-policy, `.upstream-version`; `unsafe-tool-patterns.json` 255 rules, `prompt-injection-patterns.json` 27, local `allow-patterns.json` 2) |
 | Launcher | `bin/pi-guarded`, 3381 lines, 109 functions |
 | Sibling compared | `claude-dockerized` `solo-guard` @ `de275c6` (code of `2a72ae3`: bash hook v22, file hook v16) |
@@ -35,7 +35,7 @@ are [DIVERT.md](../DIVERT.md).
 | [blueprint/SANDBOX-EXTRAS.md](blueprint/SANDBOX-EXTRAS.md) | SSH, GnuPG, passwd and ssh_config workarounds; read-only git; dotenv masking |
 | [blueprint/GUARD.md](blueprint/GUARD.md) | The Pi extension (`tool_call` handler, process-wide hook, evaluation order, modules) and tests/CI |
 | [blueprint/PARITY.md](blueprint/PARITY.md) | `[CORE]` / `[AGENT-SPECIFIC]` / `[PARITY-CHECK]` classification against `claude-guarded`, drift in both directions, Toolbx vs bare host |
-| [blueprint/RISKS.md](blueprint/RISKS.md) | The residual risks (THREAT-MODEL §5, DIVERT.md) with the code that bounds each |
+| [blueprint/RISKS.md](blueprint/RISKS.md) | The residual risks (THREAT-MODEL §5, DIVERT.md) with the code that bounds each; the registry is `docs/residual-risk.json` + `docs/RESIDUAL-RISK.md` |
 
 ---
 
@@ -89,12 +89,17 @@ are [DIVERT.md](../DIVERT.md).
 | `install.sh` (1053) | The installer, run as the user. `--system` stages and self-tests everything from a checkout equal to its last commit, hands it to the committed `install-system.sh` (a private copy) through `sudo`, links the user side; without it installs user-owned. Detects `auto.conf` and `site.json`, seeds/enforces `settings.json`, verifies. Also `--check`, `--dry-run`, `--print-auto-conf`, `--uninstall` | CORE + AGENT |
 | `install-system.sh` (139) | The only root step: checks the stage (layout, regular files, digests), copies it to `/opt/pi-guard`, `root:root` `0644`/`0755`, writes the manifest, swaps it in with `mv --exchange`. Runs no repo code | CORE |
 | `autoinstall.sh` (1083) | Guided front end of `install.sh` (prerequisites, questions, floor-change confirmation) and `--diff` (read-only report of the user config against the defaults); `--check` runs `install.sh --check` | CORE (≠ claude) |
-| `bin/pi-guarded` (3381) | Launcher: config layers, floors, fail-closed preflight, `bwrap` construction, clean environment on fd 7, e2e, diagnostics, post-session Git report. Sourceable (the installers reuse its lists) | CORE + AGENT |
-| `extensions/pi-security-guard/index.ts` (311) | The Pi extension: loads the rule sets, registers `tool_call`, asks, audits, fails closed | AGENT (mechanism) |
-| `extensions/pi-security-guard/process.mjs` (192) | Process-wide hook over `AgentSession.prototype._beforeToolCall` (sessions without extensions), the one dialog | AGENT |
-| `extensions/pi-security-guard/policy.mjs` (1739) | `evaluateToolCall`, `modeOptions`, rule loading and selection, path rules, `GUARD_VERSION` | CORE (engine) + AGENT (tools) |
+| `bin/pi-guarded` (3512) | Launcher: config layers, floors, fail-closed preflight, `bwrap` construction, clean environment on fd 7, e2e, diagnostics, post-session Git report, offline `--explain`/`--rules`/`--status`/`--doctor`/`--audit`. Sourceable (the installers reuse its lists) | CORE + AGENT |
+| `extensions/pi-security-guard/index.ts` (364) | The Pi extension: loads the rule sets, registers `tool_call`, asks, audits, fails closed | AGENT (mechanism) |
+| `extensions/pi-security-guard/process.mjs` (194) | Process-wide hook over `AgentSession.prototype._beforeToolCall` (sessions without extensions), the one dialog | AGENT |
+| `extensions/pi-security-guard/policy.mjs` (1961) | `evaluateToolCall` (result `intent`, `evidence.segment`; optional `trace`; `budget`; configured `destructiveAllowPaths`, `secretDenyPaths`, `disabledRules`, `ruleMessages`, `transparentWrappers`, `commandTools`), `modeOptions`, rule loading and selection, path rules, `GUARD_VERSION` | CORE (engine) + AGENT (tools) |
+| `extensions/pi-security-guard/rules.mjs` (530) | Rule catalog metadata and action intents (`INTENTS`, `INTENT_FOOTERS`, `intentForRule`, `footerForIntent`) | CORE |
+| `extensions/pi-security-guard/explain.mjs` (196), `explain-cli.mjs` (74), `rules-cli.mjs` (108), `rule-sets.mjs` (41), `status-report.mjs` (198) | Offline lookups: `--explain` trace, `--rules` listing, `--status`/`--doctor --json` report; shared rule-set loading | CORE |
+| `extensions/pi-security-guard/disk.mjs` (123) | `diskDestroy`: wipefs/sgdisk/parted/diskutil detection (backstop/disk-destroy) | CORE |
+| `extensions/pi-security-guard/guard-env.mjs` (195), `guard-config-check.mjs` (66), `deny-path.mjs` (82) | Launcher→guard config environment (`readGuardConfigEnv`, path/rule/wrapper/tool validators); launcher validation CLI; deny-path matching for shell words and local paths (`backstop/secret-deny-path`) | CORE |
+| `extensions/pi-security-guard/budget.mjs` (46), `derived.mjs` (38), `lex.mjs` (216), `awk.mjs` (112), `pipelines.mjs` (164), `interpreters.mjs` (209), `dynamic.mjs` (69) | Per-call analysis budget; derived shell commands from wrappers, awk (`system`/pipes), xargs/parallel, interpreter inline code and heredocs; dynamic execution detection (strict) | CORE |
 | `backstops.mjs` (1999), `words.mjs` (397), `shell.mjs` (714) | Mode-independent deny-lists in named groups; word-level reading of a command; de-obfuscation | CORE |
-| `destructive.mjs` (338), `questions.mjs` (462) | Actions asked about (refused in strict); push/rebase/pipe-to-shell/decode-exec/`.pi/` questions and strict's uploads | CORE |
+| `destructive.mjs` (541), `questions.mjs` (462) | Actions asked about (refused in strict), including Git/rsync/dynamic-delete; push/rebase/pipe-to-shell/decode-exec/`.pi/` questions and strict's uploads | CORE |
 | `tools.mjs` (142), `scope.mjs` (145) | Modelled tools of Pi and its packages, local paths of any other tool; `allowed_tools` scopes | AGENT / CORE |
 | `site.mjs` (107), `audit.mjs` (164), `audit-report.mjs` (282) | `site.json` (home, aliases, scratch dir, floors); the audit log; its reader | CORE |
 | `selftest.mjs` (282), `e2e-check.mjs` (406) | Boot self-test (`--site`, `--version`); end-to-end check run inside the sandbox | AGENT (mechanism CORE) |
@@ -103,7 +108,7 @@ are [DIVERT.md](../DIVERT.md).
 | `share/AGENTS.md` (260) | Sandbox rules for the model (`~/.pi/agent/AGENTS.md`, or `/opt/pi-guard/AGENTS.md`) | AGENT (content mostly CORE) |
 | `share/settings.base.json`, `share/ext-agent.mjs` (337) | The settings' security keys; `seed`/`enforce`/`check`/`missing` | AGENT |
 | `share/config.example` (186), `share/allow.json.example` | User config template; allow-rule example | CORE + AGENT |
-| `tests/*.test.{mjs,sh}`, `tests/run-all.sh`, `tests/corpus/*.json` | Policy, wiring, settings, threat matrix, installer and sandbox suites; benign/hostile/tools/parity corpora | CORE |
+| `tests/*.test.{mjs,sh}`, `tests/run-all.sh`, `tests/corpus/*.json` | Policy, guard-config (`destructive.allow_paths`, `secret.deny_paths`, `rule.off`/`rule.message`, `wrapper.pass`, `tool.command`), wiring, settings, threat matrix, explain/rules/status CLIs, installer and sandbox suites; benign/hostile/tools/parity corpora | CORE |
 | `.github/workflows/ci.yml`, `security.yml` | Syntax, ShellCheck, suites (Node 22/24/26), install/sandbox, GUARD_VERSION bump; gitleaks | CORE |
 | `docs/*.md`, `README.md`, `SECURITY.md`, `CONTRIBUTING.md`, `AGENTS.md`, `CHANGELOG.md`, `DIVERT.md` | Documentation | — |
 

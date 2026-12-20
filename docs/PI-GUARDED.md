@@ -19,14 +19,25 @@ pi-guarded --shell -c 'findmnt -R /'   # one command in it
 pi-guarded --dry-run          # print the bwrap command and the names of the session's variables
 pi-guarded --check            # preflight, mounts and variables, diagnostics, end-to-end check
 pi-guarded --audit            # what the guard refused or asked about (--since 7d, --rule ID, --json)
+pi-guarded --explain [--json] [--cwd DIR] CMD  # why a shell command would be allowed, asked about or refused
+pi-guarded --rules [--json]   # the built-in rules with their intents and the vendored pattern counts
+pi-guarded --status [--json]  # the effective policy, install, settings, environment, audit and rule counts
+pi-guarded --doctor [--json]  # preflight and session diagnostics without the end-to-end check
 pi-guarded --help-guarded     # the launcher's own help (--help goes to Pi)
 ```
 
 `--shell` runs `bash --noprofile --norc` with the arguments that follow, in
 the sandbox a session would get; it does not run (or record) the end-to-end
-check. `--dry-run` prints the `bwrap` command line, then the names of the
-variables the session would get: their values go to bwrap on a file
-descriptor ([The environment](#the-environment)), never on a command line,
+check. `--explain`, `--rules` and `--status` are offline lookups against the
+installed guard: no sandbox, no project and no preflight; `--policy M` before
+them changes the mode they explain, list or report. `--status` validates the
+config lists (an invalid one still exits 2) and prints a read-only report in
+text or JSON (with `--status --json`). `--doctor` runs the preflight and the
+session diagnostics without the end-to-end check (`--check` stays the full
+check; `--doctor --json` prints the diagnostics as JSON on stdout without
+the summary). `--dry-run` prints the `bwrap`
+command line, then the names of the variables the session would get: their
+values go to bwrap on a file descriptor ([The environment](#the-environment)), never on a command line,
 and are not shown. Pi arguments that would bypass the guard or the sandboxed
 state (`--no-extensions`, `--agent-dir`, `--session-dir`), the commands
 that change Pi itself (`pi install`, `update`, `remove`, `uninstall`,
@@ -420,6 +431,19 @@ keys add up.
 | `agent.rw=ENTRY` | — | an agent-dir entry the session writes |
 | `agent.tmp=ENTRY` | `agents` | a discarded overlay: `agents`, `skills`, `prompts` or `themes` |
 | `hide=PATH` | — | a directory emptied or a file masked |
+| `destructive.allow_paths=PATH` | — | roots whose recursive delete is ordinary (`rm`, `find -delete`, `rsync --delete`); never relaxes backstops or strict's dynamic-delete refusal |
+| `secret.deny_paths=PATH` | — | extra roots refused in every mode as `backstop/secret-deny-path` (shell commands, read/write/edit, unknown tool paths) |
+| `rule.off=RULE_ID` | — | disable a non-catastrophic `destructive/*` or permitted `ask/*` rule outside `strict`; refused with `strict` (exit 2) and read at load time |
+| `rule.message=RULE_ID: TEXT` | — | replace one rule's reason body (one line, max 400 characters); id, evidence, intent and audit stay |
+| `wrapper.pass=NAME` | — | peel a custom wrapper command in command analysis |
+| `tool.command=NAME[:CWD_FIELD]` | — | declare an unmodelled tool whose `command` (and optional cwd) field is judged as shell |
+
+Path entries must be absolute or `~/...`, without globs, never `/`, the
+home or a parent of it, the guard's own directories or the host home;
+reserved wrapper names and built-in/modelled tool names are refused. These
+keys are validated by the launcher (and shown by `autoinstall.sh --diff`),
+exported to the guard as `PI_DOCKERIZED_*` environment lists and read once
+when a session loads the guard (restart to change them).
 
 A system install's `/opt/pi-guard/system.conf` accepts only
 `security_policy`, `git_readonly`, `git_hardening` and `network`, as floors

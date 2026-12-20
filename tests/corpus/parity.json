@@ -13092,7 +13092,8 @@
    "expect": {
     "balanced": "allow",
     "off": "allow"
-   }
+   },
+   "divergence": "Pi asks about unresolved recursive delete targets in balanced (destructive/dynamic-delete) and refuses them in strict; claude-guard allows dynamic rm targets in its standard mode."
   },
   {
    "id": "everyday-allow-184",

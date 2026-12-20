@@ -157,11 +157,40 @@ const dir = installExtension("ext");
   check("reason is a string", typeof denied?.reason === "string" && denied.reason.length > 0);
   check("internal rule id is not leaked to Pi", denied && !("rule" in denied));
   check(
-    "the reason names the guard version and the rule",
-    /\[pi-guard-\d+:backstop\/[a-z-]+\]$/.test(denied?.reason ?? ""),
+    "the reason names the guard version, the rule and the intent footer",
+    /\[pi-guard-\d+:backstop\/[a-z-]+\]/.test(denied?.reason ?? "") &&
+      /Do not retry this operation/.test(denied?.reason ?? ""),
     denied?.reason,
   );
   check("allowed call returns nothing", allowed === null);
+}
+
+// --- Intent footers, matched segments and the audit intent field -------------
+{
+  const audit = join(root, "intent-audit.jsonl");
+  const nested = runEvents(dir, [bash('sh -c "cat .env"')], { PI_DOCKERIZED_AUDIT_FILE: audit });
+  const out = nested.results?.[0];
+  check("a nested block returns a reason", typeof out?.reason === "string", out?.reason);
+  check(
+    "a nested block shows the matched segment",
+    /Segment: cat \.env/.test(out?.reason ?? ""),
+    out?.reason,
+  );
+  check(
+    "a nested block keeps the rule tag and the footer",
+    /\[pi-guard-\d+:backstop\/secret-path\]/.test(out?.reason ?? "") &&
+      /Do not retry this operation/.test(out?.reason ?? ""),
+    out?.reason,
+  );
+  const entry = readAudit(audit).find((e) => e.tool === "bash");
+  check(
+    "the audit entry records the intent",
+    entry?.intent === "hard_stop" && entry?.rule === "backstop/secret-path",
+    JSON.stringify(entry),
+  );
+  // A direct block does not repeat the command as a separate Segment.
+  const direct = runEvents(dir, [bash("cat .env")]);
+  check("a direct block has no redundant Segment line", !/Segment:/.test(direct.results?.[0]?.reason ?? ""), direct.results?.[0]?.reason);
 }
 
 // --- Audit log ---------------------------------------------------------------------
@@ -732,9 +761,13 @@ console.log("HOOK " + JSON.stringify(out));
 // --- Missing pattern files warn but the backstops hold -----------------------------------------
 {
   const bare = installExtension("bare", { withPolicies: false });
-  const { results, stderr } = runEvents(bare, [bash("cat .env"), bash("ls")]);
+  const audit = join(root, "bare-audit.jsonl");
+  const { results, stderr } = runEvents(bare, [bash("cat .env"), bash("ls")], { PI_DOCKERIZED_AUDIT_FILE: audit });
   check("missing policies are reported", /WARNING: cannot load/.test(stderr), stderr);
   check("backstops still block without policies", results?.[0]?.block === true);
+  check("a degraded load warns in the refusal", /Config warning:/.test(results?.[0]?.reason ?? ""), results?.[0]?.reason);
+  const start = readAudit(audit).find((e) => e.event === "start");
+  check("the start entry lists the warnings", Array.isArray(start?.warnings) && start.warnings.length > 0, JSON.stringify(start));
 }
 
 // --- Boot self-test ---------------------------------------------------------------------------------
