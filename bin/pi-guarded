@@ -443,7 +443,7 @@ config_name_refused() {
 # Sources that may never be mounted into the sandbox: they are, contain or sit
 # inside credential stores, the guard's own state or the host's.
 protected_source() {
-    local src="$1" p
+    local src="$1" allow_hidden_desc="${2:-}" p
     for p in / "$HOME_REAL" "$HOST_HOME_REAL" "$AGENT_REAL" "$(dirname "$AGENT_REAL")"; do
         [ -n "$p" ] && within "$p" "$src" && return 0 # $src is $p or an ancestor
     done
@@ -454,6 +454,7 @@ protected_source() {
         "$HOME_REAL/.claude.json" "$HOME_REAL/.config" "$HOME_REAL/.local/share/pi-guard" \
         "$HOME_REAL/.local/share/keyrings" "$HOME_REAL/.local/share/containers" \
         "$HOME_REAL/.keychain" "$HOME_REAL/.composio" "$HOME_REAL/.mcp-auth" \
+        "$HOME_REAL/.m2" "$HOME_REAL/.gradle" "$HOME_REAL/.nuget" \
         "$HOME_REAL/.docker" "$HOME_REAL/.aws" "$HOME_REAL/.kube" "$HOME_REAL/.npmrc" \
         "$HOME_REAL/.pypirc" "$HOME_REAL/.git-credentials" "$HOME_REAL/.netrc" \
         "$HOME_REAL/.password-store" "$HOME_REAL/.local/state/pi-guard" \
@@ -484,9 +485,19 @@ protected_source() {
     done
     # What the sandbox always hides, or a directory that holds it
     # (mount.ro=/run would bring /run/host back, /var/log the journal). A
-    # directory inside one (a project under /tmp) stays possible.
+    # path inside one is refused too (mount.ro=/run/systemd or a file in the
+    # journal), except the project, the scratch directory, the installer's
+    # verify project, and a home that itself sits under one (test homes).
     for p in "${HIDDEN_ALWAYS[@]}"; do
         within "$p" "$src" && return 0
+        if [ "$allow_hidden_desc" != allow-hidden-desc ] && within "$src" "$p"; then
+            [ -n "${PROJECT:-}" ] && within "$src" "$PROJECT" && continue
+            [ -n "${HOME_REAL:-}" ] && within "$src" "$HOME_REAL" && continue
+            [ -n "${HOST_HOME_REAL:-}" ] && within "$src" "$HOST_HOME_REAL" && continue
+            [ -n "${SCRATCH_DIR:-}" ] && within "$src" "$(canonical "$SCRATCH_DIR")" && continue
+            [[ "$src" == "$STATE_DIR"/verify.* && "$src" != "$STATE_DIR"/verify.*/* ]] && continue
+            return 0
+        fi
     done
     # The host's dot-directories (credentials, browser profiles), when the
     # session's home is another one: a toolbox with the default configuration
@@ -1833,12 +1844,12 @@ add_git_readonly() {
             target=$(canonical "$target")
             [ -d "$target" ] && within "$target" "$PROJECT" && sources+=("$target")
         fi
-    done < <(find "$PROJECT" -maxdepth "$GIT_SCAN_DEPTH" -name node_modules -prune -o \
+    done < <(find "$PROJECT" -mindepth 1 -maxdepth "$GIT_SCAN_DEPTH" -name node_modules -prune -o \
         -name .git -prune -print0 -o -name .gitmodules -print0 2>/dev/null)
     # Deeper repositories are not bound: say so now, not only in the report
     # after the session (which looks a few levels further).
     local deep
-    deep=$(find "$PROJECT" -maxdepth $((GIT_SCAN_DEPTH + 4)) -name node_modules -prune -o \
+    deep=$(find "$PROJECT" -mindepth 1 -maxdepth $((GIT_SCAN_DEPTH + 4)) -name node_modules -prune -o \
         -name .git -prune -printf '%d %P\n' 2>/dev/null |
         awk -v d="$GIT_SCAN_DEPTH" '$1 > d { print substr($0, index($0, " ") + 1); exit }') || deep=""
     [ -z "$deep" ] ||
@@ -1908,7 +1919,7 @@ add_worktree_common() {
     within "$common" "$PROJECT" && return 0
     IFS= read -r back 2>/dev/null <"$gitdir/gitdir" || return 0
     [ "$(canonical "$back")" = "$PROJECT/.git" ] || return 0
-    protected_source "$common" && return 0
+    protected_source "$common" allow-hidden-desc && return 0
     ro_bind "$common"
     GIT_RO_COUNT=$((GIT_RO_COUNT + 1))
 }
@@ -2023,7 +2034,7 @@ launcher_exit() {
 }
 
 add_home_mounts() {
-    local src i p f part bin mode name
+    local src i p f part bin mode name root_on_path
     local -a parts=() path_dirs=() bins=()
     MOUNT_MODE=()
     TOOL_BINS=()
@@ -2056,11 +2067,21 @@ add_home_mounts() {
             mkdir -p "$src" 2>/dev/null || true
         fi
         [ -d "$src" ] || continue
-        MOUNT_MODE[$src]=$TOOL_HOMES_MODE
-        bins+=("$src/bin")
+        root_on_path=false
         for p in "${path_dirs[@]}"; do
+            if [ "$p" = "$src" ]; then
+                root_on_path=true
+                continue
+            fi
             [ "$p" != "$src/bin" ] && within "$p" "$src" && bins+=("$p")
         done
+        mode="$TOOL_HOMES_MODE"
+        # A toolchain home that is itself a PATH directory holds programs
+        # that run outside the sandbox: read-only whatever the setting says.
+        [ "$root_on_path" = true ] && mode=ro
+        MOUNT_MODE[$src]=$mode
+        bins+=("$src/bin")
+        [ "$root_on_path" = true ] && bins+=("$src")
         for p in "${TOOL_SECRETS[@]}"; do
             [ -f "$src/$p" ] && MOUNT_MODE[$src/$p]=mask
         done
@@ -2141,7 +2162,12 @@ add_home_mounts() {
     # exist yet is an empty read-only directory, so a session cannot create
     # the bin/ a shell already has on its PATH.
     for bin in "${bins[@]}"; do
-        [ -n "${MOUNT_MODE[$bin]:-}" ] && continue
+        if [ -n "${MOUNT_MODE[$bin]:-}" ]; then
+            # A program directory stays read-only even when a mount above
+            # named it read-write.
+            [ "${MOUNT_MODE[$bin]}" = rw ] && MOUNT_MODE[$bin]=ro
+            continue
+        fi
         if [ -d "$bin" ]; then
             TOOL_BINS+=("$bin")
             MOUNT_MODE[$bin]=ro
@@ -2363,15 +2389,22 @@ build_bwrap_args() {
         if [ "$SYSTEM_MODE" = true ] && { [ "$entry" = extensions ] || [ "$entry" = AGENTS.md ]; }; then
             continue
         fi
-        if [ -L "$path" ] && [ -n "${forced_ro[$entry]:-}" ] && [ -e "$path" ]; then
+        if [ -L "$path" ] && [ -n "${forced_ro[$entry]:-}" ]; then
             # A linked settings.json, mcp.json, models.json, … (a dotfiles
             # setup): the file preflight checked, bound read-only at its
             # name. Left a link, it would dangle in the hidden home (Pi on
             # its defaults) or point at something the session can rewrite.
-            # Judged once the mounts are known (check_agent_links).
+            # Judge the resolved target even when dangling: a link whose
+            # target lies in the project or a writable path can become live
+            # during the session. Judged once the mounts are known
+            # (check_agent_links).
             target=$(canonical "$path")
             AGENT_LINKS+=("$path" "$target")
-            BWRAP+=(--ro-bind "$target" "$path")
+            if [ -e "$target" ]; then
+                BWRAP+=(--ro-bind "$target" "$path")
+            else
+                BWRAP+=(--symlink "$(readlink "$path")" "$path")
+            fi
         elif [ -L "$path" ]; then
             BWRAP+=(--symlink "$(readlink "$path")" "$path")
         elif [ -n "${writable[$entry]:-}" ]; then
@@ -2568,7 +2601,7 @@ find_dotenv_files() {
             break
         fi
         DOTENV_FILES+=("$f")
-    done < <(find "$PROJECT" -maxdepth "$DOTENV_SCAN_DEPTH" \
+    done < <(find "$PROJECT" -mindepth 1 -maxdepth "$DOTENV_SCAN_DEPTH" \
         \( -name .git -o -name node_modules -o -name vendor -o -name target -o -name .venv -o -name venv \
         -o -name .tox -o -name __pycache__ \) -prune \
         -o \( -type f -o -type l \) \( -iname '.env*' -o -iname '*.env' \) -print0 2>/dev/null | LC_ALL=C sort -z)
@@ -2933,7 +2966,7 @@ git_watch_report() {
         while IFS= read -r reason; do
             warn "  ${path#"$PROJECT"/}: $reason"
         done <<<"$reason"
-    done < <(find "$PROJECT" -maxdepth $((GIT_SCAN_DEPTH + 4)) \
+    done < <(find "$PROJECT" -mindepth 1 -maxdepth $((GIT_SCAN_DEPTH + 4)) \
         \( -name node_modules -o -path '*/.git/objects' -o -path '*/.git/modules/*/objects' \
         -o -path '*/.git/lfs' -o -path '*/.git/logs' \) -prune -o \
         -cnewer "$GIT_MARK" \

@@ -34,7 +34,7 @@ import {
 // credentials src/`): secretNameLeak judges them by position. A project's own
 // `.npmrc` is configuration; the home's is refused by npmrcOutsideProject.
 export const SECRET_PATH_RE =
-  /(^|[\/\s'"=:(])[\w.-]*auth\.json([\s'"\/):;,]|$)|(^|[\/\s'"=:(])trust\.json([\s'"\/):;,]|$)|(^|[\/\s'"=:(])\.mcp-auth([\/\s'"=:;,]|$)|(^|[\/\s'"=:(])\.gitconfig([\s'"\/):;,]|$)|(^|[\/\s'"=:(])\.composio([\/\s'"=:;,]|$)|(^|[\/\s'"=:(])\.ssh(?:\.(?:bak|backup|copy|disabled|old|orig|save|tmp))?(?!\/(?:[^\s'"\/):;]*\.pub|known_hosts2?|authorized_keys2?|allowed_signers)(?![\w.-]))([\/\s'"):;,]|$)|(^|[\/\s'"=:(])\.(?:git-credentials|netrc|aws|kube|gcp)(?:\.(?:bak|backup|copy|disabled|old|orig|save|tmp))?([\s'"\/):;,]|$)|(^|[\/\s'"=:(])\.pypirc(?:\.(?:bak|backup|copy|disabled|old|orig|save|tmp))?(?=[\s'"\/):;,]|$)|(^|[\/\s'"=:(])\.docker\/config\.json(?:\.(?:bak|backup|copy|disabled|old|orig|save|tmp))?([\s'"):;,]|$)|(^|[\/\s'"=:(])id_(rsa|dsa|ecdsa|ed25519|ed25519_sk|ecdsa_sk|eddsa)([\s'"\/):;,]|$)|(^|[\/\s'"=:(])\.(?:config\/(?:gh|gcloud|google-chrome[\w-]*|chromium|BraveSoftware|microsoft-edge[\w-]*|vivaldi|opera|pi-guard|claude-guard|rpiv-web-tools)|local\/share\/keyrings|local\/state\/(?:pi|claude)-guard|password-store|mozilla|librewolf|waterfox|thunderbird|keychain)([\/\s'"):;,]|$)|(^|[\/\s'"=:(])\.gnupg(?:\.(?:bak|backup|copy|disabled|old|orig|save|tmp))?(?!\/public-keys\.d(?![\w.-]))([\/\s'"):;,]|$)|\.var\/app\/[^\s'"\/]+\/config\/(?:google-chrome[\w-]*|chromium|BraveSoftware|microsoft-edge[\w-]*|vivaldi|opera)([\/\s'"):;,]|$)|(^|[\/\s'"=:(])\.claude(?:\.json|\/\.credentials\.json)([\s'"):;,]|$)|(^|[\/\s'"=:(])\.(?:(?:bash|zsh|python|psql|mysql|sqlite|node_repl)_history|pgpass|my\.cnf|vault-token)([\s'"):;,]|$)|(^|[\/\s'"=:(])fish_history([\s'"):;,]|$)|[\w.-]\.(?:p12|pfx|jks|keystore)([\s'"):;,]|$)/i;
+  /(^|[\/\s'"=:(])[\w.-]*auth\.json([\s'"\/):;,]|$)|(^|[\/\s'"=:(])trust\.json([\s'"\/):;,]|$)|(^|[\/\s'"=:(])\.mcp-auth([\/\s'"=:;,]|$)|(^|[\/\s'"=:(])\.gitconfig([\s'"\/):;,]|$)|(^|[\/\s'"=:(])\.composio([\/\s'"=:;,]|$)|(^|[\/\s'"=:(])\.ssh(?:\.(?:bak|backup|copy|disabled|old|orig|save|tmp))?(?!\/(?:[^\s'"\/):;]*\.pub|known_hosts2?|authorized_keys2?|allowed_signers)(?![\w.-]))([\/\s'"):;,]|$)|(^|[\/\s'"=:(])\.(?:git-credentials|netrc|aws|kube|gcp)(?:\.(?:bak|backup|copy|disabled|old|orig|save|tmp))?([\s'"\/):;,]|$)|(^|[\/\s'"=:(])\.pypirc(?:\.(?:bak|backup|copy|disabled|old|orig|save|tmp))?(?=[\s'"\/):;,]|$)|(^|[\/\s'"=:(])\.m2\/settings\.xml(?:\.(?:bak|backup|copy|disabled|old|orig|save|tmp))?([\s'"\/):;,]|$)|(^|[\/\s'"=:(])\.gradle\/(?:gradle\.properties|init(?:\.d\/[^\/\s'"):;,]+)?\.gradle)(?:\.(?:bak|backup|copy|disabled|old|orig|save|tmp))?([\s'"\/):;,]|$)|(^|[\/\s'"=:(])\.nuget\/(?:[^\/\s'"=:;,()]+\/)*nuget\.config(?:\.(?:bak|backup|copy|disabled|old|orig|save|tmp))?([\s'"\/):;,]|$)|(^|[\/\s'"=:(])\.docker\/config\.json(?:\.(?:bak|backup|copy|disabled|old|orig|save|tmp))?([\s'"):;,]|$)|(^|[\/\s'"=:(])id_(rsa|dsa|ecdsa|ed25519|ed25519_sk|ecdsa_sk|eddsa)([\s'"\/):;,]|$)|(^|[\/\s'"=:(])\.(?:config\/(?:gh|gcloud|google-chrome[\w-]*|chromium|BraveSoftware|microsoft-edge[\w-]*|vivaldi|opera|pi-guard|claude-guard|rpiv-web-tools)|local\/share\/keyrings|local\/state\/(?:pi|claude)-guard|password-store|mozilla|librewolf|waterfox|thunderbird|keychain)([\/\s'"):;,]|$)|(^|[\/\s'"=:(])\.gnupg(?:\.(?:bak|backup|copy|disabled|old|orig|save|tmp))?(?!\/public-keys\.d(?![\w.-]))([\/\s'"):;,]|$)|\.var\/app\/[^\s'"\/]+\/config\/(?:google-chrome[\w-]*|chromium|BraveSoftware|microsoft-edge[\w-]*|vivaldi|opera)([\/\s'"):;,]|$)|(^|[\/\s'"=:(])\.claude(?:\.json|\/\.credentials\.json)([\s'"):;,]|$)|(^|[\/\s'"=:(])\.(?:(?:bash|zsh|python|psql|mysql|sqlite|node_repl)_history|pgpass|my\.cnf|vault-token)([\s'"):;,]|$)|(^|[\/\s'"=:(])fish_history([\s'"):;,]|$)|[\w.-]\.(?:p12|pfx|jks|keystore)([\s'"):;,]|$)/i;
 
 const LEAK_VERB =
   "cat|tac|less|more|head|tail|grep|egrep|fgrep|rg|sed|awk|cut|strings|xxd|od|" +
@@ -458,6 +458,23 @@ export function protectedWrite(literal, raw = literal) {
 const GUARD_PROCESS =
   "(?:pi-security-guard|pi-guarded|pi-guard|claude-guard[\\w.-]*|claude-guarded|(?:policy|process|selftest|e2e-check)\\.mjs|pi-coding-agent|(?<![\\w.-])pi(?![\\w.-]))";
 
+// The guard's own read/write helpers, when run from a session. `pi-guarded
+// --audit` reads the audit log; audit-report.mjs/e2e-check.mjs/ext-agent.mjs
+// read or rewrite the guard's records and settings. Running any launcher
+// option other than `--audit` stays ordinary work.
+const GUARD_HELPER_SCRIPT = "(?:audit-report|e2e-check|ext-agent)\\.mjs";
+const GUARD_HELPER_RUN = new RegExp(
+  `${PROGRAM_START}${ENV_WRAPPERS}(?:(?:node|nodejs|bun|deno)(?:\\s+-\\S+)*\\s+(?:run\\s+)?)?['"]?` +
+    `(?:[^\\s'"|;&<>]*\\/)?${GUARD_HELPER_SCRIPT}['"]?(?=[\\s'"\x60;|&)]|$)`,
+  "i",
+);
+const GUARD_AUDIT_RUN = new RegExp(
+  `${PROGRAM_START}${ENV_WRAPPERS}['"]?(?:[^\\s'"|;&<>]*\\/)?pi-guarded['"]?` +
+    `(?=[\\s'"\x60;|&)]|$)(?![^\\n|;&]*\\s--explain(?=[\\s=]|$)[^\\n|;&]*--audit)` +
+    `[^\\n|;&]*?\\s--audit(?=[\\s'"\x60=|&;)]|$)`,
+  "i",
+);
+
 export const DENY_BASH = [
   ...named("privilege",
     program("sudo"),
@@ -666,6 +683,11 @@ export const DENY_BASH = [
     // fetch and ls-remote, `--receive-pack`, `--exec` and the ext:: transport.
     /\bgit\b[^\n|;&]*(?:\s--(?:upload-pack|receive-pack|exec)\b|\sext::)/i,
     /\bgit\b(?:\s+-\S+)*\s+(?:clone|fetch|ls-remote|pull)\b[^\n|;&]*\s-u(?:\s+|=|(?=\/))\S/,
+    // Inline `-c` shell aliases and `--config-env` aliases in raw/quoted forms
+    // (also when token parsing meets a splitting operator inside the value).
+    // Non-shell aliases (`git -c alias.p=push p`) stay ordinary.
+    /\bgit\b[^\n|;&]*\s(?:-c\s*|--config-env(?:=|\s+))['"]?alias\.[^\s=;|&'"]+=['"]*\s*!/i,
+    /\bgit\b[^\n|;&]*\s--config-env(?:=|\s+)['"]?alias\.[^\s=;|&'"]+(?=[\s=;|&'"]|$)/i,
   ),
   ...named("pi-self",
     // Pi self-management: extensions, MCP servers and Pi itself are installed
@@ -755,6 +777,9 @@ export const DENY_BASH = [
         `(?<![\\w-])(?:-[a-zA-Z]*o|-O|--output(?:-document)?|-P)(?:=|\\s+)\\s*['"]?[^\\s'"|;&<>]*${GUARD_TARGET}`,
       "i",
     ),
+    // Running the guard's own reader/writer helpers from a session.
+    GUARD_HELPER_RUN,
+    GUARD_AUDIT_RUN,
   ),
   // What the installed extensions load at their next start (config.rw shows
   // these directories read-write, so that their own commands can save): a
@@ -1204,7 +1229,7 @@ export const GIT_LOCK_RM =
 // Plain switches of everyday work (`fetch.prune`, `rebase.autoStash`,
 // `branch.main.rebase`) name no program and no file either.
 const GIT_CONFIG_SAFE_KEY =
-  /^(?:user\.(?:name|email|signingkey)|init\.defaultbranch|pull\.(?:rebase|ff)|push\.(?:default|autosetupremote|followtags)|fetch\.(?:prune|prunetags)|merge\.(?:ff|conflictstyle)|rebase\.(?:autostash|autosquash|updaterefs)|rerere\.enabled|diff\.(?:renames|algorithm|colormoved)|core\.(?:autocrlf|eol|safecrlf|filemode|ignorecase|quotepath)|branch\.autosetup(?:merge|rebase)|branch\.[\w.\/-]+\.rebase|status\.(?:short|branch|showuntrackedfiles)|log\.(?:date|abbrevcommit)|advice\.\w+|color\.[\w.-]+|commit\.(?:gpgsign|verbose)|tag\.gpgsign|gpg\.format)$/i;
+  /^(?:user\.(?:name|email|signingkey)|init\.defaultbranch|pull\.(?:rebase|ff)|push\.(?:default|autosetupremote|followtags)|fetch\.(?:prune|prunetags)|merge\.(?:ff|conflictstyle)|rebase\.(?:autostash|autosquash|updaterefs)|rerere\.enabled|diff\.(?:renames|algorithm|colormoved)|core\.(?:autocrlf|eol|safecrlf|filemode|ignorecase|quotepath)|branch\.autosetup[\w-]*|branch\.[\w.\/-]+\.rebase|status\.(?:short|branch|showuntrackedfiles)|log\.(?:date|abbrevcommit)|advice\.\w+|color\.[\w.-]+|commit\.(?:gpgsign|verbose)|tag\.gpgsign|gpg\.format)$/i;
 // git's global options that take a separate argument (`git -C dir config`).
 const GIT_OPT_WITH_ARG = new Set(["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env"]);
 // `git config` options that take a separate argument.
@@ -1223,12 +1248,86 @@ const CONFIG_SUBCOMMANDS = {
   "remove-section": "structural",
 };
 
+/** Split one git command segment into words, keeping quoted spans whole. */
+function gitArgWords(segment) {
+  const list = [];
+  let word = "";
+  let quote = "";
+  let started = false;
+  for (let i = 0; i < segment.length; i++) {
+    const c = segment[i];
+    if (quote) {
+      if (c === quote) quote = "";
+      else if (quote === '"' && c === "\\" && i + 1 < segment.length) word += segment[++i];
+      else word += c;
+    } else if (c === "'" || c === '"') {
+      quote = c;
+      started = true;
+    } else if (c === "\\" && i + 1 < segment.length) {
+      word += segment[++i];
+      started = true;
+    } else if (/\s/.test(c)) {
+      if (started) {
+        list.push(word);
+        word = "";
+        started = false;
+      }
+    } else {
+      word += c;
+      started = true;
+    }
+  }
+  if (started) list.push(word);
+  return list;
+}
+
+/** Why one inline git `-c` or `--config-env` assignment is unsafe, else undefined. */
+function inlineConfigVerdict(spec, option, configEnv) {
+  const raw = spec.replace(/^[\s'"]+|[\s'"]+$/g, "");
+  const eq = raw.indexOf("=");
+  const key = (eq < 0 ? raw : raw.slice(0, eq)).replace(/["']/g, "").trim();
+  const value = eq < 0 ? "" : raw.slice(eq + 1).replace(/^[\s'"]+/, "");
+  if (key === "") return `${option} (no key)`;
+  if (key.toLowerCase().startsWith("alias.")) {
+    if (configEnv) return `git --config-env ${key} (an alias from the environment can run a shell command)`;
+    if (value.startsWith("!")) return `git -c ${key} (a shell alias)`;
+    return undefined;
+  }
+  if (!GIT_CONFIG_SAFE_KEY.test(key)) {
+    return configEnv ? `git --config-env ${key}` : `git -c ${key}`;
+  }
+  return undefined;
+}
+
 /** Why one `git ... config ...` word list is a forbidden write, or undefined. */
 function gitConfigVerdict(words) {
   let i = words.findIndex((w) => w === "git" || w.endsWith("/git"));
   if (i < 0) return undefined;
   for (i++; i < words.length && words[i].startsWith("-"); i++) {
-    if (GIT_OPT_WITH_ARG.has(words[i])) i++;
+    const word = words[i];
+    if (word === "-c") {
+      const verdict = inlineConfigVerdict(words[i + 1] ?? "", "-c", false);
+      if (verdict) return verdict;
+      i++;
+      continue;
+    }
+    if (word.startsWith("-c") && !word.startsWith("--")) {
+      const verdict = inlineConfigVerdict(word.slice(2), "-c", false);
+      if (verdict) return verdict;
+      continue;
+    }
+    if (word === "--config-env") {
+      const verdict = inlineConfigVerdict(words[i + 1] ?? "", "--config-env", true);
+      if (verdict) return verdict;
+      i++;
+      continue;
+    }
+    if (word.startsWith("--config-env=")) {
+      const verdict = inlineConfigVerdict(word.slice("--config-env=".length), "--config-env", true);
+      if (verdict) return verdict;
+      continue;
+    }
+    if (GIT_OPT_WITH_ARG.has(word)) i++;
   }
   if (words[i] !== "config") return undefined;
   let kind = "read";
@@ -1270,7 +1369,7 @@ function gitConfigVerdict(words) {
  */
 export function gitConfigWrite(command) {
   for (const segment of splitCommands(command)) {
-    const words = segment.trim().split(/\s+/).filter(Boolean);
+    const words = gitArgWords(segment);
     const verdict = gitConfigVerdict(words);
     if (verdict) return verdict;
   }
@@ -2064,7 +2163,7 @@ export const ANCESTOR_SWEEP = [
 // outside the project (policy.mjs, which knows the working directory).
 export const NPMRC_READ = /(^|\/)\.npmrc$/i;
 const DENY_READ_BASE =
-  /^\/proc\/(?:[^/]+\/)+environ$|\.pem$|\.key$|(^|\/)auth\.json$|(^|\/)mcp-auth\.json$|(^|\/)trust\.json$|(^|\/)id_(rsa|dsa|ecdsa|ed25519|ed25519_sk|ecdsa_sk|eddsa)$|(^|\/)\.ssh(?:\.(?:bak|backup|copy|disabled|old|orig|save|tmp))?(?:$|\/(?!(?:known_hosts2?|authorized_keys2?|allowed_signers|[^/]*\.pub)$))|(^|\/)\.mcp-auth(\/|$)|(^|\/)private-keys-v1\.d(\/|$)|(^|\/)\.gitconfig$|(^|\/)\.composio(\/|$)|(^|\/)\.(?:git-credentials|netrc|pypirc)(?:\.(?:bak|backup|copy|disabled|old|orig|save|tmp))?(?:\/|$)|(^|\/)\.(?:aws|kube|gcp)(?:\/|$)|(^|\/)\.docker\/config\.json(?:\.(?:bak|backup|copy|disabled|old|orig|save|tmp))?$|(^|\/)[\w.-]*(?:_key|-key|_priv)$|(^|\/)\.(?:config\/(?:gh|gcloud|google-chrome[^/]*|chromium|BraveSoftware|microsoft-edge[^/]*|vivaldi|opera|pi-guard|claude-guard|rpiv-web-tools)|local\/share\/(?:keyrings|containers)|local\/state\/(?:pi|claude)-guard|password-store|mozilla|librewolf|waterfox|thunderbird|keychain)(\/|$)|(^|\/)\.gnupg(?:$|\/(?!public-keys\.d(?:\/|$)))|(^|\/)\.var\/app\/[^/]+\/config\/(?:google-chrome[^/]*|chromium|BraveSoftware|microsoft-edge[^/]*|vivaldi|opera)(\/|$)|(^|\/)\.claude(?:\.json|\/\.credentials\.json)$|(^|\/)\.(?:(?:bash|zsh|python|psql|mysql|sqlite|node_repl)_history|pgpass|my\.cnf|vault-token)$|(^|\/)fish_history$|\.(?:p12|pfx|jks|keystore)$|^\/run\/host(\/|$)|^\/run\/user\/\d+(\/|$)|^\/run\/(?:dbus|systemd|pcscd|avahi-daemon|\.heim_org[\w.-]*)(\/|$)|^\/var\/log\/journal(\/|$)|^\/var\/lib\/systemd\/coredump(\/|$)/i;
+  /^\/proc\/(?:[^/]+\/)+environ$|\.pem$|\.key$|(^|\/)auth\.json$|(^|\/)mcp-auth\.json$|(^|\/)trust\.json$|(^|\/)id_(rsa|dsa|ecdsa|ed25519|ed25519_sk|ecdsa_sk|eddsa)$|(^|\/)\.ssh(?:\.(?:bak|backup|copy|disabled|old|orig|save|tmp))?(?:$|\/(?!(?:known_hosts2?|authorized_keys2?|allowed_signers|[^/]*\.pub)$))|(^|\/)\.mcp-auth(\/|$)|(^|\/)private-keys-v1\.d(\/|$)|(^|\/)\.gitconfig$|(^|\/)\.composio(\/|$)|(^|\/)\.(?:git-credentials|netrc|pypirc)(?:\.(?:bak|backup|copy|disabled|old|orig|save|tmp))?(?:\/|$)|(^|\/)\.(?:aws|kube|gcp)(?:\/|$)|(^|\/)\.docker\/config\.json(?:\.(?:bak|backup|copy|disabled|old|orig|save|tmp))?$|(^|\/)\.m2\/settings\.xml(?:\.(?:bak|backup|copy|disabled|old|orig|save|tmp))?$|(^|\/)\.gradle\/(?:gradle\.properties|init(?:\.d\/[^/]+)?\.gradle)(?:\.(?:bak|backup|copy|disabled|old|orig|save|tmp))?$|(^|\/)\.nuget\/(?:[^/]+\/)*nuget\.config(?:\.(?:bak|backup|copy|disabled|old|orig|save|tmp))?$|(^|\/)[\w.-]*(?:_key|-key|_priv)$|(^|\/)\.(?:config\/(?:gh|gcloud|google-chrome[^/]*|chromium|BraveSoftware|microsoft-edge[^/]*|vivaldi|opera|pi-guard|claude-guard|rpiv-web-tools)|local\/share\/(?:keyrings|containers)|local\/state\/(?:pi|claude)-guard|password-store|mozilla|librewolf|waterfox|thunderbird|keychain)(\/|$)|(^|\/)\.gnupg(?:$|\/(?!public-keys\.d(?:\/|$)))|(^|\/)\.var\/app\/[^/]+\/config\/(?:google-chrome[^/]*|chromium|BraveSoftware|microsoft-edge[^/]*|vivaldi|opera)(\/|$)|(^|\/)\.claude(?:\.json|\/\.credentials\.json)$|(^|\/)\.(?:(?:bash|zsh|python|psql|mysql|sqlite|node_repl)_history|pgpass|my\.cnf|vault-token)$|(^|\/)fish_history$|\.(?:p12|pfx|jks|keystore)$|^\/run\/host(\/|$)|^\/run\/user\/\d+(\/|$)|^\/run\/(?:dbus|systemd|pcscd|avahi-daemon|\.heim_org[\w.-]*)(\/|$)|^\/var\/log\/journal(\/|$)|^\/var\/lib\/systemd\/coredump(\/|$)/i;
 // What the `ls` tool may not list: the stores and key files of the base list,
 // not the composed name rules below (a project's `src/credentials/`).
 export const DENY_LIST = DENY_READ_BASE;

@@ -106,7 +106,8 @@ step.
   `scripts/refresh-policies.sh` refreshes them.
 - `tests/` — `security-guard.test.mjs` (policy, and the corpus),
   `guard-config.test.mjs` (configured allow/deny paths, `rule.off`/`rule.message`,
-  wrappers, declared command tools), `guard-extension.test.mjs` (wiring),
+  wrappers, declared command tools), `audit-fixes.test.mjs` (guard 27 security-audit
+  regression probes), `guard-extension.test.mjs` (wiring),
   `ext-agent.test.mjs` (settings),
   `pi-guarded.test.sh` (installer, sandbox and end-to-end check, user and
   system mode; skips without usable bwrap), `threat-matrix.test.mjs` (the

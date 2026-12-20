@@ -61,6 +61,21 @@ function pipelineIndex(tokens) {
     if (/^[A-Za-z_]\w*=/.test(word)) continue;
     const name = baseName(word);
     if (name === "xargs" || name === "parallel") return { index: i, name };
+    if (name === "busybox" || name === "toybox") {
+      let j = i + 1;
+      while (j < tokens.length && tokens[j].startsWith("-")) {
+        if (tokens[j] === "--") {
+          j++;
+          break;
+        }
+        j++;
+      }
+      if (j < tokens.length) {
+        const applet = baseName(tokens[j]);
+        if (applet === "xargs" || applet === "parallel") return { index: j, name: applet };
+      }
+      return undefined;
+    }
     if (!WRAPPERS.has(name)) return undefined;
     // Skip the wrapper's options and its own operand (`timeout 5`, `env -u X`).
     while (i + 1 < tokens.length) {

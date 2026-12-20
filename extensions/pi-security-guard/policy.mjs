@@ -63,12 +63,15 @@ import {
   writeRuleExcused,
 } from "./backstops.mjs";
 import { auditRedact } from "./audit.mjs";
+import { joinWords } from "./lex.mjs";
 import { destructiveAction } from "./destructive.mjs";
-import { shellQuestion, writeQuestion } from "./questions.mjs";
+import { shellQuestions, writeQuestion } from "./questions.mjs";
 import { MAX_TOOL_PATHS, TOOL_SCRATCH_DIRS, localPaths, toolModel } from "./tools.mjs";
-import { ENV_FILE_QUOTED, dotenvRead, envFileWord, globSafeSegment, segments, words } from "./words.mjs";
+import { ENV_FILE_QUOTED, dotenvRead, envFileWord, globSafeSegment, commandIndex, segments, words, writtenTargets } from "./words.mjs";
 import {
+  argumentForm,
   assignedForm,
+  cdParts,
   cdResolvedForm,
   compactBlanks,
   dataHereDoc,
@@ -105,7 +108,7 @@ export {
 // Bump when guard behavior changes (CI requires it to increase with any change
 // to the guard or policies/). Single source of truth: pi-guarded and the
 // installer read it through `selftest.mjs --version`; refusals carry it.
-export const GUARD_VERSION = 26;
+export const GUARD_VERSION = 27;
 
 // Longest value evaluated. Several vendored and backstop patterns scan with
 // `[^\n|;&]*`, which is quadratic on long lines. Beyond the cap the call is
@@ -542,12 +545,12 @@ const isPayloadKey = (key) => PAYLOAD_KEYS.has(normalizeKey(key));
 // (`write_to_terminal {text}`, `run_command {body}`): a data key there is no
 // exemption. Deeper ones are an app's payload (a Composio action's
 // `arguments.content`), data as anywhere else.
-export function unknownToolValues(obj, exec = false, out = [], depth = 0, key = "") {
+export function unknownToolValues(obj, exec = false, out = [], depth = 0, key = "", top = false) {
   if (obj == null) return out;
   if (typeof obj === "string") {
-    out.push({ value: obj, exec, key });
+    out.push({ value: obj, exec, key, top });
   } else if (Array.isArray(obj)) {
-    for (const v of obj) unknownToolValues(v, exec, out, depth + 1, key);
+    for (const v of obj) unknownToolValues(v, exec, out, depth + 1, key, top);
   } else if (typeof obj === "object") {
     for (const [key, v] of Object.entries(obj)) {
       const prose =
@@ -561,7 +564,18 @@ export function unknownToolValues(obj, exec = false, out = [], depth = 0, key = 
         }
         continue;
       }
-      unknownToolValues(v, exec || EXEC_KEYS.has(normalizeKey(key)), out, depth + 1, key);
+      const childExec = exec || EXEC_KEYS.has(normalizeKey(key));
+      const childTop = depth === 0;
+      // An argv array under an executable key is one command line: scan the
+      // joined command too (and instead of every element separately). Keep
+      // heterogeneous arrays on the recursive path.
+      if (childExec && Array.isArray(v) && v.length > 0 && v.every((s) => typeof s === "string")) {
+        out.push({ value: joinWords(v), exec: true, key, top: childTop });
+        // A single element may itself be a complete command (`argv: ["rm -rf ~"]`).
+        if (v.length === 1) out.push({ value: v[0], exec: true, key, top: false });
+        continue;
+      }
+      unknownToolValues(v, childExec, out, depth + 1, key, childTop);
     }
   }
   return out;
@@ -717,6 +731,150 @@ function carriedTextBlanked(command, isFile, messages = blankGitMessages(command
   return blankDataWords(messages, isFile, (segment) => REPARSER.test(literalForm(segment)));
 }
 
+// A symlink inside the project can point at a secret, the agent dir or another
+// protected target; shell text rules cannot see where it lands. Resolve path
+// operands (including redirection targets and cd-relative paths) and judge the
+// real path too. Only paths that resolve differently are re-checked here:
+// direct targets are already covered by the rule sets and backstops.
+function aliasOnlyPath(raw, real) {
+  for (const [alias, canonical] of [
+    ["/home/", "/var/home/"],
+    ["/var/home/", "/home/"],
+  ]) {
+    if (raw.startsWith(alias) && real === canonical + raw.slice(alias.length)) return true;
+  }
+  for (const alias of SITE.agentHomeAliases) {
+    if (typeof alias !== "string" || alias === SITE.agentHome) continue;
+    if (raw === alias || raw.startsWith(`${alias}/`)) {
+      const mapped = SITE.agentHome + raw.slice(alias.length);
+      if (real === mapped || real === tryRealpath(mapped)) return true;
+    }
+    if (raw === SITE.agentHome || raw.startsWith(`${SITE.agentHome}/`)) {
+      const mapped = alias + raw.slice(SITE.agentHome.length);
+      if (real === mapped || real === tryRealpath(mapped)) return true;
+    }
+  }
+  return false;
+}
+
+function resolvedShellPathProblem(command, opts) {
+  const home = opts.home ?? SITE.agentHome;
+  const baseCwd = typeof opts.cwd === "string" && opts.cwd.startsWith("/") ? opts.cwd : undefined;
+  let checks = 0;
+  const resolveDir = (dir, base) => {
+    if (dir === undefined) return base;
+    let d = dir;
+    if (/^(?:~|\$HOME|\$\{HOME\})(?=\/|$)/.test(d)) d = d.replace(/^(?:~|\$HOME|\$\{HOME\})/, home);
+    if (!d.startsWith("/")) {
+      if (!base) return undefined;
+      d = `${base}/${d}`;
+    }
+    return resolveWriteTarget(normalizeLexical(d));
+  };
+  const parts = cdParts(command) ?? [{ text: command, dir: undefined }];
+  for (const part of parts) {
+    const dir = resolveDir(part.dir, baseCwd);
+    if (!dir) continue;
+    let form;
+    try {
+      form = argumentForm(part.text);
+    } catch {
+      continue;
+    }
+    for (const segment of segments(form)) {
+      const list = words(segment.text);
+      const ci = commandIndex(list);
+      if (ci < 0) continue;
+      const written = new Set(writtenTargets(list, ci));
+      for (const word of list) {
+        if (typeof word !== "string" || word === "" || word === "-" || word === ">" || word === "<" || /^\d*>>?$/.test(word) || /^<+$/.test(word)) continue;
+        if (/^[a-z][a-z0-9+.-]*:\/\//i.test(word)) continue;
+        if (word.startsWith("-") && !word.includes("/")) continue;
+        if (++checks > 256) {
+          return {
+            rule: "backstop/analysis-limit",
+            reason: "too many path operands to resolve symlinks safely",
+          };
+        }
+        let raw = word;
+        if (raw === "~" || raw.startsWith("~/")) raw = home + raw.slice(1);
+        else if (raw.startsWith("${HOME}") || raw.startsWith("$HOME")) raw = home + raw.replace(/^\$\{?HOME\}?/, "");
+        if (!raw.startsWith("/")) {
+          if (!dir) continue;
+          raw = `${dir}/${raw}`;
+        }
+        raw = normalizeLexical(raw);
+        if (!raw.startsWith("/")) continue;
+        const real = resolveWriteTarget(raw);
+        if (!real || real === raw || aliasOnlyPath(raw, real)) continue;
+        if (opts.secretDenyPaths?.length) {
+          const denied = pathInDeny(real, {
+            cwd: dir,
+            home,
+            denyPaths: opts.secretDenyPaths,
+            homeAliases: SITE.agentHomeAliases,
+          });
+          if (denied) {
+            return {
+              rule: "backstop/secret-deny-path",
+              reason: `the symlink target ${real} is in a configured deny path (secret.deny_paths)`,
+            };
+          }
+        }
+        if (
+          SECRET_PATH_RE.test(real) ||
+          DENY_SECRET_PATH.some((pattern) => pattern.test(real)) ||
+          secretNamed(real) ||
+          DENY_READ.test(real)
+        ) {
+          return {
+            rule: "backstop/secret-path",
+            reason: `the symlink target ${real} is a protected credential path`,
+          };
+        }
+        if (agentDirTarget(real, "read", dir)) {
+          return {
+            rule: "backstop/agent-dir",
+            reason: `the symlink target ${real} is in the agent directory`,
+          };
+        }
+        if (written.has(word)) {
+          if (persistencePath(real)) {
+            return {
+              rule: "backstop/persistence",
+              reason: `the symlink target ${real} runs at the next login or session`,
+            };
+          }
+          if (PROTECTED_WRITE_RE.test(real)) {
+            return {
+              rule: "backstop/protected-write",
+              reason: `the symlink target ${real} is git metadata`,
+            };
+          }
+          if (
+            real === "/opt/pi-guard" ||
+            real.startsWith("/opt/pi-guard/") ||
+            /(?:^|\/)\.config\/pi-guard(?:\/|$)/.test(real) ||
+            /(?:^|\/)\.local\/share\/pi-guard(?:\/|$)/.test(real)
+          ) {
+            return {
+              rule: "backstop/guard-install",
+              reason: `the symlink target ${real} belongs to an installed guard`,
+            };
+          }
+          if (real === AGENT_DIR || real.startsWith(`${AGENT_DIR}/`)) {
+            return {
+              rule: "backstop/agent-dir",
+              reason: `the symlink target ${real} is in the agent directory`,
+            };
+          }
+        }
+      }
+    }
+  }
+  return undefined;
+}
+
 // Built-in backstops for shell commands, covering gaps the pattern sets miss.
 // Also run over every string of tools this policy does not model. Plain-text
 // git commit messages are prose, not targets: they are blanked first.
@@ -729,8 +887,20 @@ function scanShellBackstops(command, opts, depth = 0, nest = newNest()) {
   const text = carriedTextBlanked(command, opts.isFile, messages);
   const settle = (cmd) => cmd.replace(GIT_LOCK_RM, "$1true").replace(/(^|\s)(?:""|'')(?=\s|$)/g, "$1_");
   const scanned = settle(text);
+  const symlinkProblem = resolvedShellPathProblem(scanned, opts);
+  if (symlinkProblem) {
+    return blocked(
+      `Blocked by pi-dockerized security policy: ${symlinkProblem.reason}: ${command}`,
+      symlinkProblem.rule,
+    );
+  }
   if (opts.secretDenyPaths?.length) {
-    const denied = denyPathInCommand(scanned, { cwd: opts.cwd, home: opts.home, denyPaths: opts.secretDenyPaths });
+    const denied = denyPathInCommand(scanned, {
+      cwd: opts.cwd,
+      home: opts.home,
+      denyPaths: opts.secretDenyPaths,
+      homeAliases: SITE.agentHomeAliases,
+    });
     if (denied) {
       return blocked(
         `Blocked by pi-dockerized security policy: ${denied} is in a configured deny path (secret.deny_paths)`,
@@ -758,6 +928,15 @@ function scanShellBackstops(command, opts, depth = 0, nest = newNest()) {
       `Blocked by pi-dockerized security policy: glob can expand to ${gitGlob} (git metadata runs on the host): ${command}`,
       "backstop/git-glob",
     );
+  }
+  if (depth >= MAX_NESTED_DEPTH) {
+    const more = nestedCommands(scanned);
+    if (more.length > 0) {
+      return blocked(
+        `Blocked by pi-dockerized security policy: nested commands are too deep to judge safely: ${command.slice(0, 200)}`,
+        "backstop/too-long",
+      );
+    }
   }
   if (depth < MAX_NESTED_DEPTH) {
     // Plain variables replaced by their values (`f=.en; cat "${f}v"`), and
@@ -1180,7 +1359,7 @@ function scanReadTargets(strings, tool, cwd, denyPaths = []) {
       );
     }
     for (const path of named) {
-      const real = hostEtcLink(path, tryRealpath(path));
+      const real = hostEtcLink(path, tryRealpath(path.startsWith("/") ? path : landed) ?? tryRealpath(path));
       // `ls` lists names: only the key stores themselves are refused there
       // (`ls ~/.ssh`), not a project directory named like a secret
       // (`ls src/credentials`), which `ls` in the shell may list too.
@@ -1724,6 +1903,7 @@ function evaluateToolCallRaw({
   // the scratch roots.
   let declaredCommand = false;
   let commandCwd;
+  let cwdProblem;
   const declaredTool = commandToolFor(tool, commandTools);
   if (declaredTool && typeof obj === "object" && typeof obj.command === "string" && obj.command.trim() !== "") {
     declaredCommand = true;
@@ -1732,8 +1912,19 @@ function evaluateToolCallRaw({
       if (typeof raw === "string" && raw.trim() !== "" && !/[\x00-\x1f\x7f]/.test(raw)) {
         const candidate = normalizeLexical(raw.startsWith("/") ? raw : base ? `${base}/${raw}` : raw);
         const allowed = [base, ...EXTRA_WRITE_ROOTS].filter((root) => typeof root === "string" && root !== "/");
-        if (candidate.startsWith("/") && candidate !== "/" && withinRoots(candidate, allowed)) {
-          commandCwd = candidate;
+        const resolved = resolveWriteTarget(candidate);
+        const resolvedRoots = allowed.map((root) => resolveWriteTarget(root) ?? root);
+        if (
+          candidate.startsWith("/") &&
+          candidate !== "/" &&
+          withinRoots(candidate, allowed) &&
+          resolved !== undefined &&
+          resolved !== "/" &&
+          resolvedRoots.some((root) => withinRoots(resolved, [root]))
+        ) {
+          commandCwd = resolved;
+        } else {
+          cwdProblem = raw;
         }
       }
     }
@@ -1912,7 +2103,7 @@ function evaluateToolCallRaw({
     // and only the address of a remote URL. A declared command tool's
     // `command` field was judged above; its other values still get this scan.
     const otherValues = declaredCommand
-      ? toolValues.filter((entry) => normalizeKey(entry.key) !== "command")
+      ? toolValues.filter((entry) => !(entry.top && normalizeKey(entry.key) === "command"))
       : toolValues;
     let matched = false;
     for (const { value, exec, data, payload, key } of otherValues) {
@@ -2026,7 +2217,7 @@ function evaluateToolCallRaw({
   // checks above and the user.
   if (strict) {
     const dynamic = shellOpts.dynamic.find((entry) =>
-      /^(?:awk-system|interpreter-exec|xargs-shell|parallel-shell)$/.test(entry.kind),
+      /^(?:awk-system|awk-pipe|awk-getline|interpreter-exec|xargs-shell|parallel-shell)$/.test(entry.kind),
     );
     if (dynamic) {
       return traced(
@@ -2055,11 +2246,12 @@ function evaluateToolCallRaw({
   // sessions load from the project; under strict, uploads of local data.
   let shellQuestionHit = false;
   for (const text of commands) {
-    const found = shellQuestion(text, { uploads: strict });
-    if (!found) continue;
-    shellQuestionHit = true;
-    const refusal = raise(traced("questions", question(found, strict)));
-    if (refusal) return refusal;
+    for (const found of shellQuestions(text, { uploads: strict })) {
+      shellQuestionHit = true;
+      if (found.rule && disabled.has(found.rule)) continue;
+      const refusal = raise(traced("questions", question(found, strict)));
+      if (refusal) return refusal;
+    }
   }
   if (!shellQuestionHit) traced("questions", undefined, { detail: "no shell question" });
   if (WRITE_TOOLS.has(tool)) {
@@ -2072,6 +2264,14 @@ function evaluateToolCallRaw({
       if (refusal) return refusal;
     }
     if (!writeQuestionHit) traced("project write questions", undefined);
+  }
+  if (cwdProblem && !ask) {
+    ask = {
+      ask: true,
+      rule: "ask/tool-path-outside",
+      intent: intentForRule("ask/tool-path-outside"),
+      reason: `the tool ${tool} is given a working directory outside the project (${cwdProblem})`,
+    };
   }
   if (ask) return ask;
 

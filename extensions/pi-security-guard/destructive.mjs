@@ -16,45 +16,140 @@
 // an unknown variable is not flagged), and a script the session runs can do
 // anything its files allow: the sandbox bounds that, not this list.
 
-import { existsSync } from "node:fs";
+import { existsSync, lstatSync, readlinkSync } from "node:fs";
 import { AGENT_HOME, gitDestructive, isDotenv } from "./backstops.mjs";
 import { normalizeLexical } from "./scope.mjs";
-import { dequote, freshForms, literalForm, nestedCommands, newNest } from "./shell.mjs";
+import { argumentForm, dequote, freshForms, literalForm, nestedCommands, newNest } from "./shell.mjs";
 import { SITE } from "./site.mjs";
-import { baseName, commandIndex, commandName, dotenvOverwrite, gitSubcommand, segments, words } from "./words.mjs";
+import { baseName, commandIndex, commandName, dotenvOverwrite, gitSubcommandIndex, segments, words } from "./words.mjs";
 
 const found = (rule, reason) => ({ rule: `destructive/${rule}`, reason });
 
 // Scratch locations: deleting there loses nothing of the user's.
-const SCRATCH_ROOTS = [SITE.scratchDir, "/tmp", "/var/tmp", "/dev/shm"];
-const within = (path, root) => path === root || path.startsWith(root + "/");
+const SCRATCH_ROOTS = [SITE.scratchDir, "/tmp/claude"];
+const within = (path, root) =>
+  root === "/" ? path.startsWith("/") : path === root || path.startsWith(root + "/");
+
+const MAX_SYMLINK_HOPS = 40;
+/**
+ * Resolve symlinks and `.`/`..` in an absolute path the way the filesystem
+ * would, without requiring the path to exist: existing components are
+ * followed (symlinks included, with a hop bound), and once a component is
+ * missing the rest is read lexically. Undefined when a link loop or an
+ * unreadable/failed link cannot be resolved: callers fail closed.
+ */
+function resolveRealPath(input) {
+  if (typeof input !== "string" || !input.startsWith("/")) return undefined;
+  let parts = input.split("/").filter((part) => part !== "");
+  const resolved = [];
+  let hops = 0;
+  let missing = false;
+  let index = 0;
+  while (index < parts.length) {
+    const part = parts[index++];
+    if (part === "" || part === ".") continue;
+    if (part === "..") {
+      if (resolved.length > 0) resolved.pop();
+      missing = false;
+      continue;
+    }
+    if (missing) {
+      resolved.push(part);
+      continue;
+    }
+    const candidate = `/${[...resolved, part].join("/")}`;
+    let info;
+    try {
+      info = lstatSync(candidate);
+    } catch (error) {
+      if (error && (error.code === "ENOENT" || error.code === "ENOTDIR")) {
+        missing = true;
+        resolved.push(part);
+        continue;
+      }
+      return undefined;
+    }
+    if (info.isSymbolicLink()) {
+      hops++;
+      if (hops > MAX_SYMLINK_HOPS) return undefined;
+      let target;
+      try {
+        target = readlinkSync(candidate, "utf8");
+      } catch {
+        return undefined;
+      }
+      if (target === "") return undefined;
+      const targetParts = target.split("/").filter((part) => part !== "");
+      if (target.startsWith("/")) resolved.length = 0;
+      parts = [...targetParts, ...parts.slice(index)];
+      index = 0;
+      continue;
+    }
+    resolved.push(part);
+  }
+  return resolved.length > 0 ? `/${resolved.join("/")}` : "/";
+}
 
 /**
  * What deleting the path a shell word names would take: "home", "project",
  * "ancestor" (a parent of the project or home), "outside", or undefined for a
  * path inside the project or a scratch dir and for a word that cannot be
  * resolved (an unknown variable). `where` is where relative paths start:
- * "project", "inside" (after `cd` into it) or "elsewhere" (after `cd` out).
+ * "project", "inside" (after `cd` into it) or "elsewhere" (after `cd` out);
+ * `base` is the directory a relative path is resolved against when a `cd`
+ * entered one.
  */
-export function targetKind(word, cwd, where = "project", allowPaths = []) {
-  let path = word.replace(/\/+(?:\*|\.\*|\.\[!\.\]\*)$/, "/").replace(/^\$\{(HOME|PWD)\}/, "$$$1");
+export function targetKind(
+  word,
+  cwd,
+  where = "project",
+  allowPaths = [],
+  base,
+  resolvePath = resolveRealPath,
+) {
+  let path = word
+    .replace(/^\$\{(HOME|PWD)\}/, "$$$1")
+    .replace(/\/+(?:\*|\.\*|\.\[!\.\]\*)\/?$/, "/");
   if (path === "*" || path === ".*") path = ".";
-  if (/^(?:~|\$HOME)(?=\/|$)/.test(path)) path = AGENT_HOME + path.replace(/^(?:~|\$HOME)/, "");
-  else if (/^\$PWD(?=\/|$)/.test(path)) path = "." + path.slice(4);
+  if (/^~\+(?=\/|$)/.test(path)) {
+    const here = base ?? cwd;
+    if (!here || !here.startsWith("/")) return "outside";
+    path = here + path.slice(2);
+  } else if (/^~(?=\/|$)/.test(path)) {
+    path = AGENT_HOME + path.slice(1);
+  } else if (/^~/.test(path)) {
+    return "outside"; // `~-`, `~user`: a directory this session does not know
+  } else if (/^\$HOME(?=\/|$)/.test(path)) {
+    path = AGENT_HOME + path.slice(5);
+  } else if (/^\$PWD(?=\/|$)/.test(path)) {
+    path = "." + path.slice(4);
+  }
   if (/[$`*?[]/.test(path)) return undefined; // a variable or a narrower glob
   if (!path.startsWith("/")) {
     if (where === "elsewhere") return "outside";
-    if (where === "inside") return undefined;
-    if (!cwd) return /^\.{1,2}(?:\/|$)/.test(path) ? "project" : undefined;
-    path = `${cwd}/${path}`;
+    if (where === "inside" && base === undefined) return undefined;
+    const from = base ?? cwd;
+    if (!from) return where === "project" && /^\.{1,2}(?:\/|$)/.test(path) ? "project" : undefined;
+    path = `${from}/${path}`;
   }
-  path = normalizeLexical(path);
-  if (Array.isArray(allowPaths) && allowPaths.some((root) => within(path, root))) return undefined;
-  if (path === AGENT_HOME) return "home";
-  if (cwd && path === cwd) return "project";
-  if ((cwd && within(cwd, path)) || within(AGENT_HOME, path)) return "ancestor";
-  if (cwd && within(path, cwd)) return undefined;
-  if (SCRATCH_ROOTS.some((root) => within(path, root))) return undefined;
+  const resolved = resolvePath(path);
+  if (resolved === undefined) return "outside";
+  if (Array.isArray(allowPaths)) {
+    for (const root of allowPaths) {
+      const realRoot = resolvePath(root) ?? root;
+      if (realRoot && within(resolved, realRoot)) return undefined;
+    }
+  }
+  const realHome = resolvePath(AGENT_HOME) ?? AGENT_HOME;
+  if (resolved === realHome) return "home";
+  const realCwd = cwd ? resolvePath(cwd) ?? cwd : undefined;
+  if (realCwd && resolved === realCwd) return "project";
+  if ((realCwd && within(realCwd, resolved)) || within(realHome, resolved)) return "ancestor";
+  if (realCwd && within(resolved, realCwd)) return undefined;
+  for (const root of SCRATCH_ROOTS) {
+    const realRoot = resolvePath(root) ?? root;
+    if (realRoot && within(resolved, realRoot)) return undefined;
+  }
   return "outside";
 }
 
@@ -75,8 +170,17 @@ function dynamicTargetWord(word) {
   return /[$`]/.test(rest);
 }
 
-const flag = (list, short, long) =>
-  list.some((word) => word === long || new RegExp(`^-[a-zA-Z]*${short}`).test(word));
+const flag = (list, short, long) => {
+  const shortRe = new RegExp(`^-[a-zA-Z]*${short}`);
+  const full = long?.startsWith("--") ? long.slice(2) : undefined;
+  return list.some((word) => {
+    if (shortRe.test(word)) return true;
+    if (!full || !word.startsWith("--")) return false;
+    const name = word.slice(2).split("=")[0];
+    // GNU long options may be abbreviated to an unambiguous prefix.
+    return name === full || (name.length >= 3 && full.startsWith(name));
+  });
+};
 const REDIRECT = /^\d*>>?$|^<+$/;
 // The operands of a command: no options, no redirections or their targets.
 const operands = (list, from) => {
@@ -96,7 +200,7 @@ function rmVerdict(list, ci, ctx) {
   let dynamic;
   for (const word of operands(list, ci + 1)) {
     if (!recursive && !/(?:^|\/)\*$/.test(word)) continue; // `rm *` empties a directory
-    const kind = targetKind(word, ctx.cwd, ctx.where, ctx.allowPaths);
+    const kind = targetKind(word, ctx.cwd, ctx.where, ctx.allowPaths, ctx.dir, ctx.resolvePath);
     if (kind) return found("rm", `rm ${word} deletes ${KIND_TEXT[kind]}`);
     if (recursive && dynamicTargetWord(word)) {
       dynamic ??= found("dynamic-delete", `rm -r ${word} deletes a path chosen at run time`);
@@ -108,7 +212,36 @@ function rmVerdict(list, ci, ctx) {
 // Tests that narrow a find to some files; `-type`, `-maxdepth` do not.
 const FIND_NARROWING =
   /^-(?:i?name|i?path|i?wholename|i?regex|empty|newer\w*|[acm](?:time|min)|size|user|group|perm|links|inum|samefile|i?lname)$/;
+const FIND_PATTERN = /^-(?:i?name|i?path|i?wholename|i?regex|i?lname)$/;
+const FIND_REGEX = /^-(?:i?regex)$/;
+const TRIVIAL_FIND_GLOB = /^(?:(?:\.\/)?\*+(?:\/\*+)+|(?:\.\/|\/)?\*+)$/;
 const FIND_REMOVERS = new Set(["rm", "shred", "unlink", "rmdir"]);
+
+// A pattern that matches everything (`*`, `./*`, `.*` as a regex) narrows nothing.
+function trivialFindPattern(pattern, regex) {
+  if (typeof pattern !== "string" || pattern === "") return false;
+  if (regex) {
+    const bare = pattern.replace(/^\^/, "").replace(/\$$/, "");
+    return bare === "" || /^(?:\.\*|\.\+)[?+]?$/.test(bare);
+  }
+  return TRIVIAL_FIND_GLOB.test(pattern);
+}
+
+function findExpressionNarrows(rest, exprStart) {
+  for (let i = exprStart; i < rest.length; i++) {
+    const word = rest[i];
+    if (!FIND_NARROWING.test(word)) continue;
+    if (FIND_PATTERN.test(word)) {
+      const pattern = rest[i + 1];
+      if (pattern === undefined) continue;
+      i++;
+      if (!trivialFindPattern(pattern, FIND_REGEX.test(word))) return true;
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
 
 // Leading find options (`-H`, `-L`, `-P`, `-D debugopts`, `-O[level]`)
 // come before the roots; the first expression starts with `-`, `!` or `(`.
@@ -116,6 +249,10 @@ function findRoots(rest) {
   let i = 0;
   while (i < rest.length) {
     const word = rest[i];
+    if (word === "--") {
+      i++;
+      continue;
+    }
     if (word === "-H" || word === "-L" || word === "-P") {
       i++;
       continue;
@@ -133,6 +270,7 @@ function findRoots(rest) {
   const roots = [];
   for (; i < rest.length; i++) {
     const word = rest[i];
+    if (word === "--") continue;
     if (word.startsWith("-") || word === "!" || word === "(" || word === ")" || word === ",") break;
     roots.push(word);
   }
@@ -146,12 +284,12 @@ function findVerdict(list, ci, ctx) {
     rest.some((word, i) => /^-(?:exec|execdir|ok|okdir)$/.test(word) && FIND_REMOVERS.has(baseName(rest[i + 1] ?? "")));
   if (!deletes) return undefined;
   const { roots, exprStart } = findRoots(rest);
-  const narrowed = rest.slice(exprStart).some((word) => FIND_NARROWING.test(word));
+  const narrowed = findExpressionNarrows(rest, exprStart);
   for (const root of roots.length > 0 ? roots : ["."]) {
     // Files of one program's cache (`find ~/.cache/pip -type f -delete`):
     // nothing of the user's work. `~/.cache` itself is every program's.
     if (/^(?:~|\$HOME|\$\{HOME\})\/\.cache\/[\w.-]+(?:\/[\w.-]+)*\/?$/.test(root) && !/\/\.\.?(?:\/|$)/.test(root)) continue;
-    const kind = targetKind(root, ctx.cwd, ctx.where, ctx.allowPaths);
+    const kind = targetKind(root, ctx.cwd, ctx.where, ctx.allowPaths, ctx.dir, ctx.resolvePath);
     if (kind && (kind !== "project" || !narrowed)) {
       return found("find-delete", `find ${root} … deletes files across ${KIND_TEXT[kind]}`);
     }
@@ -191,9 +329,10 @@ function gitPositionals(rest, valueOpts) {
 }
 
 function gitVerdict(list) {
-  const sub = gitSubcommand(list);
-  if (!sub) return undefined;
-  const rest = list.slice(list.indexOf(sub) + 1);
+  const at = gitSubcommandIndex(list);
+  if (at < 0) return undefined;
+  const sub = list[at];
+  const rest = list.slice(at + 1);
   const has = (...flags) => rest.some((word) => flags.includes(word));
   const all = rest.some((word) => ALL_PATHS.has(word));
   const say = (what) => found("git", `git ${what}`);
@@ -348,7 +487,7 @@ function rsyncVerdict(list, ci, ctx) {
   const ops = rsyncOperands(rest);
   if (ops.length < 2) return undefined;
   const dest = ops[ops.length - 1];
-  const kind = targetKind(dest, ctx.cwd, ctx.where, ctx.allowPaths);
+  const kind = targetKind(dest, ctx.cwd, ctx.where, ctx.allowPaths, ctx.dir, ctx.resolvePath);
   if (kind) return found("rsync-delete", `rsync --delete deletes files in ${dest} (${KIND_TEXT[kind]})`);
   if (dynamicTargetWord(dest)) {
     return found("dynamic-delete", `rsync --delete deletes files in a destination chosen at run time (${dest})`);
@@ -364,7 +503,7 @@ function chmodVerdict(list, ci, ctx) {
   const [mode, ...targets] = operands(list, ci + 1);
   if (!mode || !MODE_STRIPS.test(mode)) return undefined;
   for (const word of targets) {
-    const kind = targetKind(word, ctx.cwd, ctx.where);
+    const kind = targetKind(word, ctx.cwd, ctx.where, ctx.allowPaths, ctx.dir, ctx.resolvePath);
     if (kind) return found("chmod", `chmod -R ${mode} locks ${KIND_TEXT[kind]}`);
   }
   return undefined;
@@ -388,10 +527,46 @@ function dotenvVerdict(segment, ctx) {
 // Pruning the container engine's storage takes every stopped container, unused
 // image and volume with it, the user's other projects included.
 const CONTAINER_ENGINES = new Set(["docker", "podman", "nerdctl"]);
-const CONTAINER_PRUNES = new Set(["system prune", "system reset", "volume prune"]);
+const CONTAINER_PRUNES = new Set([
+  "container prune",
+  "image prune",
+  "network prune",
+  "volume prune",
+  "builder prune",
+  "system prune",
+  "system reset",
+  "resource prune",
+]);
+// Engine global options that take a separate value (`-H unix:///…`, `--context x`).
+const CONTAINER_GLOBAL_VALUE = new Set([
+  "-H", "--host", "-c", "--config", "--context", "-l", "--log-level", "--url",
+  "--connection", "--config-path", "--namespace", "-n", "-G", "--group", "--identity",
+  "--root", "--runroot", "--data-root", "--storage-driver", "--storage-opt", "--tmpdir",
+  "--runtime", "--cgroup-manager", "--conmon", "--events-backend", "--events-logger",
+  "--network-cmd-path", "--tlscacert", "--tlscert", "--tlskey", "--platform", "--address",
+  "--cni-path", "--cni-netconfpath", "--cni-config-dir", "--cni-plugin-dir", "--default-mounts-file",
+  "--hooks-dir", "--infra-command", "--infra-image", "--init-path", "--passwd", "--secret",
+  "--service-timeout", "--syslog", "--modules", "--volumepath", "--cdi-spec-dirs", "--snapshotter",
+]);
+
+function containerOperands(list, from) {
+  let i = from;
+  while (i < list.length) {
+    const word = list[i];
+    if (word === "--") {
+      i++;
+      break;
+    }
+    if (!word.startsWith("-") || word === "-") break;
+    const eq = word.indexOf("=");
+    const name = eq >= 0 ? word.slice(0, eq) : word;
+    i += eq < 0 && CONTAINER_GLOBAL_VALUE.has(name) ? 2 : 1;
+  }
+  return operands(list, i);
+}
 
 function containerVerdict(list, ci) {
-  const [first, second] = operands(list, ci + 1);
+  const [first, second] = containerOperands(list, ci + 1);
   const action = `${first ?? ""} ${second ?? ""}`;
   return CONTAINER_PRUNES.has(action)
     ? found("container-prune", `${baseName(list[ci])} ${action} deletes containers, images or volumes of every project`)
@@ -430,10 +605,32 @@ function cdDirectory(to, from) {
   return from ? normalizeLexical(`${from}/${to}`) : undefined;
 }
 
+// `cd ~`, `cd ~+` and `cd "$PWD/src"`: expand what the shell would before
+// judging the directory (relative to `here`, the directory in force).
+function expandCdWord(word, here) {
+  if (typeof word !== "string") return word;
+  if (/^~\+(?=\/|$)/.test(word)) return here && here.startsWith("/") ? here + word.slice(2) : word;
+  if (/^~(?=\/|$)/.test(word)) return AGENT_HOME + word.slice(1);
+  if (/^(?:\$\{PWD\}|\$PWD)(?=\/|$)/.test(word)) {
+    return here && here.startsWith("/") ? here + word.replace(/^(?:\$\{PWD\}|\$PWD)/, "") : word;
+  }
+  if (/^(?:\$\{HOME\}|\$HOME)(?=\/|$)/.test(word)) {
+    return AGENT_HOME + word.replace(/^(?:\$\{HOME\}|\$HOME)/, "");
+  }
+  return word;
+}
+
 const MAX_DEPTH = 3;
 
 /** The destructive action of one command line, or undefined. */
 function commandVerdict(command, ctx, depth = 0, nest = newNest()) {
+  const accept = (hit) => (hit && !ctx.disabled.has(hit.rule) ? hit : undefined);
+  if (depth >= MAX_DEPTH) {
+    const payloads = nestedCommands(command);
+    if (payloads.length > 0) {
+      return accept(found("rm", "nested shell commands are too deep to judge safely"));
+    }
+  }
   if (depth < MAX_DEPTH) {
     const payloads = nestedCommands(command);
     if (payloads.length > 0 && ctx.budget) {
@@ -450,44 +647,50 @@ function commandVerdict(command, ctx, depth = 0, nest = newNest()) {
     }
   }
   // `$(pwd)` and the repository root are the working directory.
-  const literal = literalForm(command).replace(
-    /\$\(\s*(?:pwd|git\s+rev-parse\s+--show-toplevel)\s*\)|`\s*pwd\s*`/g,
-    "$PWD",
-  );
+  const cwdSub = /\$\(\s*(?:pwd|git\s+rev-parse\s+--show-toplevel)\s*\)|`\s*pwd\s*`/g;
+  const literal = literalForm(command).replace(cwdSub, "$PWD");
   if (!ctx.gitHardening) {
     const git = gitDestructive(literal);
-    if (git) return found("git", git);
+    const hit = git ? accept(found("git", git)) : undefined;
+    if (hit) return hit;
   }
+  const argument = argumentForm(command).replace(cwdSub, "$PWD");
   const state = { ...ctx, where: "project" };
   let interpreter = false;
-  for (const segment of segments(literal)) {
+  for (const segment of segments(argument)) {
     const list = words(segment.text);
     const ci = commandIndex(list);
     if (ci < 0) continue;
     const name = baseName(list[ci]);
     if (name === "cd" || name === "pushd") {
+      const cdTo = expandCdWord(list[ci + 1], state.dir ?? ctx.cwd);
+      if (cdTo !== list[ci + 1]) list[ci + 1] = cdTo;
       if (state.where !== "elsewhere") state.where = cdTarget(list, ci, ctx.cwd, state.where);
       state.dir = cdDirectory(list[ci + 1], state.dir ?? ctx.cwd);
       continue;
     }
     if (INTERPRETERS.test(name)) interpreter = true;
-    let hit;
-    if (name === "rm") hit = rmVerdict(list, ci, state);
-    else if (name === "find") hit = findVerdict(list, ci, state);
-    else if (name === "git") hit = gitVerdict(list);
-    else if (name === "rsync") hit = rsyncVerdict(list, ci, state);
-    else if (name === "chmod") hit = chmodVerdict(list, ci, state);
-    else if (CONTAINER_ENGINES.has(name)) hit = containerVerdict(list, ci);
+    const hits = [];
+    if (name === "rm") hits.push(rmVerdict(list, ci, state));
+    else if (name === "find") hits.push(findVerdict(list, ci, state));
+    else if (name === "git") hits.push(gitVerdict(list));
+    else if (name === "rsync") hits.push(rsyncVerdict(list, ci, state));
+    else if (name === "chmod") hits.push(chmodVerdict(list, ci, state));
+    else if (CONTAINER_ENGINES.has(name)) hits.push(containerVerdict(list, ci));
     else if (name === "shred" || name === "wipe" || name === "srm") {
-      hit = found("shred", `${name} destroys file contents beyond recovery`);
+      hits.push(found("shred", `${name} destroys file contents beyond recovery`));
     } else if (name === "mv" && operands(list, ci + 1).pop() === "/dev/null") {
-      hit = found("mv", "mv … /dev/null throws the files away");
+      hits.push(found("mv", "mv … /dev/null throws the files away"));
     }
-    hit ??= dotenvVerdict(segment, state);
-    if (hit) return hit;
+    hits.push(dotenvVerdict(segment, state));
+    for (const hit of hits) {
+      const active = accept(hit);
+      if (active) return active;
+    }
   }
   if (interpreter && (CODE_DELETE.test(command) || CODE_DELETE.test(dequote(command)))) {
-    return found("code-delete", "this code deletes the home or the working directory recursively");
+    const hit = accept(found("code-delete", "this code deletes the home or the working directory recursively"));
+    if (hit) return hit;
   }
   return undefined;
 }
@@ -509,6 +712,7 @@ const nameDeletes = (name) =>
  * @param {{
  *   tool: string, input: any, commands: string[], known: boolean, cwd?: string,
  *   gitHardening?: boolean, exists?: (path: string) => boolean,
+ *   resolvePath?: (path: string) => string | undefined,
  * }} call
  */
 export function destructiveAction({
@@ -522,13 +726,14 @@ export function destructiveAction({
   budget,
   allowPaths = [],
   disabledRules,
+  resolvePath = resolveRealPath,
 }) {
-  const ctx = { cwd, gitHardening, exists, budget, allowPaths };
   const disabled =
     disabledRules instanceof Set ? disabledRules : new Set(Array.isArray(disabledRules) ? disabledRules : []);
+  const ctx = { cwd, gitHardening, exists, budget, allowPaths, disabled, resolvePath };
   for (const command of commands) {
     const hit = commandVerdict(command, ctx);
-    if (hit && !disabled.has(hit.rule)) return hit;
+    if (hit) return hit;
   }
   if (tool === "write" && cwd) {
     const path = input?.path ?? input?.file_path ?? input?.filePath;

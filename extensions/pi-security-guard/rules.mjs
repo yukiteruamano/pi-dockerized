@@ -148,7 +148,7 @@ const ROWS = [
     "backstop/guard-install",
     "Persistence",
     "Guard installation",
-    "Refuses writing, linking or deleting the installed guard, its records or its configuration.",
+    "Refuses writing, linking or deleting the installed guard, its records or its configuration, and running its audit/settings helpers.",
     "hard_stop",
   ],
   [

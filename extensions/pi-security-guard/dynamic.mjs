@@ -15,19 +15,25 @@ const SHELL = /^(?:r?ba|da|z|k|mk|tc|c|a)?sh$|^ksh93$|^fish$|^pwsh$|^xonsh$/;
 const DYNAMIC_WORD = /\$|`/;
 const POSITIONAL = /^\$(?:@|\*|\{[@*]\}|\d+)$/;
 
-// `eval "$(literal-command)"`: a single literal local generator (ssh-agent -s,
-// kubectl completion bash, opam env) is the shell-init idiom the guard has
-// always allowed; remote fetchers, shell heads, operators and expansions stay
-// dynamic.
+// `eval "$(literal-command)"`: a small explicit allowlist of known literal
+// local generators (ssh-agent -s, opam env, kubectl completion bash/zsh/fish)
+// is the shell-init idiom the guard has always allowed. Any other command
+// substitution (a script, a downloader, an echo) is dynamic in strict.
 function safeGeneratorEval(text) {
   const match = /^\s*\$\(([^()`]*)\)\s*$/.exec(text);
   if (!match) return false;
-  const inner = match[1];
-  if (/[$`;|&<>(){}]/.test(inner.replace(/\s+/g, " "))) return false;
-  const words = inner.trim().split(/\s+/);
-  const head = baseName(words[0] ?? "");
-  if (!head) return false;
-  return !/^(?:curl|wget|nc|ncat|socat|ssh|scp|rsync|eval|source|\.|(?:ba|da|z|k)?sh|fish|pwsh|python[0-9.]*|node|bun|deno|ruby|perl|php)$/.test(head);
+  const inner = match[1].trim();
+  if (inner === "" || /[$`\x00-\x1f;|&<>(){}]/.test(inner)) return false;
+  const words = inner.split(/\s+/);
+  const command = words[0] ?? "";
+  // A plain local tool name, never a path that could point at another binary.
+  if (command.includes("/") || command === "") return false;
+  if (command === "ssh-agent") return words.slice(1).includes("-s");
+  if (command === "opam") return words[1] === "env";
+  if (command === "kubectl") {
+    return words[1] === "completion" && /^(?:bash|zsh|fish)$/.test(words[2] ?? "");
+  }
+  return false;
 }
 
 /**

@@ -40,7 +40,7 @@ const check = (name, ok, detail = "") => {
 };
 
 // Lay the extension out like an install: sources plus policies/.
-function installExtension(name, { withPolicies = true } = {}) {
+function installExtension(name, { withPolicies = true, withSite = withPolicies } = {}) {
   const dir = join(root, name);
   cpSync(join(repo, "extensions/pi-security-guard"), dir, { recursive: true });
   if (withPolicies) {
@@ -52,6 +52,12 @@ function installExtension(name, { withPolicies = true } = {}) {
     ]) {
       cpSync(join(repo, "policies", file), join(dir, "policies", file));
     }
+  }
+  if (withSite) {
+    writeFileSync(
+      join(dir, "site.json"),
+      JSON.stringify({ agentHome: "/home/coder", agentHomeAliases: [], scratchDir: "/tmp/pi" }),
+    );
   }
   writeFileSync(
     join(dir, "driver.mjs"),
@@ -267,19 +273,21 @@ const dir = installExtension("ext");
   // No variable and no site.json (a checkout): no log either.
   const home = join(root, "home-plain");
   mkdirSync(home);
-  runEvents(dir, [bash("cat .env")], { PI_DOCKERIZED_AUDIT_FILE: "", HOME: home });
+  const checkout = installExtension("checkout", { withPolicies: false });
+  runEvents(checkout, [bash("cat .env")], { PI_DOCKERIZED_AUDIT_FILE: "", HOME: home });
   check("an uninstalled guard has no default log", !existsSync(join(home, ".local")));
   // An installed guard (site.json) logs under the home the installer recorded,
   // also for a plain \`pi\`: never under a $HOME the session picked.
   const site = join(root, "site-audit.json");
   writeFileSync(site, JSON.stringify({ agentHome: home, scratchDir: "/tmp/pi" }));
+  const seamGuard = installExtension("seam", { withPolicies: true, withSite: false });
   const native = { PI_DOCKERIZED_AUDIT_FILE: "", PI_DOCKERIZED_TEST: "1", PI_DOCKERIZED_SITE_FILE: site };
-  runEvents(dir, [bash("cat .env")], { ...native, HOME: home });
+  runEvents(seamGuard, [bash("cat .env")], { ...native, HOME: home });
   const byDefault = join(home, ".local/state/pi-guard/audit.jsonl");
   check("an installed guard logs under the home by default", readAudit(byDefault).some((e) => e.verdict === "deny"));
   const moved = join(root, "home-moved");
   mkdirSync(moved);
-  runEvents(dir, [bash("cat .env")], { ...native, HOME: moved });
+  runEvents(seamGuard, [bash("cat .env")], { ...native, HOME: moved });
   check("a moved $HOME gets no log", !existsSync(join(moved, ".local")));
 
   // A log that is a symlink, or whose directory is one, is not written.

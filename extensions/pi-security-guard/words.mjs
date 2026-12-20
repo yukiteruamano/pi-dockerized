@@ -139,6 +139,11 @@ export const piped = (segment) => /^\|(?!\|)/.test(segment.after);
 export const nested = (segment) => /[`({]/.test(segment.before);
 
 const unquote = (word) => word.replace(/^['"]+|['"]+$/g, "");
+// argumentForm (shell.mjs) encodes whitespace, quotes and operators inside a
+// quoted argument as private-use characters so they stay in one token; word
+// splitting happens first, then they become the characters the shell reads.
+const decodeArg = (word) =>
+  word.replace(/[\uE100-\uE17F]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xe100));
 
 /** The words of one segment, redirection operators as words of their own. */
 export function words(text) {
@@ -147,7 +152,7 @@ export function words(text) {
     .trim()
     .split(/\s+/)
     .filter(Boolean)
-    .map(unquote);
+    .map((word) => decodeArg(unquote(word)));
 }
 
 export const baseName = (word) => word.replace(/\/+$/, "").replace(/^.*\//, "");
@@ -253,12 +258,24 @@ const GIT_NAME_ONLY = new Set(["check-ignore", "ls-files", "status"]);
 
 /** `git <sub>` of a word list, past git's own options, or "". */
 export function gitSubcommand(list) {
+  const i = gitSubcommandIndex(list);
+  return i < 0 ? "" : list[i];
+}
+
+/** Index of `git <sub>`'s subcommand past git's own options (values skipped), else -1. */
+export function gitSubcommandIndex(list) {
   let i = commandIndex(list);
-  if (i < 0 || baseName(list[i]) !== "git") return "";
+  if (i < 0 || baseName(list[i]) !== "git") return -1;
   for (i++; i < list.length && list[i].startsWith("-"); i++) {
-    if (["-C", "-c", "--git-dir", "--work-tree", "--namespace"].includes(list[i])) i++;
+    if (
+      ["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--super-prefix", "--attr-source"].includes(
+        list[i],
+      )
+    ) {
+      i++;
+    }
   }
-  return list[i] ?? "";
+  return i < list.length ? i : -1;
 }
 
 const FIND_ACTS = /^-(?:exec|execdir|ok|okdir|delete|fprint0?|fprintf|fls)$/;

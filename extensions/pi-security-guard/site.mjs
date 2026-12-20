@@ -11,9 +11,12 @@
 // PI_DOCKERIZED_POLICY=off still gets the floor.
 //
 // The file sits in the guard directory, which a session sees read-only
-// (pi-guarded binds it so). Without one (the tests, a guard copied by hand)
-// the DEFAULTS below stand: a placeholder home and no floors. A file that
-// exists but cannot be read as a site is refused, never guessed around. Tests point at another file
+// (pi-guarded binds it so). An installed guard (policies/ beside this file)
+// must have its own site.json: missing or unreadable, it fails to load rather
+// than guessing the image defaults. Without one in a development checkout
+// (the tests, a guard copied by hand) the DEFAULTS below stand: a placeholder
+// home and no floors. A file that exists but cannot be read as a site is
+// refused, never guessed around. Tests point at another file
 // with PI_DOCKERIZED_SITE_FILE, honored only with PI_DOCKERIZED_TEST=1 and
 // only for a guard with no site.json of its own: an installed guard never
 // trades its floors for a file a session names (`PI_DOCKERIZED_TEST=1
@@ -41,15 +44,24 @@ const cleanAbsolute = (value) =>
 
 function load() {
   const own = new URL("./site.json", import.meta.url);
-  const url =
-    process.env.PI_DOCKERIZED_TEST === "1" && process.env.PI_DOCKERIZED_SITE_FILE && !existsSync(own)
+  const installed = existsSync(new URL("./policies", import.meta.url));
+  const ownExists = existsSync(own);
+  const seam =
+    process.env.PI_DOCKERIZED_TEST === "1" && process.env.PI_DOCKERIZED_SITE_FILE && !ownExists
       ? new URL(`file://${process.env.PI_DOCKERIZED_SITE_FILE}`)
-      : own;
+      : undefined;
+  const url = seam ?? own;
   let raw;
   try {
     raw = readFileSync(url, "utf8");
-  } catch {
-    return { ...DEFAULTS, native: false };
+  } catch (error) {
+    // An installed guard has a policies/ directory beside its files: without
+    // its own site.json it cannot know the host home or floors, so refuse to
+    // guess instead of falling back to the image defaults. A development
+    // checkout (no policies/ beside site.mjs) without its own site.json keeps
+    // the defaults; a site file that exists but cannot be read is an error.
+    if (url === own && !installed && !ownExists) return { ...DEFAULTS, native: false };
+    throw new Error(`[pi-security-guard] site.json is missing or unreadable (${error.code || error.message})`);
   }
   let data;
   try {

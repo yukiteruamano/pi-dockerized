@@ -135,7 +135,11 @@ setting.ssh_agent=false
 # mount.ro=~/.local/share/uv
 # Read-write, kept after the session (repeatable). Never one that is or
 # holds a directory of setting.path or of the PATH pi-guarded starts with.
-# mount.rw=~/.m2
+# Never a credential store: ~/.m2 (settings.xml), ~/.gradle
+# (gradle.properties, init*.gradle*), ~/.nuget (NuGet.Config), ~/.aws,
+# ~/.ssh and the other protected directories cannot be mounted read-only or
+# read-write. Keep tool downloads in a toolchain home or a project cache.
+# mount.rw=~/.cargo/registry
 
 # Toolchain homes (repeatable; install.sh detects Cargo's, rustup's, Go's,
 # Bun's, uv's, the pnpm store and pipenv's virtualenvs): read-only, or read-write with

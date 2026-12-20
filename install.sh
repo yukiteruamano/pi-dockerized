@@ -71,6 +71,12 @@ fi
 REPO_ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 SHARE_DIR="$REPO_ROOT/share"
 LAUNCHER="$REPO_ROOT/bin/pi-guarded"
+# Support files used after an install (the installed root-owned/user-owned
+# copies), and defaults for before the install (dry run, print-auto-conf).
+SUPPORT_DIR=""
+HELPER_LAUNCHER="$LAUNCHER"
+AGENTS_MD_SRC="$SHARE_DIR/AGENTS.md"
+CONFIG_TEMPLATE="$SHARE_DIR/config.example"
 
 AGENT_DIR="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"
 GUARD_DIR="$AGENT_DIR/extensions/pi-security-guard"
@@ -134,6 +140,10 @@ while [ $# -gt 0 ]; do
     esac
     shift
 done
+if [ "$UNINSTALL" = true ] && [ "$PRINT_AUTO_CONF" = true ]; then
+    printf '[install] ERROR: --print-auto-conf prints the detection only: it cannot be combined with --uninstall\n' >&2
+    exit 2
+fi
 if [ "$SYSTEM" = false ] && { [ "$FLOOR_POLICY" != balanced ] || [ "$GIT_FLOOR" = false ] || [ "$NETWORK_NONE" = true ]; }; then
     die "--policy, --git-writable and --network-none set system floors: use them with --system"
 fi
@@ -446,19 +456,19 @@ AGENT_REAL=$(readlink -f "$AGENT_DIR")
 # installer never proposes a mount or a variable the launcher would refuse.
 is_protected() (
     # shellcheck source=bin/pi-guarded
-    source "$LAUNCHER"
+    source "$HELPER_LAUNCHER"
     protected_source "$(canonical "$1")"
 )
 env_name_ok() (
     [[ "$1" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || exit 1
     # shellcheck source=bin/pi-guarded
-    source "$LAUNCHER"
+    source "$HELPER_LAUNCHER"
     ! env_key_forbidden "$1"
 )
 # A directory the launcher accepts as mount.tool.
 tool_home_ok() (
     # shellcheck source=bin/pi-guarded
-    source "$LAUNCHER"
+    source "$HELPER_LAUNCHER"
     dir=$(canonical "$1")
     ! protected_source "$dir" && ! persistence_fixed "$dir" dir
 )
@@ -670,9 +680,9 @@ detect_auto_conf() {
         [ -n "$entry" ] && agent_fixed[$entry]=1
     done < <(
         # shellcheck source=bin/pi-guarded
-        source "$LAUNCHER" && printf '%s\n' "${AGENT_RO_FORCED[@]}" "${AGENT_RW_DEFAULT[@]}"
+        source "$HELPER_LAUNCHER" && printf '%s\n' "${AGENT_RO_FORCED[@]}" "${AGENT_RW_DEFAULT[@]}"
     )
-    [ "${#agent_fixed[@]}" -gt 0 ] || die "cannot read the agent-dir lists of $LAUNCHER"
+    [ "${#agent_fixed[@]}" -gt 0 ] || die "cannot read the agent-dir lists of $HELPER_LAUNCHER"
     for entry in "$AGENT_DIR"/*/; do
         [ -d "$entry" ] || continue
         entry="${entry%/}"
@@ -792,10 +802,10 @@ detect_auto_conf() {
 
 # What step 5 does to settings.json: ok | create | fix
 settings_plan() {
-    local settings="$AGENT_DIR/settings.json"
+    local settings="$AGENT_DIR/settings.json" support="${SUPPORT_DIR:-$SHARE_DIR}"
     if [ ! -f "$settings" ]; then
         echo create
-    elif node "$SHARE_DIR/ext-agent.mjs" --base "$SHARE_DIR/settings.base.json" \
+    elif node "$support/ext-agent.mjs" --base "$support/settings.base.json" \
         check "$settings" >/dev/null 2>&1; then
         echo ok
     else
@@ -804,7 +814,7 @@ settings_plan() {
 }
 
 agents_md() {
-    cat "$SHARE_DIR/AGENTS.md"
+    cat "$AGENTS_MD_SRC"
 }
 
 system_conf() {
@@ -907,8 +917,12 @@ if [ "$SYSTEM" = true ]; then
     # --- 1s. stage everything as the user, self-test it, hand it to root ------
     # Only from a checkout that is exactly its last commit (root_step_check).
     root_step_early install
+    # Snapshot the config template before sudo: after the root step no user
+    # side file is read from the checkout again.
+    config_template=$(mktemp "$CACHE_DIR/config.XXXXXX")
+    install -m 0600 "$SHARE_DIR/config.example" "$config_template"
     stage=$(mktemp -d "$CACHE_DIR/stage.XXXXXX")
-    trap 'rm -rf "$stage" "$stage.sha256"' EXIT
+    trap 'rm -rf "$stage" "$stage.sha256" "$config_template"' EXIT
     build_guard "$stage/guard"
     mkdir "$stage/bin"
     install -m 0755 "$LAUNCHER" "$stage/bin/pi-guarded"
@@ -922,20 +936,27 @@ if [ "$SYSTEM" = true ]; then
     mv "$stage.sha256" "$stage/stage.sha256"
     chmod -R a+rX "$stage"
     run_system install "$stage"
-    trap - EXIT
+    if [ "$SYSTEM_TEST" != true ] || [ "${PI_GUARD_TEST_ROOT_STEP:-}" = 1 ]; then
+        # Re-check the checkout after the sudo step: post-root work reads only
+        # root-owned installed copies, never mutable checkout files.
+        root_step_check
+    fi
     rm -rf "$stage"
     # The root-owned copy must pass its self-test as this user, too.
     PI_DOCKERIZED_TEST="" node "$SYSTEM_DIR/guard/selftest.mjs" ||
         die "the guard in $SYSTEM_DIR failed its self-test"
     info "guard $(node "$SYSTEM_DIR/guard/selftest.mjs" --version) installed in $SYSTEM_DIR"
     info "  $(site_summary "$SYSTEM_DIR/guard")"
+    SUPPORT_DIR="$SYSTEM_DIR"
+    HELPER_LAUNCHER="$SYSTEM_DIR/bin/pi-guarded"
+    AGENTS_MD_SRC="$SYSTEM_DIR/AGENTS.md"
+    CONFIG_TEMPLATE="$config_template"
 
     # --- 2s. the user side: links only (a user-mode install is replaced) ------
     remove_user_guard
     ln -s "$SYSTEM_DIR/guard" "$GUARD_DIR"
     link_to "$BIN_DIR/pi-guarded" "$SYSTEM_DIR/bin/pi-guarded" force
     info "linked: $GUARD_DIR and $BIN_DIR/pi-guarded -> $SYSTEM_DIR"
-    SUPPORT_DIR="$SYSTEM_DIR"
 else
     # --- 1. the guard (staged, checked, then swapped in) ---------------------------
     [ -e "$SYSTEM_DIR/system.conf" ] &&
@@ -975,8 +996,12 @@ chmod 600 "$auto_tmp"
 mv "$auto_tmp" "$CONFIG_DIR/auto.conf"
 info "detected: $(grep -c '^mount.ro=' "$CONFIG_DIR/auto.conf") read-only mounts, $(grep -c '^env.pass=' "$CONFIG_DIR/auto.conf") variables, $(grep -c '^agent.rw=' "$CONFIG_DIR/auto.conf") package state dirs ($CONFIG_DIR/auto.conf)"
 if [ ! -f "$CONFIG_DIR/config" ]; then
-    install -m 0600 "$SHARE_DIR/config.example" "$CONFIG_DIR/config"
+    install -m 0600 "$CONFIG_TEMPLATE" "$CONFIG_DIR/config"
     info "config written: $CONFIG_DIR/config"
+fi
+if [ "$SYSTEM" = true ]; then
+    rm -f "$config_template"
+    trap - EXIT
 fi
 if [ ! -f "$CONFIG_DIR/env" ]; then
     (

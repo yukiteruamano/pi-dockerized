@@ -166,6 +166,7 @@ scans.
 | `tests/guard-config.test.mjs` | Launcher→guard configuration: path/rule/wrapper/tool parsing and validation, `destructive.allow_paths` and `secret.deny_paths`, `rule.off`/`rule.message`, `wrapper.pass`, `tool.command` |
 | `tests/explain.test.mjs`, `tests/rules-cli.test.mjs`, `tests/status-report.test.mjs` | Offline `--explain`, `--rules`, `--status`/`--doctor --json` |
 | `tests/residual-risk.test.mjs` | `docs/residual-risk.json`, `docs/RESIDUAL-RISK.md`, `docs/blueprint/RISKS.md`, threats and the `gaps` refs of `tests/corpus/hostile.json` against the code |
+| `tests/audit-fixes.test.mjs` | Guard 27 audit-fix regressions: quoted operands, symlinks, `cd ..`, multiple questions, interpreter/awk escapes, nested shell options, deny paths, git inline config/helpers |
 | `tests/threat-matrix.test.mjs` | `docs/THREAT-MODEL.md` and `docs/GUARD-RULES.md` against the guard and the tests: every rule id has a row, every threat has evidence |
 | `tests/pi-guarded.test.sh` | Installer (user and system mode through the test seam), launcher, sandbox and end-to-end check; skips without a usable bwrap |
 | `tests/run-all.sh` | Runs every `tests/*.test.mjs` and `tests/*.test.sh`; counts and lists `SKIP ` lines; `--verbose`, `--no-skip` |

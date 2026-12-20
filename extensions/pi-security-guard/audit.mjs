@@ -87,9 +87,41 @@ const REDACTIONS = [
   /([?&](?:sig|signature|key|code|X-Amz-Signature|X-Amz-Credential|X-Amz-Security-Token)=)[^&\s"']+/gi,
 ];
 export function auditRedact(value, mark = "***") {
-  let text = String(value);
+  let text = redactHeaders(String(value), mark);
   for (const pattern of REDACTIONS) text = text.replace(pattern, (_, lead) => `${lead}${mark}`);
   return text;
+}
+
+// Header values carry credentials inside curl `-H "…"` / `'…'`, unquoted
+// header lines and JSON objects. Redact the whole value through the closing
+// quote/end of the header, whatever the scheme (Bearer, Basic, Token, ApiKey,
+// Digest, Negotiate, SSH, …) and for every Cookie pair.
+const QUOTED_HEADER_RE =
+  /"(\s*(?:(?:proxy-)?authorization|cookie|x-api-key|api-key)\s*:\s*)((?:\\[^\r\n]|[^"\\\r\n])*)"|'(\s*(?:(?:proxy-)?authorization|cookie|x-api-key|api-key)\s*:\s*)((?:\\[^\r\n]|[^'\\\r\n])*)'/gi;
+const JSON_HEADER_RE =
+  /((?:"(?:(?:proxy-)?authorization|cookie|x-api-key|api-key)"|'(?:(?:proxy-)?authorization|cookie|x-api-key|api-key)')\s*:\s*)(?:"([^"\r\n]*)"|'([^'\r\n]*)'|[^\s,}\]]+)/gi;
+const BARE_HEADER_RE =
+  /(^|[\s;,(])((?:(?:proxy-)?authorization|cookie|x-api-key|api-key)\s*:\s*)(?:"((?:\\[^\r\n]|[^"\\\r\n])*)"|'((?:\\[^\r\n]|[^'\\\r\n])*)'|([^\r\n"']+))/gi;
+
+function redactHeaders(value, mark) {
+  let out = value.replace(QUOTED_HEADER_RE, (whole, dname, dval, sname, sval) => {
+    if (dname !== undefined) return dval.trim() === "" ? whole : `"${dname}${mark}"`;
+    return sval.trim() === "" ? whole : `'${sname}${mark}'`;
+  });
+  out = out.replace(JSON_HEADER_RE, (whole, lead, dval, sval) => {
+    if (dval === undefined && sval === undefined) {
+      const raw = whole.slice(lead.length);
+      return raw.trim() === "" ? whole : `${lead}${mark}`;
+    }
+    const secret = dval ?? sval;
+    if (secret.trim() === "") return whole;
+    return dval !== undefined ? `${lead}"${mark}"` : `${lead}'${mark}'`;
+  });
+  return out.replace(BARE_HEADER_RE, (whole, lead, name, dq, sq, plain) => {
+    const secret = dq ?? sq ?? plain;
+    if (secret === undefined || secret.trim() === "") return whole;
+    return `${lead}${name}${mark}`;
+  });
 }
 
 // A newline stays readable as \n (JSON does that); other control characters

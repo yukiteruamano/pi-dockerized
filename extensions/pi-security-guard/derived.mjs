@@ -9,20 +9,32 @@ import { extractAwk } from "./awk.mjs";
 import { extractInterpreters } from "./interpreters.mjs";
 import { joinWords, lexCommand } from "./lex.mjs";
 import { extractPipelines } from "./pipelines.mjs";
-import { baseName } from "./words.mjs";
+import { baseName, commandIndex } from "./words.mjs";
+
+const MAX_WRAPPER_CANDIDATES = 16;
 
 function wrapperChildren(command, wrappers) {
   if (!Array.isArray(wrappers) || wrappers.length === 0) return [];
   const names = new Set(wrappers);
   const out = [];
+  const seen = new Set();
+  const add = (tokens, start) => {
+    if (out.length >= MAX_WRAPPER_CANDIDATES) return;
+    const candidate = joinWords(tokens.slice(start));
+    if (candidate === "" || seen.has(candidate)) return;
+    seen.add(candidate);
+    out.push(candidate);
+  };
   for (const tokens of lexCommand(command)) {
-    let i = 0;
-    while (i < tokens.length && /^[A-Za-z_]\w*=/.test(tokens[i])) i++;
-    if (i >= tokens.length) continue;
-    if (!names.has(baseName(tokens[i]))) continue;
-    i++;
-    while (i < tokens.length && tokens[i].startsWith("-")) i++;
-    if (i < tokens.length) out.push(joinWords(tokens.slice(i)));
+    const at = commandIndex(tokens);
+    if (at < 0 || !names.has(baseName(tokens[at]))) continue;
+    let emitted = 0;
+    for (let j = at + 1; j < tokens.length && emitted < MAX_WRAPPER_CANDIDATES; j++) {
+      const token = tokens[j];
+      if (token === "" || token.startsWith("-") || /^[A-Za-z_]\w*=/.test(token)) continue;
+      add(tokens, j);
+      emitted++;
+    }
   }
   return out;
 }

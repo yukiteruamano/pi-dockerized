@@ -183,11 +183,12 @@ export function lexCommand(command) {
         let pos = i + 1;
         for (const heredoc of pendingHeredocs.splice(0)) {
           while (pos <= command.length) {
-            let nl = command.indexOf("\n", pos);
-            if (nl < 0) nl = command.length;
-            const line = command.slice(pos, nl);
-            pos = nl < command.length ? nl + 1 : command.length;
+            const nl = command.indexOf("\n", pos);
+            const end = nl < 0 ? command.length : nl;
+            const line = command.slice(pos, end);
+            pos = nl < 0 ? command.length + 1 : nl + 1;
             if ((heredoc.strip ? line.replace(/^\t+/, "") : line) === heredoc.word) break;
+            if (nl < 0) break;
           }
         }
         i = pos - 1;

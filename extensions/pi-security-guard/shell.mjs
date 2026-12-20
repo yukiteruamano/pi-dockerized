@@ -21,6 +21,7 @@
 // run as code is a question (questions.mjs). The sandbox is the boundary for
 // the rest.
 
+import { lexCommand } from "./lex.mjs";
 import { baseName, commandIndex, segments, words, writtenTargets } from "./words.mjs";
 
 /** Normalize `${IFS}`/`$IFS` and tab/newline ANSI-C escapes back to spaces. */
@@ -473,9 +474,9 @@ export function shellVariants(cmd) {
 }
 
 // `bash -c '…'`, `sh -xc "…"`, `eval "…"`: the payload is a command line of
-// its own, with its own quoting and live globs.
-const NESTED_SHELL_RE =
-  /(?:^|[\s;&|(`{])(?:(?:[\w.-]*\/)*(?:(?:ba|da|z|k|mk|tc|c|a|fi)?sh|ksh93)\s+(?:-[a-zA-Z]+\s+)*?-[a-zA-Z]*c[a-zA-Z]*|eval|trap(?:\s+--)?)\s+/g;
+// its own, with its own quoting and live globs. `nestedCommands` reads the
+// quote-aware tokens of each simple command (`lexCommand`) so shell options
+// and wrappers around the command are handled without matching quoted text.
 
 // A whole command of the form `cat > file <<'EOF' … EOF` (or `tee file`),
 // optionally after `mkdir -p dir &&`: the body is text that cat copies into
@@ -561,30 +562,310 @@ export function freshForms(forms, depth, nest) {
   return out;
 }
 
+// Shell names `nestedCommands` recognises as running `-c` payloads.
+const SHELL_NAME = /^(?:sh|bash|dash|zsh|ksh|ksh93|mksh|ash|fish|tcsh|csh|pwsh|powershell)$/;
+// Long shell options that take a separate value (skipped before the payload).
+const SHELL_LONG_VALUE = new Set(["rcfile", "init-file", "startup-file", "emulate"]);
+const FISH_LONG_VALUE = new Set(["init-command", "profile", "debug-output", "features", "config"]);
+const PWSH_LONG_VALUE = new Set([
+  "executionpolicy", "windowstyle", "workingdirectory", "configurationname",
+  "inputformat", "outputformat", "version", "custompipename", "settingsfile", "file", "encodedcommand",
+]);
+
+// The `-c` payload of a shell command starting at `tokens[start]`.
+function shellPayload(tokens, start, name) {
+  const shell = name.toLowerCase();
+  if (shell === "pwsh" || shell === "powershell") {
+    for (let j = start + 1; j < tokens.length; j++) {
+      const word = tokens[j];
+      if (word === "--") continue;
+      if (!word.startsWith("-") || word === "-") return undefined;
+      const lower = word.slice(1).toLowerCase();
+      const eq = lower.indexOf("=");
+      const opt = eq >= 0 ? lower.slice(0, eq) : lower;
+      if (opt === "command" || opt === "c") {
+        if (eq >= 0) return { payload: word.slice(word.indexOf("=") + 1), index: j };
+        if (j + 1 >= tokens.length) return undefined;
+        // PowerShell -Command takes the rest of the line as the command.
+        return { payload: tokens.slice(j + 1).join(" "), index: tokens.length - 1 };
+      }
+      if (eq < 0 && PWSH_LONG_VALUE.has(opt)) j++;
+    }
+    return undefined;
+  }
+  const valueShort = shell === "fish" ? "C" : "oO";
+  const longValue = shell === "fish" ? FISH_LONG_VALUE : SHELL_LONG_VALUE;
+  let hasC = false;
+  let endOpts = false;
+  for (let j = start + 1; j < tokens.length; j++) {
+    const word = tokens[j];
+    if (endOpts) return hasC ? { payload: word, index: j } : undefined;
+    if (word === "--") {
+      endOpts = true;
+      continue;
+    }
+    if (word.startsWith("--")) {
+      const eq = word.indexOf("=");
+      const opt = (eq >= 0 ? word.slice(2, eq) : word.slice(2)).toLowerCase();
+      if (shell === "fish" && opt === "command") {
+        if (eq >= 0) return { payload: word.slice(eq + 1), index: j };
+        if (j + 1 < tokens.length) return { payload: tokens[j + 1], index: j + 1 };
+        return undefined;
+      }
+      if (eq < 0 && longValue.has(opt) && j + 1 < tokens.length) j++;
+      continue;
+    }
+    if (word.length > 1 && (word[0] === "-" || word[0] === "+")) {
+      const cluster = word.slice(1);
+      for (let k = 0; k < cluster.length; k++) {
+        const ch = cluster[k];
+        if (word[0] === "-" && ch === "c") hasC = true;
+        if (valueShort.includes(ch)) {
+          if (k === cluster.length - 1 && j + 1 < tokens.length) j++;
+          break;
+        }
+      }
+      continue;
+    }
+    // First operand: the command string with -c, else a script name.
+    return hasC ? { payload: word, index: j } : undefined;
+  }
+  return undefined;
+}
+
+// `eval ARG…` joins its arguments into one command line.
+function evalPayload(tokens, start) {
+  let from = start + 1;
+  if (tokens[from] === "--") from++;
+  if (from >= tokens.length) return undefined;
+  return { payload: tokens.slice(from).join(" "), index: tokens.length - 1 };
+}
+
+// `trap [-lp] ACTION SIGNAL…`: the action is the first non-option argument.
+const TRAP_OPTION = /^-[pl]+$/;
+const SIGNAL_TOKEN = /^(?:[A-Za-z][A-Za-z0-9_]*|\d+)$/;
+function trapPayload(tokens, start) {
+  let j = start + 1;
+  while (j < tokens.length && (tokens[j] === "--" || tokens[j] === "-" || TRAP_OPTION.test(tokens[j]))) j++;
+  if (j + 1 >= tokens.length) return undefined;
+  if (!SIGNAL_TOKEN.test(tokens[j + 1])) return undefined;
+  return { payload: tokens[j], index: j };
+}
+
+// `env [-i] [-u NAME] … -S '…'` / `--split-string[=]…`: the split string is a
+// command line `env` runs.
+function envSplitString(tokens, start) {
+  for (let j = start + 1; j < tokens.length; j++) {
+    const word = tokens[j];
+    if (word === "--") return undefined;
+    if (word === "-") continue;
+    if (word.startsWith("--")) {
+      const eq = word.indexOf("=");
+      const opt = (eq >= 0 ? word.slice(2, eq) : word.slice(2)).toLowerCase();
+      if (opt === "split-string") {
+        if (eq >= 0) return { payload: word.slice(eq + 1), index: j };
+        if (j + 1 < tokens.length) return { payload: tokens[j + 1], index: j + 1 };
+        return undefined;
+      }
+      if (["unset", "chdir", "block-signal", "default-signal", "ignore-signal"].includes(opt) && eq < 0) j++;
+      continue;
+    }
+    if (word.length > 1 && word.startsWith("-")) {
+      const cluster = word.slice(1);
+      for (let k = 0; k < cluster.length; k++) {
+        const ch = cluster[k];
+        if (ch === "S") {
+          const rest = cluster.slice(k + 1);
+          if (rest !== "") return { payload: rest, index: j };
+          if (j + 1 < tokens.length) return { payload: tokens[j + 1], index: j + 1 };
+          return undefined;
+        }
+        if ((ch === "u" || ch === "C") && k === cluster.length - 1) j++;
+        if (ch === "u" || ch === "C") break;
+      }
+      continue;
+    }
+    if (/^[A-Za-z_]\w*=/.test(word)) continue;
+    return undefined;
+  }
+  return undefined;
+}
+
+// Closing index of a balanced `$(...)` (`start` is just past the `(`), or -1.
+function substitutionEnd(src, start) {
+  let depth = 1;
+  for (let i = start; i < src.length; i++) {
+    const c = src[i];
+    if (c === "\\" && i + 1 < src.length) {
+      i++;
+      continue;
+    }
+    if (c === "'") {
+      const end = src.indexOf("'", i + 1);
+      if (end < 0) return -1;
+      i = end;
+      continue;
+    }
+    if (c === '"') {
+      for (i++; i < src.length; i++) {
+        if (src[i] === "\\" && i + 1 < src.length) i++;
+        else if (src[i] === '"') break;
+      }
+      if (i >= src.length) return -1;
+      continue;
+    }
+    if (c === "`") {
+      let j = i + 1;
+      while (j < src.length && src[j] !== "`") {
+        if (src[j] === "\\" && j + 1 < src.length) j++;
+        j++;
+      }
+      if (j >= src.length) return -1;
+      i = j;
+      continue;
+    }
+    if (c === "(") depth++;
+    else if (c === ")") {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+// Command-substitution bodies `lexCommand` hides inside a double-quoted token
+// (or backticks, which it treats as ordinary characters): `"$(sh -c …)"`,
+// `` `eval …` ``. Single quotes and ANSI-C strings never substitute.
+function liveSubstitutions(cmd) {
+  const out = [];
+  const closing = (quote, from) => {
+    for (let j = from; j < cmd.length; j++) {
+      if (cmd[j] === quote) return j;
+      if (quote === "`" && cmd[j] === "\\" && j + 1 < cmd.length) j++;
+    }
+    return -1;
+  };
+  let inDouble = false;
+  for (let i = 0; i < cmd.length; i++) {
+    const c = cmd[i];
+    if (inDouble) {
+      if (c === '"') {
+        inDouble = false;
+      } else if (c === "\\" && i + 1 < cmd.length) {
+        i++;
+      } else if (c === "`") {
+        const end = closing("`", i + 1);
+        if (end < 0) return out;
+        out.push(cmd.slice(i + 1, end));
+        i = end;
+      } else if (c === "$" && cmd[i + 1] === "(") {
+        const end = substitutionEnd(cmd, i + 2);
+        if (end < 0) return out;
+        out.push(cmd.slice(i + 2, end));
+        i = end;
+      }
+      continue;
+    }
+    if (c === "\\" && i + 1 < cmd.length) {
+      i++;
+      continue;
+    }
+    if (startsComment(cmd, i)) {
+      const end = cmd.indexOf("\n", i);
+      i = (end < 0 ? cmd.length : end) - 1;
+      continue;
+    }
+    if (c === "'" || c === "`") {
+      const end = closing(c, i + 1);
+      if (end < 0) return out;
+      if (c === "`") out.push(cmd.slice(i + 1, end));
+      i = end;
+      continue;
+    }
+    if (c === "$" && cmd[i + 1] === "'") {
+      let j = i + 2;
+      while (j < cmd.length) {
+        if (cmd[j] === "\\" && j + 1 < cmd.length) j += 2;
+        else if (cmd[j] === "'") break;
+        else j++;
+      }
+      i = j;
+      continue;
+    }
+    if (c === '"') inDouble = true;
+  }
+  return out;
+}
+
+// Quick filter before queueing a substitution body: every nested form
+// `nestedCommands` extracts has a command word matching one of these names.
+const CANDIDATE_BODY =
+  /(?:^|[\s;&|(`{])(?:[^\s;&|(`{]*\/)?(?:sh|bash|dash|zsh|ksh|ksh93|mksh|ash|fish|tcsh|csh|pwsh|powershell)(?=[\s;&|)]|$)|(?:^|[\s;&|(`{])(?:eval|trap|env)(?=[\s;&|)]|$)/;
+
 /**
- * Commands a shell would parse again: the arguments after `sh -c` or `eval`,
- * up to the next unquoted operator, with one quoting layer removed.
+ * Commands a shell would parse again: `sh -c '…'` (past shell options and
+ * wrappers), `eval …`, a `trap` action, `env -S '…'` and text echoed into a
+ * shell, with one quoting layer removed.
  */
 export function nestedCommands(cmd) {
   const out = [];
-  for (const match of cmd.matchAll(NESTED_SHELL_RE)) {
+  const add = (payload) => {
     // More payloads than a call may judge: flagged (freshForms refuses).
     if (out.length > MAX_NESTED_SCANS) {
       out.truncated = true;
-      return out;
+      return false;
     }
-    let i = match.index + match[0].length;
-    let quote = "";
-    for (; i < cmd.length; i++) {
-      const c = cmd[i];
-      if (quote) {
-        if (c === quote) quote = "";
-        else if (c === "\\" && quote === '"') i++;
-      } else if (c === "'" || c === '"') quote = c;
-      else if (c === "\\") i++;
-      else if (";&|\n".includes(c)) break;
+    out.push(String(payload).trim());
+    return true;
+  };
+  const texts = [cmd];
+  for (let ti = 0; ti < texts.length; ti++) {
+    const text = texts[ti];
+    for (const tokens of lexCommand(text)) {
+      for (let k = 0; k < tokens.length; k++) {
+        const word = tokens[k];
+        const name = baseName(word);
+        if (SHELL_NAME.test(name)) {
+          const hit = shellPayload(tokens, k, name);
+          if (hit) {
+            if (!add(hit.payload)) return out;
+            k = hit.index;
+          }
+          continue;
+        }
+        if (word === "eval") {
+          const hit = evalPayload(tokens, k);
+          if (hit) {
+            if (!add(hit.payload)) return out;
+            k = hit.index;
+          }
+          continue;
+        }
+        if (word === "trap") {
+          const hit = trapPayload(tokens, k);
+          if (hit) {
+            if (!add(hit.payload)) return out;
+            k = hit.index;
+          }
+          continue;
+        }
+        if (name === "env") {
+          const hit = envSplitString(tokens, k);
+          if (hit) {
+            if (!add(hit.payload)) return out;
+            k = hit.index;
+          }
+        }
+      }
     }
-    out.push(dequote(cmd.slice(match.index + match[0].length, i)).trim());
+    for (const body of liveSubstitutions(text)) {
+      if (body === "" || !CANDIDATE_BODY.test(body)) continue;
+      if (texts.length >= MAX_NESTED_SCANS) {
+        out.truncated = true;
+        return out;
+      }
+      texts.push(body);
+    }
   }
   // Text echoed into a shell is a command line too (`echo 'crontab -' | sh`).
   for (const match of cmd.matchAll(PIPED_TEXT_RE)) {
@@ -664,45 +945,78 @@ function quotedHeredoc(src, i) {
  * that text again as code: callers fall back to every shellVariants form when
  * REPARSER (backstops.mjs) matches (`sh -c '…'`, `eval`, `ssh host '…'`).
  */
-export function literalForm(cmd) {
-  const src = stripEmptyExpansions(normalizeShell(cmd));
+// Encode/decode contract of argumentForm: inside a dead quoted span,
+// whitespace, quotes and shell syntax become private-use characters that
+// words() turns back into themselves after splitting the token.
+const ARG_SPECIAL = /[\s'"`;&|(){}<>\\]/;
+const encodeArgChar = (c) => {
+  const code = c.charCodeAt(0);
+  return code < 0x80 && ARG_SPECIAL.test(c) ? String.fromCharCode(0xe100 + code) : c;
+};
+const encodeArgText = (text) => {
   let out = "";
-  // "u" unquoted, "s" single, "d" double, "p" `$(`/`(` group, "t" backticks.
-  const stack = ["u"];
-  // Open quoted spans: where they start in `out`, and whether one runs code.
-  const spans = [];
+  for (const c of text) out += encodeArgChar(c);
+  return out;
+};
+
+// Shared scan of literalForm (dead quoted phrases are masked) and argumentForm
+// (dead quoted spans stay one token, encoded for words() to decode).
+function shellForm(cmd, argument) {
+  const src = stripEmptyExpansions(normalizeShell(cmd));
+  // Frames hold the text of open contexts; a child appends its result to its
+  // parent on close. Contexts: "u" unquoted, "s" single, "d" double, "p"
+  // `$(`/`(` group, "t" backticks.
+  const stack = [{ ctx: "u", buf: "" }];
   const heredocs = [];
-  const open = (ctx) => {
-    stack.push(ctx);
-    spans.push({ start: out.length, live: false });
+  const emit = (text) => {
+    const frame = stack[stack.length - 1];
+    if (frame.ctx === "d") {
+      if (frame.live) frame.liveBuf += text;
+      else {
+        frame.dead += text;
+        frame.liveBuf += text;
+      }
+    } else frame.buf += text;
   };
-  const close = () => {
-    stack.pop();
-    const span = spans.pop();
-    if (!span.live && PHRASE.test(out.slice(span.start))) out = out.slice(0, span.start) + OP_MASK;
+  const dWrite = (frame, c) => {
+    const masked = maskOps(c);
+    frame.liveBuf += masked;
+    if (!frame.live) frame.dead += argument ? encodeArgChar(c) : masked;
   };
   for (let i = 0; i < src.length; i++) {
-    const ctx = stack[stack.length - 1];
+    const frame = stack[stack.length - 1];
+    const ctx = frame.ctx;
     const c = src[i];
     if (ctx === "s") {
-      if (c === "'") close();
-      else out += maskOps(c);
+      if (c === "'") {
+        stack.pop();
+        let content = frame.buf;
+        if (!argument && PHRASE.test(content)) content = OP_MASK;
+        emit(content);
+      } else if (argument) frame.buf += encodeArgChar(c);
+      else frame.buf += maskOps(c);
       continue;
     }
     if (ctx === "d") {
-      if (c === '"') close();
-      else if (c === "\\" && i + 1 < src.length) out += maskOps(src[++i]);
-      else if ((c === "$" && src[i + 1] === "(") || c === "`") {
-        spans[spans.length - 1].live = true;
-        out += c === "`" ? c : "$(";
+      if (c === '"') {
+        stack.pop();
+        let content = frame.live ? frame.liveBuf : frame.dead;
+        if (!argument && !frame.live && PHRASE.test(content)) content = OP_MASK;
+        emit(content);
+      } else if (c === "\\" && i + 1 < src.length) {
+        dWrite(frame, src[++i]);
+      } else if ((c === "$" && src[i + 1] === "(") || c === "`") {
+        frame.live = true;
+        frame.dead = "";
+        frame.liveBuf += c === "`" ? c : "$(";
         if (c === "$") i++;
-        stack.push(c === "`" ? "t" : "p");
-      } else out += maskOps(c);
+        stack.push({ ctx: c === "`" ? "t" : "p", buf: "" });
+      } else dWrite(frame, c);
       continue;
     }
     if (c === "\\" && i + 1 < src.length) {
       const next = src[++i];
-      if (next !== "\n") out += maskOps(next);
+      if (next !== "\n") emit(argument ? encodeArgChar(next) : maskOps(next));
       continue;
     }
     if (startsComment(src, i)) {
@@ -713,34 +1027,56 @@ export function literalForm(cmd) {
       continue;
     }
     if (c === "'" || c === '"') {
-      open(c === "'" ? "s" : "d");
+      if (c === "'") stack.push({ ctx: "s", buf: "" });
+      else stack.push({ ctx: "d", live: false, dead: "", liveBuf: "" });
       continue;
     }
     if (c === "$" && src[i + 1] === "'") {
       ANSI_C_AT.lastIndex = i;
       const hit = ANSI_C_AT.exec(src);
       if (hit) {
-        const text = maskOps(decodeAnsiCBody(hit[1]).split("\0")[0]);
-        out += PHRASE.test(text) ? OP_MASK : text;
+        const decoded = decodeAnsiCBody(hit[1]).split("\0")[0];
+        if (argument) emit(encodeArgText(decoded));
+        else {
+          const text = maskOps(decoded);
+          emit(PHRASE.test(text) ? OP_MASK : text);
+        }
         i += hit[0].length - 1;
         continue;
       }
     }
     if (c === "`") {
-      if (ctx === "t") stack.pop();
-      else stack.push("t");
-    } else if (c === "(") stack.push("p");
-    else if (c === ")" && ctx === "p") stack.pop();
+      if (ctx === "t") {
+        const closed = stack.pop();
+        emit(closed.buf);
+        emit("`");
+      } else {
+        emit("`");
+        stack.push({ ctx: "t", buf: "" });
+      }
+      continue;
+    }
+    if (c === "(") {
+      emit("(");
+      stack.push({ ctx: "p", buf: "" });
+      continue;
+    }
+    if (c === ")" && ctx === "p") {
+      const closed = stack.pop();
+      emit(closed.buf);
+      emit(")");
+      continue;
+    }
     if (c === "<" && src[i + 1] === "<" && src[i + 2] !== "<") {
       const hit = quotedHeredoc(src, i);
       if (hit) {
         heredocs.push({ strip: hit.strip, word: hit.word });
-        out += `<<${hit.strip ? "-" : ""}${OP_MASK}`;
+        emit(`<<${hit.strip ? "-" : ""}${OP_MASK}`);
         i = hit.end - 1;
         continue;
       }
     }
-    out += c;
+    emit(c);
     // A live newline starts the pending quoted here-doc bodies.
     if (c === "\n" && heredocs.length > 0) {
       for (const { strip, word } of heredocs.splice(0)) {
@@ -749,15 +1085,35 @@ export function literalForm(cmd) {
           const line = src.slice(i + 1, end < 0 ? src.length : end);
           i = end < 0 ? src.length : end;
           if ((strip ? line.replace(/^\t+/, "") : line) === word) {
-            out += OP_MASK + "\n";
+            emit(OP_MASK + "\n");
             break;
           }
-          out += OP_MASK;
+          emit(OP_MASK);
         }
       }
     }
   }
   // An unterminated quote: the shell would not run it; keep what was read.
+  while (stack.length > 1) {
+    const frame = stack.pop();
+    const content =
+      frame.ctx === "d" ? (frame.live ? frame.liveBuf : frame.dead) : frame.buf;
+    emit(content);
+  }
   // Dropped comments leave blank lines: collapsed like compactBlanks does.
-  return expandBraces(out.replace(BLANK_LINES, "\n"));
+  return expandBraces(stack[0].buf.replace(BLANK_LINES, "\n"));
+}
+
+/**
+ * Like literalForm, but dead quoted spans keep their content (outer quotes
+ * removed, whitespace/operators/quotes encoded as private-use characters) as
+ * one token, so words()/segments() read the real arguments instead of a
+ * masked phrase.
+ */
+export function argumentForm(cmd) {
+  return shellForm(cmd, true);
+}
+
+export function literalForm(cmd) {
+  return shellForm(cmd, false);
 }

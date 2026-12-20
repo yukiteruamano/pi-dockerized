@@ -5,6 +5,58 @@ Notable changes per release. The guard version is `GUARD_VERSION` in
 Releases up to 0.18.1 were `pi-dockerized`, a Docker wrapper around the same
 guard; their entries are kept below for history.
 
+## 0.2.1-solo-guard — guard 27
+
+Security-audit hardening. Reinstall after pulling (`./autoinstall.sh --system`
+or `./install.sh --system`): the guard version changes to 27.
+
+### Fixed
+
+- **Quoted shell operands:** `argumentForm()` keeps quoted paths such as
+  `"${HOME}"`, `"${PWD}"` and `"/srv/my data"` whole for destructive and
+  project-`.pi` analysis; `rm -rf "${PWD}"`, `find`, `rsync --delete` and
+  `echo > "${PWD}/.pi/..."` are now asked/refused instead of passing.
+- **Symlinks:** shell backstops resolve path operands and reject symlinks to
+  secrets, the agent dir, deny paths and protected writes; destructive targets
+  follow links (including dangling links) and `cd`-relative paths track the
+  directory entered. `cd src && rm -rf ..` and `rm -rf link/` are classified
+  correctly.
+- **Nested shell and interpreters:** `bash --norc -c`, `-O`/`-o` options, `-c --`,
+  `sh --no-rcfile -c`, `env -S` and shell substitutions are extracted; quoted
+  paths no longer hide commands. Interpreter analysis covers `system`,
+  `shell_exec`, `os.execute`, `io.popen`, Deno/Bun/Node spawn/exec, clustered
+  flags, string escapes, Node argument lists and piped stdin code; awk decodes
+  escapes, concatenates strings and handles output pipes and dynamic getline.
+- **Questions and `rule.off`:** all shell questions are collected instead of
+  stopping at the first, so strict-deny questions cannot be masked by `git
+  push` and disabled asks cannot hide later questions; a disabled destructive
+  rule no longer masks another destructive action in the same command.
+- **Git and helpers:** `git -c/--config-env` inline configs are validated;
+  shell aliases (`!…`) and unsafe keys are refused; `git -C` subcommand
+  indexing is fixed. Running the guard's `--audit`, audit/e2e/settings helpers
+  from a session is refused via `backstop/guard-install`.
+- **Secret catalog and redaction:** `.m2/settings.xml`, `.gradle` properties
+  and `.nuget/NuGet.Config` are secret paths; Maven/Gradle/NuGet directories
+  cannot be mounted. Quoted `Authorization`/`Cookie` headers are fully redacted
+  in the audit log.
+- **Lexer and analyzers:** fixed the unterminated-heredoc infinite loop in
+  `lexCommand`; `busybox`/`toybox` xargs/parallel, wrapper option values and
+  wrapper peeling after `env`/`time`/`command`/`if` are handled; `safeGeneratorEval`
+  is now a small explicit allowlist for strict dynamic execution.
+- **Destructive parser gaps:** `find --`, wildcard-only `-name`, `~+`/`~-/~user`,
+  trailing `/*/`, GNU `--rec` abbreviations, container prune variants, and
+  `SCRATCH_ROOTS` scoped to the scratch directory; `dir`-relative targets
+  after `cd` are resolved.
+- **Launcher/installer:** `find -prune` no longer matches the project root
+  when its basename is `target`/`node_modules`/etc.; PATH tool-homes stay
+  read-only under `tool_homes=rw`; hidden-descendant submounts and dangling
+  forced-read-only agent links are rejected; post-sudo installer steps
+  re-validate and use installed/snapshotted files; `--uninstall
+  --print-auto-conf` is rejected; missing installed `site.json` fails closed.
+- **Deny paths:** `$PWD`/`${PWD}`, `$(pwd)`, `${HOME:-…}`, redirection targets,
+  quoted paths, attached short options, globs, home aliases and nested
+  substitutions are handled; `..` escapes no longer false-positive.
+
 ## 0.2.0-solo-guard — guard 26
 
 Policy visibility, guard configuration and derived-command analysis. Reinstall

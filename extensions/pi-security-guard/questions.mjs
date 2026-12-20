@@ -18,8 +18,17 @@
 // A push through an alias configured earlier (`git config alias.p push`)
 // still evades it.
 
-import { cdParts, freshForms, literalForm, nestedCommands, newNest } from "./shell.mjs";
-import { baseName, commandIndex, gitSubcommand, piped, sedWriteFiles, segments, words, writtenTargets } from "./words.mjs";
+import { argumentForm, cdParts, freshForms, literalForm, nestedCommands, newNest } from "./shell.mjs";
+import {
+  baseName,
+  commandIndex,
+  gitSubcommandIndex,
+  piped,
+  sedWriteFiles,
+  segments,
+  words,
+  writtenTargets,
+} from "./words.mjs";
 
 const found = (rule, reason, strict = "ask") => ({ rule: `ask/${rule}`, reason, strict });
 
@@ -28,7 +37,7 @@ const found = (rule, reason, strict = "ask") => ({ rule: `ask/${rule}`, reason, 
 // subagent definitions: a session that writes them changes what the next one
 // runs or is told.
 const PROJECT_PI_RE =
-  /(?:^|\/)\.pi\/(?:settings\.json|mcp\.json|subagents\.json|SYSTEM\.md|APPEND_SYSTEM\.md|(?:extensions|skills|prompts|themes|agents|workflows)(?:\/|$))|(?:^|\/)\.agents\/(?:skills|agents|workflows)(?:\/|$)|(?:^|\/)\.rpiv\/workflows\/(?:config\.ts$|packs(?:\/|$))/;
+  /(?:^|\/)\.pi\/(?:settings\.json|mcp\.json|subagents\.json|SYSTEM\.md|APPEND_SYSTEM\.md|(?:extensions|skills|prompts|themes|agents|workflows)(?:\/|$))|(?:^|\/)\.agents\/(?:skills|agents|workflows)(?:\/|$)|(?:^|\/)\.rpiv\/workflows\/(?:[^/]+$|packs(?:\/|$))/;
 const PROJECT_PI_REASON = "this changes what later Pi sessions load from the project";
 
 /** The project resource a path names (`.pi/settings.json`, `.agents/skills/x`), else undefined. */
@@ -104,10 +113,10 @@ function aliasTarget(list, sub) {
 }
 
 function gitVerdict(list) {
-  let sub = gitSubcommand(list);
-  if (!sub) return undefined;
-  const at = list.indexOf(sub);
-  sub = aliasTarget(list, sub) ?? sub;
+  const at = gitSubcommandIndex(list);
+  if (at < 0) return undefined;
+  const raw = list[at];
+  const sub = aliasTarget(list, raw) ?? raw;
   const rest = list.slice(at + 1);
   if (sub === "push") {
     if (rest.includes("--dry-run") || rest.includes("-n")) return undefined;
@@ -411,18 +420,28 @@ const CLOUD_COPY = /^(?:cp|mv|sync|rsync|put|copy|upload|put-object|upload-part|
 
 const MAX_DEPTH = 3;
 
-function commandQuestion(command, opts, depth, nest = newNest()) {
+const decodeArgChars = (text) =>
+  text.replace(/[\uE100-\uE17F]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xe100));
+
+function collectQuestions(command, opts, depth, nest, out, seen) {
+  const add = (hit) => {
+    if (!hit) return;
+    const key = `${hit.rule}\0${hit.reason}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push(hit);
+  };
   if (depth < MAX_DEPTH) {
     for (const payload of freshForms(nestedCommands(command), depth + 1, nest) ?? []) {
-      const hit = commandQuestion(payload, opts, depth + 1, nest);
-      if (hit) return hit;
+      collectQuestions(payload, opts, depth + 1, nest, out, seen);
     }
   }
   const literal = literalForm(command);
-  if (SUBSTITUTED_DOWNLOAD.test(literal)) return found("pipe-to-shell", PIPE_REASON, "deny");
-  if (substitutedDecode(literal)) return found("decode-exec", DECODE_REASON, "deny");
+  if (SUBSTITUTED_DOWNLOAD.test(literal)) add(found("pipe-to-shell", PIPE_REASON, "deny"));
+  if (substitutedDecode(literal)) add(found("decode-exec", DECODE_REASON, "deny"));
   // Inline code that runs text: what is piped into it counts as code.
-  const segs = segments(literal);
+  const argForm = argumentForm(command);
+  const segs = segments(argForm);
   // The literal form drops a quoted phrase (inline code with a blank): then
   // the whole command is read, URLs left out (`…/system/status` is a path).
   let unlinked;
@@ -432,48 +451,68 @@ function commandQuestion(command, opts, depth, nest = newNest()) {
       .map((word) => (word.includes("://") ? " " : word))
       .join(""));
   const dynamic = (_k, code) => DYNAMIC_CODE.test(code.includes("\x02") ? withoutUrls() : code);
-  let question;
   for (const [i, segment] of segs.entries()) {
     const list = words(segment.text);
     const [name, ci] = program(list);
-    if (name === undefined) continue;
+    if (name === undefined) {
+      add(projectPiVerdict(list, ci));
+      continue;
+    }
     if (opts.uploads) {
       const upload = uploadReason(segs, i);
       if (upload) {
-        return {
+        add({
           rule: "strict/upload",
           reason: `${upload} (the strict policy refuses uploads of local data; ask the user to run it themselves)`,
           strict: "deny",
           refuse: true,
-        };
+        });
       }
     }
-    if (DOWNLOADERS.has(name) && pipedIntoCode(segs, i, dynamic)) question ??= found("pipe-to-shell", PIPE_REASON, "deny");
-    if (decodes(name, list, ci) && pipedIntoCode(segs, i, dynamic)) question ??= found("decode-exec", DECODE_REASON, "deny");
-    question ??= (name === "git" ? gitVerdict(list) : undefined) ?? projectPiVerdict(list, ci);
+    if (DOWNLOADERS.has(name) && pipedIntoCode(segs, i, dynamic)) add(found("pipe-to-shell", PIPE_REASON, "deny"));
+    if (decodes(name, list, ci) && pipedIntoCode(segs, i, dynamic)) add(found("decode-exec", DECODE_REASON, "deny"));
+    if (name === "git") add(gitVerdict(list));
+    add(projectPiVerdict(list, ci));
   }
   // Names written after a `cd` are that directory's (`cd .pi && echo x >
-  // extensions/x.ts`).
-  question ??= sedScriptVerdict(command);
-  for (const part of question ? [] : (cdParts(command) ?? [])) {
+  // extensions/x.ts`). The raw text keeps the quote boundaries a sed script
+  // writes; argumentForm keeps quoted paths as one operand.
+  add(sedScriptVerdict(command));
+  for (const part of cdParts(argForm) ?? []) {
     if (part.dir === undefined) continue;
-    question ??= sedScriptVerdict(part.text, part.dir);
-    for (const segment of segments(literalForm(part.text))) {
+    const dir = decodeArgChars(part.dir);
+    for (const segment of segments(part.text)) {
       const list = words(segment.text);
       const [name, ci] = program(list);
-      if (name !== undefined) question ??= projectPiVerdict(list, ci, part.dir);
+      if (name !== undefined) add(projectPiVerdict(list, ci, dir));
     }
   }
-  return question;
+  for (const part of cdParts(command) ?? []) {
+    if (part.dir === undefined) continue;
+    add(sedScriptVerdict(part.text, part.dir));
+  }
 }
 
 /**
- * The question a shell command raises: `{ rule, reason, strict }` (`strict` is
- * what the strict policy does with it: "ask" or "deny"; `refuse` marks a
- * refusal in the mode that asked for it), or undefined.
+ * Every question a shell command raises, in discovery order, deduplicated by
+ * rule and reason: `{ rule, reason, strict }` (`strict` is what the strict
+ * policy does with it: "ask" or "deny"; `refuse` marks a refusal in the mode
+ * that asked for it).
+ * @param {string} command
+ * @param {{ uploads?: boolean }} [opts] `uploads`: refuse uploads of local data
+ */
+export function shellQuestions(command, opts = {}) {
+  const out = [];
+  collectQuestions(command, opts, 0, newNest(), out, new Set());
+  return out;
+}
+
+/**
+ * The first question a shell command raises (see `shellQuestions`), or
+ * undefined.
  * @param {string} command
  * @param {{ uploads?: boolean }} [opts] `uploads`: refuse uploads of local data
  */
 export function shellQuestion(command, opts = {}) {
-  return commandQuestion(command, opts, 0);
+  return shellQuestions(command, opts)[0];
 }

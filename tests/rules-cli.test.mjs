@@ -29,6 +29,10 @@ try {
   for (const file of ["unsafe-tool-patterns.json", "prompt-injection-patterns.json", "allow-patterns.json"]) {
     cpSync(join(repo, "policies", file), join(guard, "policies", file));
   }
+  writeFileSync(
+    join(guard, "site.json"),
+    JSON.stringify({ agentHome: "/home/coder", agentHomeAliases: [], scratchDir: "/tmp/pi" }),
+  );
   const run = (args, env = {}) =>
     spawnSync(process.execPath, [join(guard, "rules-cli.mjs"), ...args], {
       encoding: "utf8",

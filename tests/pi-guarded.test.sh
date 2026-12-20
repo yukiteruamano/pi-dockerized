@@ -241,6 +241,7 @@ out=$(bash "$REPO_ROOT/install.sh" --check 2>&1) || fail "install.sh --check pas
 grep -q 'checking the user install' <<<"$out" || fail "install.sh --check names the user install ($out)"
 grep -q 'installed guard is intact' <<<"$out" || fail "install.sh --check reports an intact install ($out)"
 expect "install.sh --check only reads: no other action with it" 1 bash "$REPO_ROOT/install.sh" --check --dry-run
+expect "install.sh --uninstall --print-auto-conf is refused" 2 bash "$REPO_ROOT/install.sh" --uninstall --print-auto-conf
 expect "install.sh --check takes no floors" 1 bash "$REPO_ROOT/install.sh" --check --enforce-settings
 expect "install.sh --system --check needs a system install" 1 bash "$REPO_ROOT/install.sh" --system --check
 expect "autoinstall.sh --check runs install.sh --check" 0 bash "$REPO_ROOT/autoinstall.sh" --check
