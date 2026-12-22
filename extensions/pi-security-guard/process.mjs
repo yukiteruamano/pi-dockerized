@@ -29,7 +29,15 @@
 // Extensions run in this process with the user's permissions; this state is
 // no boundary against them, nor is anything else in the guard.
 
-import { footerForIntent } from "./rules.mjs";
+import { auditEntry, auditFile, writeAudit } from "./audit.mjs";
+import { AGENT_HOMES } from "./backstops.mjs";
+import { GUARD_VERSION, auditInput, redact } from "./policy.mjs";
+import { footerForIntent, intentForRule } from "./rules.mjs";
+import { SITE, effectivePolicy } from "./site.mjs";
+
+// The policy mode in force, read once at load as index.ts does: a later
+// change of the environment does not rename the mode of a fail-closed entry.
+const POLICY_MODE = effectivePolicy(process.env.PI_DOCKERIZED_POLICY || "balanced");
 
 const KEY = Symbol.for("pi-security-guard.process");
 
@@ -48,6 +56,9 @@ export function processState() {
     queue: Promise.resolve(),
     // Tools the user approved for the rest of the session.
     sessionAllowed: new Set(),
+    // Dialogs in flight per session key: a concurrent call of the same session
+    // waits for the answer instead of opening a second dialog.
+    pending: new Map(),
     started: false,
   };
   return globalThis[KEY];
@@ -56,6 +67,28 @@ export function processState() {
 /** True when the process-wide hook will judge this input after the handlers. */
 export const coveredByHook = (input) =>
   input !== null && typeof input === "object" && processState().covered.has(input);
+
+/** The dialog in flight for a session key (a promise settling with it), or undefined. */
+export const pendingQuestion = (sessionKey) => processState().pending.get(sessionKey);
+
+/**
+ * Record the dialog in flight for a session key; the entry is cleared once
+ * the promise settles, so a later call asks again.
+ * @param {string} sessionKey
+ * @param {Promise<any>} promise
+ */
+export function trackQuestion(sessionKey, promise) {
+  const state = processState();
+  const entry = promise.then(
+    () => undefined,
+    () => undefined,
+  );
+  state.pending.set(sessionKey, entry);
+  entry.then(() => {
+    if (state.pending.get(sessionKey) === entry) state.pending.delete(sessionKey);
+  });
+  return promise;
+}
 
 /** Remember a context whose session can show a dialog. */
 export function rememberUi(ctx) {
@@ -81,7 +114,9 @@ function dialog(ctx) {
   return shared ? { ui: shared, own: false } : undefined;
 }
 
-/** True when the session has no dialog of its own but the process has one. */
+/** True when the session has no dialog of its own but the process has one.
+ * Without a dialog anywhere (headless main session) there is nothing to
+ * distinguish a subagent session from the main one, so it stays false. */
 export function isSubSession(ctx) {
   const found = dialog(ctx);
   return found !== undefined && !found.own;
@@ -89,7 +124,8 @@ export function isSubSession(ctx) {
 
 /**
  * Put a question to the user. `choices` adds a "for this session" answer.
- * Returns "approved", "session", "declined" or "no-dialog".
+ * Returns "approved", "session", "declined", "unknown" (the dialog closed
+ * without choosing an offered option) or "no-dialog".
  * @param {any} ctx
  * @param {{ title: string, message: string, sessionChoice?: string }} question
  */
@@ -105,11 +141,16 @@ export function askUser(ctx, { title, message, sessionChoice }) {
         const deny = "Deny";
         const choice = await found.ui.select(`${title}\n${text}`, [once, sessionChoice, deny]);
         if (choice === once) return "approved";
-        return choice === sessionChoice ? "session" : "declined";
+        if (choice === sessionChoice) return "session";
+        // Deny is an answer; a dismissed dialog (undefined) or a value the guard
+        // did not offer is not a "declined".
+        return choice === deny ? "declined" : "unknown";
       }
-      return (await found.ui.confirm(title, text)) === true ? "approved" : "declined";
+      const confirmed = await found.ui.confirm(title, text);
+      if (confirmed === true) return "approved";
+      return confirmed === false ? "declined" : "unknown";
     } catch {
-      return "declined";
+      return "unknown";
     }
   };
   const answer = state.queue.then(run, run);
@@ -157,14 +198,17 @@ export function installProcessHook(sdk, judge) {
   }
   const blocked = (reason) => ({ block: true, reason });
   proto._beforeToolCall = async function guardedBeforeToolCall(context, parentToolCallId) {
-    const args = context?.args;
-    const coverable = args !== null && typeof args === "object";
-    if (coverable) state.covered.add(args);
+    const before = context?.args;
+    if (before !== null && typeof before === "object") state.covered.add(before);
     const result = await original.call(this, context, parentToolCallId);
     if (result?.block) return result;
+    // A handler may replace `context.args` with another object: judge what
+    // the tool will run, not the pre-handler input.
+    const args = context?.args;
+    if (args !== before && args !== null && typeof args === "object") state.covered.add(args);
     let verdict;
+    let ctx;
     try {
-      let ctx;
       try {
         ctx = this._extensionRunner?.createContext?.();
       } catch {
@@ -183,7 +227,43 @@ export function installProcessHook(sdk, judge) {
       );
     } catch (error) {
       // Fail closed: a guard that cannot judge must not wave the call through.
-      verdict = blocked(`Blocked by pi-dockerized security policy: guard error (${error?.message ?? error})\n\n${footerForIntent("stop_and_explain")}`);
+      const detail = error?.message ?? String(error);
+      const reason = `Blocked by pi-dockerized security policy: guard error (${detail})`;
+      const shown = redact(reason, 600);
+      const tag = `[pi-guard-${GUARD_VERSION}:guard/error]`;
+      const footer = footerForIntent(intentForRule("guard/error"));
+      try {
+        const auditCtx = ctx ?? { cwd: this._cwd, hasUI: false, sessionManager: this.sessionManager };
+        const file = auditFile({ homes: AGENT_HOMES, native: SITE.native });
+        if (file) {
+          const tool = String(context?.toolCall?.name ?? "");
+          let input = "";
+          try {
+            input = auditInput(tool, args);
+          } catch {
+            // an input the policy cannot walk: logged without it
+          }
+          writeAudit(
+            file,
+            auditEntry({
+              version: GUARD_VERSION,
+              mode: POLICY_MODE,
+              verdict: "deny",
+              rule: "guard/error",
+              intent: intentForRule("guard/error"),
+              reason,
+              tool,
+              session: sessionId(auditCtx),
+              agent: isSubSession(auditCtx) ? "sub" : "",
+              project: typeof auditCtx?.cwd === "string" ? auditCtx.cwd : "",
+              input,
+            }),
+          );
+        }
+      } catch {
+        // auditing must never break the refusal
+      }
+      verdict = blocked(`${shown} ${tag}${footer ? `\n\n${footer}` : ""}`);
     }
     return verdict?.block ? verdict : result;
   };

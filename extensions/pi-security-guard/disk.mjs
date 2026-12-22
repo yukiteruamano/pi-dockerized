@@ -9,11 +9,13 @@
 // Reads the literal form of a command (words.mjs `segments`/`words`, past
 // wrappers and assignments): pure, no I/O.
 
-import { baseName, commandIndex, segments, words } from "./words.mjs";
+import { baseName, runnerCommandIndex, segments, words } from "./words.mjs";
 
 // wipefs: any erase option (-a/--all writes every signature, -o/--offset
-// erases at an offset). `-n`/`--no-act` and a bare listing stay allowed.
-const WIPEFS_ERASE = /^(?:-[^-]*[ao]|--all$|--offset(?:=|$))/;
+// erases at an offset). GNU long options may be abbreviated to any
+// unambiguous prefix (`--al` is `--all`, `--off` is `--offset`; `--o` is
+// ambiguous with --output). `-n`/`--no-act` and a bare listing stay allowed.
+const WIPEFS_ERASE_LONG = /^--(?:a(?:l{0,2})?|of(?:f(?:s(?:e(?:t)?)?)?)?)(?:=|$)/;
 
 // sgdisk: only these read-only options pass; everything else (or a bare
 // device invocation) can rewrite the table (`-Z`, `--zap-all`, `-o`, `-n`,
@@ -38,7 +40,23 @@ const SGDISK_READ_LONG = new Set([
 const SGDISK_READ_LONG_VALUE = new Set(["info", "backup"]);
 
 // parted: table or partition mutations; `print`, `-l`, `unit` stay allowed.
-const PARTED_VERBS = new Set(["mklabel", "mktable", "mkpart", "rm", "resizepart"]);
+const PARTED_VERBS = new Set([
+  "mklabel",
+  "mktable",
+  "mkpart",
+  "mkpartfs",
+  "mkfs",
+  "rm",
+  "resizepart",
+  "set",
+  "toggle",
+  "name",
+  "rescue",
+  "disk_set",
+  "disk_toggle",
+  "cp",
+  "move",
+]);
 
 // diskutil verbs that erase or repartition a disk.
 const DISKUTIL_ERASE = new Set([
@@ -50,9 +68,45 @@ const DISKUTIL_ERASE = new Set([
   "randomdisk",
   "secureerase",
 ]);
+const DISKUTIL_APFS_ERASE = new Set([
+  "deletevolume",
+  "erasevolume",
+  "deletecontainer",
+  "erasecontainer",
+  "delete",
+  "erase",
+  "reformat",
+]);
 
 function wipefsDestroys(rest) {
-  return rest.some((word) => WIPEFS_ERASE.test(word));
+  let erase = false;
+  let dryRun = false;
+  for (let i = 0; i < rest.length; i++) {
+    const word = rest[i];
+    if (word === "--") break;
+    if (word.startsWith("--")) {
+      const eq = word.indexOf("=");
+      const name = eq >= 0 ? word.slice(2, eq) : word.slice(2);
+      if (name === "no-act") dryRun = true;
+      if (WIPEFS_ERASE_LONG.test(word)) erase = true;
+      if (eq < 0 && (name === "types" || name === "offset" || name === "output")) i++;
+      continue;
+    }
+    if (word.startsWith("-") && word.length > 1) {
+      for (let j = 1; j < word.length; j++) {
+        const ch = word[j];
+        if (ch === "n") dryRun = true;
+        else if (ch === "a" || ch === "o") erase = true;
+        // `-t TYPES`, `-o OFFSET`, `-O LIST` consume the rest of the cluster
+        // (`-tvfat` is `-t vfat`, not `-t -v -f -a -t`).
+        if (ch === "t" || ch === "o" || ch === "O") {
+          if (j === word.length - 1) i++;
+          break;
+        }
+      }
+    }
+  }
+  return erase && !dryRun;
 }
 
 function sgdiskDestroys(rest) {
@@ -87,12 +141,45 @@ function sgdiskDestroys(rest) {
 }
 
 function partedDestroys(rest) {
-  return rest.some((word) => PARTED_VERBS.has(word.toLowerCase()));
+  for (const word of rest) {
+    const lower = word.toLowerCase();
+    if (PARTED_VERBS.has(lower)) return true;
+    // A quoted command string (`parted /dev/sda 'mklabel gpt'`) may arrive as
+    // one word: check the command word of each command it holds.
+    if (/[\s;\n]/.test(word)) {
+      for (const command of lower.split(/[;\n]+/)) {
+        const first = command.trim().split(/\s+/)[0];
+        if (PARTED_VERBS.has(first)) return true;
+      }
+    }
+  }
+  return false;
+}
+
+// A single `|` in an operator run feeds the segment's stdin (`||` does not).
+function pipedInto(before) {
+  for (let i = 0; i < before.length; i++) {
+    if (before[i] === "|" && before[i - 1] !== "|" && before[i + 1] !== "|") return true;
+  }
+  return false;
+}
+
+// parted reads commands from stdin when given no command operand (a pipe,
+// here-document/string or input redirect); the literal form masks quoted
+// command text, so any stdin-fed parted fails closed.
+function partedReadsStdin(segment, list) {
+  return pipedInto(segment.before) || list.some((word) => /^\d*<+$/.test(word));
 }
 
 function diskutilDestroys(rest) {
-  const verb = rest.find((word) => !word.startsWith("-"));
-  return verb !== undefined && DISKUTIL_ERASE.has(verb.toLowerCase());
+  const verbs = rest.filter((word) => !word.startsWith("-"));
+  const verb = verbs[0]?.toLowerCase();
+  if (verb === undefined) return false;
+  if (DISKUTIL_ERASE.has(verb)) return true;
+  const sub = verbs[1]?.toLowerCase();
+  if (verb === "apfs") return sub !== undefined && DISKUTIL_APFS_ERASE.has(sub);
+  if (verb === "cs") return sub === "delete" || sub === "deletevolume" || sub === "erasevolume";
+  return false;
 }
 
 /**
@@ -102,7 +189,7 @@ function diskutilDestroys(rest) {
 export function diskDestroy(command) {
   for (const segment of segments(command)) {
     const list = words(segment.text);
-    const index = commandIndex(list);
+    const index = runnerCommandIndex(list);
     if (index < 0) continue;
     const name = baseName(list[index]);
     const rest = list.slice(index + 1);
@@ -112,8 +199,10 @@ export function diskDestroy(command) {
     if (name === "sgdisk" && sgdiskDestroys(rest)) {
       return "sgdisk modifies a partition table on a disk device";
     }
-    if (name === "parted" && partedDestroys(rest)) {
-      return "parted repartitions or erases a disk device";
+    if (name === "parted") {
+      if (partedDestroys(rest) || partedReadsStdin(segment, list)) {
+        return "parted repartitions or erases a disk device";
+      }
     }
     if (name === "diskutil" && diskutilDestroys(rest)) {
       return "diskutil erases or repartitions a disk device";

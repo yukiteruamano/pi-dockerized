@@ -75,6 +75,13 @@ const ROWS = [
     true,
   ],
   [
+    "backstop/sed-exec",
+    "Shell execution",
+    "GNU sed execution",
+    "Refuses GNU sed programs that run a command or the pattern space (e, s///e), which can execute arbitrary commands the rest of the guard does not read.",
+    "hard_stop",
+  ],
+  [
     "backstop/proc-environ",
     "Secrets",
     "Process environment",
@@ -531,21 +538,30 @@ const ROWS = [
   ],
 ];
 
-const catalog = Object.create(null);
-for (const [id, category, label, description, intent, catastrophic = false] of ROWS) {
-  catalog[id] = Object.freeze({
-    id,
-    group: id.slice(0, id.indexOf("/")),
-    category,
-    label,
-    description,
-    intent,
-    catastrophic,
-  });
+/**
+ * Build the frozen catalog from the [id, category, label, description, intent,
+ * catastrophic?] rows. A repeated id is a defect (it would silently collapse
+ * two rules into one row): fail at load instead of overwriting.
+ */
+export function buildRuleCatalog(rows) {
+  const catalog = Object.create(null);
+  for (const [id, category, label, description, intent, catastrophic = false] of rows) {
+    if (Object.hasOwn(catalog, id)) throw new Error(`[pi-security-guard] duplicate rule id in the catalog: ${id}`);
+    catalog[id] = Object.freeze({
+      id,
+      group: id.slice(0, id.indexOf("/")),
+      category,
+      label,
+      description,
+      intent,
+      catastrophic,
+    });
+  }
+  return Object.freeze(catalog);
 }
 
 /** Frozen catalog keyed by rule id. */
-export const RULE_CATALOG = Object.freeze(catalog);
+export const RULE_CATALOG = buildRuleCatalog(ROWS);
 
 /** All built-in rule ids, in catalog order. */
 export const RULE_CATALOG_IDS = Object.freeze(Object.keys(RULE_CATALOG));
@@ -563,7 +579,7 @@ export function ruleMeta(rule) {
 export function intentForRule(rule) {
   const meta = ruleMeta(rule);
   if (meta) return meta.intent;
-  if (typeof rule === "string" && /^(?:pi-policy|review)\//.test(rule)) return "manual_only";
+  // A vendored (`pi-policy/<id>`, `review/<id>`) or unknown id: conservative.
   return "manual_only";
 }
 

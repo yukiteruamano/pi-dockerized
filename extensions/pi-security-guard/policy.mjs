@@ -12,8 +12,7 @@
 // (allowed_tools scopes), site.mjs (site.json), audit.mjs (the audit log),
 // balanced-excluded.json (what the "balanced" mode drops).
 
-import { existsSync, lstatSync, readFileSync, readlinkSync, realpathSync, statSync } from "node:fs";
-import { fileURLToPath } from "node:url";
+import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
 import {
   AGENT_DATA_DIRS,
   AGENT_DIR,
@@ -56,6 +55,7 @@ import {
   secretNameLeak,
   secretVarPrint,
   credentialPrint,
+  sedVerdict,
   agentDirWrite,
   guardWrite,
   persistencePath,
@@ -66,11 +66,12 @@ import { auditRedact } from "./audit.mjs";
 import { joinWords } from "./lex.mjs";
 import { destructiveAction } from "./destructive.mjs";
 import { shellQuestions, writeQuestion } from "./questions.mjs";
-import { MAX_TOOL_PATHS, TOOL_SCRATCH_DIRS, localPaths, toolModel } from "./tools.mjs";
+import { MAX_TOOL_PATHS, TOOL_SCRATCH_DIRS, localPathsBounded, toolModel } from "./tools.mjs";
 import { ENV_FILE_QUOTED, dotenvRead, envFileWord, globSafeSegment, commandIndex, segments, words, writtenTargets } from "./words.mjs";
 import {
   argumentForm,
   assignedForm,
+  braceOverflowed,
   cdParts,
   cdResolvedForm,
   compactBlanks,
@@ -84,7 +85,7 @@ import {
   normalizeShell,
   shellVariants,
 } from "./shell.mjs";
-import { allowedScope, inScope, normalizeLexical } from "./scope.mjs";
+import { allowedScope, inScope, normalizeLexical, piToolPath, resolveWriteTarget } from "./scope.mjs";
 import { SITE } from "./site.mjs";
 import { intentForRule, isDisablable } from "./rules.mjs";
 import { diskDestroy } from "./disk.mjs";
@@ -92,7 +93,7 @@ import { createBudget } from "./budget.mjs";
 import { deriveCommands } from "./derived.mjs";
 import { dynamicExecReason } from "./dynamic.mjs";
 import { denyPathInCommand, pathInDeny } from "./deny-path.mjs";
-import { RESERVED_WRAPPERS, WRAPPER_NAME } from "./guard-env.mjs";
+import { RESERVED_WRAPPERS, WRAPPER_NAME, cleanPath, homeRoots, realOrLexical } from "./guard-env.mjs";
 
 export {
   DENY_BASH,
@@ -103,12 +104,14 @@ export {
   inScope,
   normalizeLexical,
   normalizeShell,
+  piToolPath,
+  resolveWriteTarget,
 };
 
 // Bump when guard behavior changes (CI requires it to increase with any change
 // to the guard or policies/). Single source of truth: pi-guarded and the
 // installer read it through `selftest.mjs --version`; refusals carry it.
-export const GUARD_VERSION = 27;
+export const GUARD_VERSION = 30;
 
 // Longest value evaluated. Several vendored and backstop patterns scan with
 // `[^\n|;&]*`, which is quadratic on long lines. Beyond the cap the call is
@@ -181,23 +184,46 @@ const rulePattern = (rule) => {
   return override && override.from === rule.pattern ? override.to : rule.pattern;
 };
 
-const loadBalancedExcluded = () => {
+/**
+ * Read balanced-excluded.json: groups that each state a reason and a non-empty
+ * list of ids, with every id listed once. A file that cannot be read or fails
+ * validation drops every exclusion (stricter, never weaker) and reports the
+ * reason through `onWarning`.
+ * @param {(message: string) => void} onWarning
+ * @param {URL} url
+ */
+export function loadBalancedExcluded(onWarning = () => {}, url = new URL("./balanced-excluded.json", import.meta.url)) {
   try {
-    const url = new URL("./balanced-excluded.json", import.meta.url);
     const data = JSON.parse(readFileSync(url, "utf8"));
-    return new Set(data.groups.flatMap((group) => group.ids));
+    if (!Array.isArray(data?.groups)) throw new Error("no groups array");
+    const ids = new Set();
+    for (const [index, group] of data.groups.entries()) {
+      if (!group || typeof group.reason !== "string" || group.reason.trim() === "") {
+        throw new Error(`group ${index} states no reason`);
+      }
+      if (!Array.isArray(group.ids) || group.ids.length === 0) {
+        throw new Error(`group ${index} lists no ids`);
+      }
+      for (const id of group.ids) {
+        if (typeof id !== "string" || id.trim() === "") throw new Error(`group ${index} has an invalid id`);
+        if (ids.has(id)) throw new Error(`duplicate id ${id}`);
+        ids.add(id);
+      }
+    }
+    return ids;
   } catch (error) {
     // An empty set keeps every rule: stricter, never weaker.
-    console.error(
-      `[pi-security-guard] WARNING: cannot load balanced-excluded.json (${error.message}); "balanced" enforces every rule`,
-    );
+    onWarning(`cannot load balanced-excluded.json (${error.message}); "balanced" enforces every rule`);
     return new Set();
   }
-};
+}
 
+const balancedExcludedProblems = [];
 // Rules dropped in "balanced" mode (plus upstream `admin_bypass` rules).
 // `strict` keeps them all. Grouped with reasons in balanced-excluded.json.
-export const BALANCED_EXCLUDED_IDS = loadBalancedExcluded();
+export const BALANCED_EXCLUDED_IDS = loadBalancedExcluded((message) => balancedExcludedProblems.push(message));
+/** What went wrong reading balanced-excluded.json at import (empty when it loaded). */
+export const BALANCED_EXCLUDED_WARNINGS = Object.freeze([...balancedExcludedProblems]);
 
 /**
  * Read one JSON rule array from a file URL; `warn(message)` reports problems.
@@ -223,6 +249,10 @@ export function loadRuleFile(url, warn = () => {}) {
  * and tests compile the same sources repeatedly). Stateful flags (`g`/`y`)
  * are never shared: their lastIndex would leak between evaluations.
  */
+// The cache is bounded: a host allow file and the tests compile arbitrary
+// sources, and the oldest entry is dropped (the Map keeps insertion order)
+// instead of growing without limit.
+export const REGEXP_CACHE_LIMIT = 512;
 const reCache = new Map();
 export function cachedRegExp(pattern, flags) {
   if (/[gy]/.test(flags)) return new RegExp(pattern, flags);
@@ -230,6 +260,7 @@ export function cachedRegExp(pattern, flags) {
   let re = reCache.get(key);
   if (!re) {
     re = new RegExp(pattern, flags);
+    if (reCache.size >= REGEXP_CACHE_LIMIT) reCache.delete(reCache.keys().next().value);
     reCache.set(key, re);
   }
   return re;
@@ -275,12 +306,12 @@ export function linearDotStars(source) {
   return out;
 }
 
-/** @param {(rule: unknown) => void} onSkip */
+/** @param {(rule: unknown, message?: string) => void} onSkip */
 export function compile(rules, onSkip = () => {}) {
   return rules
     .map((rule) => {
       if (!rule || typeof rule.pattern !== "string") {
-        onSkip(rule);
+        onSkip(rule, "the rule has no pattern string");
         return undefined;
       }
       try {
@@ -293,8 +324,8 @@ export function compile(rules, onSkip = () => {}) {
           adminBypass: rule.admin_bypass === true,
           re: cachedRegExp(linearDotStars(rulePattern(rule)), flags),
         };
-      } catch {
-        onSkip(rule);
+      } catch (error) {
+        onSkip(rule, error?.message ?? String(error));
         return undefined;
       }
     })
@@ -391,9 +422,9 @@ export function collectStrings(obj, out = []) {
 }
 
 // Tools whose values are scanned against the vendored pattern sets.
-export const TOOL_ACTIONS = new Set(["bash", "read", "edit", "write", "grep", "find"]);
+export const TOOL_ACTIONS = new Set(["bash", "powershell", "read", "edit", "write", "grep", "find"]);
 // Prompt-injection patterns only make sense for free-text inputs, not paths.
-export const INJECTION_ACTIONS = new Set(["bash"]);
+export const INJECTION_ACTIONS = new Set(["bash", "powershell"]);
 // Shell-capable tools.
 export const SHELL_TOOLS = new Set(["bash", "powershell"]);
 // Read-oriented tools (their path/pattern values are scanned for secrets).
@@ -610,9 +641,15 @@ export function withinRoots(path, roots) {
 }
 
 /** Mask credential-looking values and truncate, for the audit log. */
+/** Mask credential-looking values, strip control bytes and truncate, for the dialog and the audit log. */
 export function redact(value, max = 200) {
-  // One redactor for the question and the audit log (audit.mjs).
-  const masked = auditRedact(value, "[redacted]");
+  // One redactor for the question and the audit log (audit.mjs); control
+  // bytes (a tab becomes a space, everything else but the newline is removed,
+  // as audit.mjs `clean` does) would only garble the dialog that prints
+  // model-controlled text.
+  const masked = auditRedact(String(value ?? ""), "[redacted]")
+    .replace(/\t/g, " ")
+    .replace(/[\0-\x09\x0b-\x1f\x7f]/g, "");
   return masked.length > max ? `${masked.slice(0, max)}…` : masked;
 }
 
@@ -639,9 +676,10 @@ const vendoredBlock = (rule) =>
 // The file tools' values the vendored command patterns judge: none. A path
 // or a search pattern runs nothing (`read docs/nmap.md`, grep for
 // `LD_PRELOAD`); the secret and confinement backstops judge paths. Neither
-// refused (balanced) nor named as the reason of strict's question.
-const FILE_TOOLS = new Set(["read", "edit", "write", "grep", "find", "ls"]);
-const fileToolStrings = (tool, strings) => (FILE_TOOLS.has(tool) ? [] : strings);
+// refused (balanced) nor named as the reason of strict's question. The file
+// tools are the exported read and write sets (READ_TOOLS, WRITE_TOOLS): no
+// third copy of the list.
+const fileToolStrings = (tool, strings) => (READ_TOOLS.has(tool) || WRITE_TOOLS.has(tool) ? [] : strings);
 
 // Vendored unsafe patterns (first match wins) over every value of the call.
 // Shell-like values are also tested in their de-obfuscated forms.
@@ -736,6 +774,55 @@ function carriedTextBlanked(command, isFile, messages = blankGitMessages(command
 // operands (including redirection targets and cd-relative paths) and judge the
 // real path too. Only paths that resolve differently are re-checked here:
 // direct targets are already covered by the rule sets and backstops.
+// Spellings of a path through the agent home's aliases (site.json:
+// agentHomeAliases, e.g. /home/me/box for /var/home/me/box, and the
+// /home <-> /var/home pair): the same directory seen by another prefix.
+function homeAliasVariants(path) {
+  if (typeof path !== "string" || path === "" || !path.startsWith("/")) return [];
+  const out = new Set([path]);
+  const homes = [SITE.agentHome, ...SITE.agentHomeAliases].filter(
+    (home) => typeof home === "string" && home.length > 1 && home.startsWith("/"),
+  );
+  for (const home of homes) {
+    if (path !== home && !path.startsWith(`${home}/`)) continue;
+    const rest = path.slice(home.length);
+    for (const other of homes) out.add(other + rest);
+  }
+  for (const [prefix, other] of [
+    ["/home", "/var/home"],
+    ["/var/home", "/home"],
+  ]) {
+    if (path === prefix || path.startsWith(`${prefix}/`)) out.add(other + path.slice(prefix.length));
+  }
+  return [...out];
+}
+
+// True when `path` (or an alias spelling of it) lies in a root (or an alias
+// spelling of it).
+function withinAliasedRoots(path, roots) {
+  const variants = new Set(
+    roots.flatMap((root) => {
+      if (typeof root !== "string" || root === "") return [];
+      const aliases = homeAliasVariants(root);
+      return aliases.length > 0 ? aliases : [root];
+    }),
+  );
+  const paths = homeAliasVariants(path);
+  const candidates = paths.length > 0 ? paths : typeof path === "string" ? [path] : [];
+  return candidates.some((candidate) => withinRoots(candidate, [...variants]));
+}
+
+// Canonical spelling (SITE.agentHome) of a path under an agent home alias.
+function canonicalHomeAlias(path) {
+  if (typeof path !== "string") return path;
+  for (const alias of SITE.agentHomeAliases) {
+    if (typeof alias !== "string" || alias === SITE.agentHome) continue;
+    if (path === alias) return SITE.agentHome;
+    if (path.startsWith(`${alias}/`)) return SITE.agentHome + path.slice(alias.length);
+  }
+  return path;
+}
+
 function aliasOnlyPath(raw, real) {
   for (const [alias, canonical] of [
     ["/home/", "/var/home/"],
@@ -747,11 +834,11 @@ function aliasOnlyPath(raw, real) {
     if (typeof alias !== "string" || alias === SITE.agentHome) continue;
     if (raw === alias || raw.startsWith(`${alias}/`)) {
       const mapped = SITE.agentHome + raw.slice(alias.length);
-      if (real === mapped || real === tryRealpath(mapped)) return true;
+      if (real === mapped) return true;
     }
     if (raw === SITE.agentHome || raw.startsWith(`${SITE.agentHome}/`)) {
       const mapped = alias + raw.slice(SITE.agentHome.length);
-      if (real === mapped || real === tryRealpath(mapped)) return true;
+      if (real === mapped) return true;
     }
   }
   return false;
@@ -797,16 +884,63 @@ function resolvedShellPathProblem(command, opts) {
           };
         }
         let raw = word;
+        let expandedCwd = false;
         if (raw === "~" || raw.startsWith("~/")) raw = home + raw.slice(1);
         else if (raw.startsWith("${HOME}") || raw.startsWith("$HOME")) raw = home + raw.replace(/^\$\{?HOME\}?/, "");
+        else if (/^\$(?:PWD|\{PWD\})(?=\/|$)/.test(raw)) {
+          if (!dir) continue;
+          expandedCwd = true;
+          raw = dir + raw.replace(/^\$(?:PWD|\{PWD\})/, "");
+        }
+        let relative = false;
         if (!raw.startsWith("/")) {
           if (!dir) continue;
+          relative = true;
           raw = `${dir}/${raw}`;
         }
+        // A spelling the literal rules cannot see collapses (`..`, `//`,
+        // `/./` past a leading `./`): `cat /run/../run/host/…`. A plain
+        // `./mykey` is no such trick and is already judged where it names a
+        // protected file.
+        const spelled = word.replace(/^\.\//, "");
+        const rewritten =
+          /(?:^|\/)\.\.(?:\/|$)/.test(spelled) || spelled.includes("//") || /\/\.(?:\/|$)/.test(spelled);
         raw = normalizeLexical(raw);
         if (!raw.startsWith("/")) continue;
         const real = resolveWriteTarget(raw);
-        if (!real || real === raw || aliasOnlyPath(raw, real)) continue;
+        // A project's own `.npmrc` is settings; a symlink or an outside path
+        // landing on another one is refused even when the literal word looked
+        // local (the read tool's foreignNpmrc check).
+        if (NPMRC_READ.test(raw) || (real && NPMRC_READ.test(real))) {
+          if (foreignNpmrc(raw, real, baseCwd)) {
+            return {
+              rule: "backstop/npmrc",
+              reason: `the .npmrc path ${raw} is outside the project`,
+            };
+          }
+        }
+        // A relative operand after `cd` (or against a `/` cwd) resolves
+        // against the effective directory the literal rules never saw:
+        // `cd /run && cat host/etc/passwd`.
+        const moved = relative && (part.dir !== undefined || baseCwd === "/");
+        // A direct path is already judged by the literal rules; one whose
+        // spelling was rewritten, that moved with the directory, expanded
+        // from `$PWD` or that resolves through a symlink is re-judged here.
+        if (!real || aliasOnlyPath(raw, real) || (real === raw && !rewritten && !moved && !expandedCwd)) continue;
+        // The toolbox links a few files of /etc to the host's; reading them
+        // by their /etc name is allowed like the read tool (writing them is
+        // still judged normally).
+        const readReal = written.has(word) ? real : hostEtcLink(raw, real);
+        if (readReal) {
+          for (const pattern of TARGET_RULES) {
+            if (pattern.test(readReal)) {
+              return {
+                rule: ruleId(pattern),
+                reason: `the resolved path ${readReal} is a protected host path`,
+              };
+            }
+          }
+        }
         if (opts.secretDenyPaths?.length) {
           const denied = pathInDeny(real, {
             cwd: dir,
@@ -821,22 +955,31 @@ function resolvedShellPathProblem(command, opts) {
             };
           }
         }
-        if (
-          SECRET_PATH_RE.test(real) ||
-          DENY_SECRET_PATH.some((pattern) => pattern.test(real)) ||
-          secretNamed(real) ||
-          DENY_READ.test(real)
-        ) {
-          return {
-            rule: "backstop/secret-path",
-            reason: `the symlink target ${real} is a protected credential path`,
-          };
-        }
-        if (agentDirTarget(real, "read", dir)) {
-          return {
-            rule: "backstop/agent-dir",
-            reason: `the symlink target ${real} is in the agent directory`,
-          };
+        // A write whose destination is a plain relative name in the directory
+        // a `cd` entered (`cd backend && cp .env.example .env`) is judged as
+        // the write it is by the literal/destructive rules below, not as a
+        // credential read through the resolved path. A symlink, a rewritten
+        // spelling or a `$PWD` expansion is still re-checked.
+        const directWriteAfterCd =
+          written.has(word) && real === raw && !rewritten && !expandedCwd;
+        if (readReal && !directWriteAfterCd) {
+          if (
+            SECRET_PATH_RE.test(readReal) ||
+            DENY_SECRET_PATH.some((pattern) => pattern.test(readReal)) ||
+            secretNamed(readReal) ||
+            DENY_READ.test(readReal)
+          ) {
+            return {
+              rule: "backstop/secret-path",
+              reason: `the symlink target ${readReal} is a protected credential path`,
+            };
+          }
+          if (agentDirTarget(readReal, "read", dir)) {
+            return {
+              rule: "backstop/agent-dir",
+              reason: `the symlink target ${readReal} is in the agent directory`,
+            };
+          }
         }
         if (written.has(word)) {
           if (persistencePath(real)) {
@@ -887,6 +1030,12 @@ function scanShellBackstops(command, opts, depth = 0, nest = newNest()) {
   const text = carriedTextBlanked(command, opts.isFile, messages);
   const settle = (cmd) => cmd.replace(GIT_LOCK_RM, "$1true").replace(/(^|\s)(?:""|'')(?=\s|$)/g, "$1_");
   const scanned = settle(text);
+  const braceLimitBlock = () =>
+    blocked(
+      `Blocked by pi-dockerized security policy: brace expansion exceeds the analysis budget: ${command}`,
+      "backstop/analysis-limit",
+    );
+  if (braceOverflowed(scanned)) return braceLimitBlock();
   const symlinkProblem = resolvedShellPathProblem(scanned, opts);
   if (symlinkProblem) {
     return blocked(
@@ -1000,6 +1149,16 @@ function scanShellBackstops(command, opts, depth = 0, nest = newNest()) {
   // another language's (`node -e`, `awk`).
   const shellText = SHELL_REPARSER.test(literal) || ansiC || redefined;
   const forms = shellVariants(scanned);
+  if (forms.some((form) => braceOverflowed(form))) return braceLimitBlock();
+  for (const form of forms) {
+    const sed = sedVerdict(form);
+    if (sed) {
+      return blocked(
+        `Blocked by pi-dockerized security policy: ${sed.reason}: ${command}`,
+        sed.rule,
+      );
+    }
+  }
   // A protected path written by any writer the guard reads (`sort -o`, `gcc
   // -o`, `git clone`, after a `cd` too): the literal form, or every form where
   // text is parsed again.
@@ -1008,6 +1167,8 @@ function scanShellBackstops(command, opts, depth = 0, nest = newNest()) {
     if (written) return blocked(protectedReason(written, command), written.rule);
   }
   for (const form of forms) {
+    const diskForm = diskDestroy(form);
+    if (diskForm) return blocked(`Blocked by pi-dockerized security policy: ${diskForm}`, "backstop/disk-destroy");
     const agentDir = namesAgentDir(form, reparsed ? form : literal);
     if (agentDir) return blocked(agentDirReason(agentDir, command), "backstop/agent-dir");
     const loaded = agentDirWrite(form) ?? agentDirWrite(normalizePathWords(form));
@@ -1040,7 +1201,7 @@ function scanShellBackstops(command, opts, depth = 0, nest = newNest()) {
         "backstop/git-destructive",
       );
     }
-    if (npmrcOutsideProject(form)) return refuse("backstop/npmrc");
+    if (npmrcOutsideProject(form, opts.cwd)) return refuse("backstop/npmrc");
     if (forkBomb(form)) return refuse("backstop/fork-bomb");
     // A bare env/printenv dump (a verb rule: literal form unless something
     // reparses the command), excused only when a grep narrows it to a name
@@ -1074,6 +1235,8 @@ function scanShellBackstops(command, opts, depth = 0, nest = newNest()) {
   // would print, `cat <<< "$(gh auth token)"`.)
   const printer =
     credentialPrint(literal) ??
+    credentialPrint(scanned) ??
+    credentialPrint(command) ??
     scanned.split("<<<").slice(1).map((text) => credentialPrint(literalForm(`echo ${text}`))).find(Boolean);
   if (printer) {
     return blocked(
@@ -1116,8 +1279,10 @@ function scanShellBackstops(command, opts, depth = 0, nest = newNest()) {
   if (leak) return refuse("backstop/key-material");
   // Commands hidden inside awk programs, xargs/parallel and interpreter
   // inline code: judged like a typed command, bounded by the call's budget.
+  // A truncated derived result (an extractor hit its cap) fails closed on its
+  // own: a budget that could not record the overrun must not let it through.
   const derived = deriveCommands(scanned, { budget: opts.budget, wrappers: opts.transparentWrappers });
-  if (opts.budget?.exceeded) return analysisLimitBlock(opts.budget);
+  if (opts.budget?.exceeded || derived.truncated === true) return analysisLimitBlock(opts.budget);
   if (opts.collected) for (const derivedCommand of derived.commands) opts.collected.add(derivedCommand);
   if (opts.dynamic) {
     for (const entry of derived.dynamic) {
@@ -1144,7 +1309,7 @@ function scanShellBackstops(command, opts, depth = 0, nest = newNest()) {
 // ones that only end in those letters (`profile`).
 const PATH_VALUE_KEY =
   /^(?:(?:\w*_)?(?:path|paths|file|files|filename|dir|directory|source|src|target|dest|destination)|[a-z]\w*(?:Path|File|Dir|FileName)s?)$/;
-function scanTargets(value, key = "") {
+function scanTargets(value, key = "", cwd) {
   // Prose (three words or more: a search query, a question, a prompt) names
   // a target only with a path: "how to load .env in vite" and "rotate the
   // credentials" say a word, "read ~/.pi/agent/auth.json" names a file.
@@ -1154,7 +1319,7 @@ function scanTargets(value, key = "") {
     if (AGENT_DIR_RE.test(form) || AGENT_DIR_RE.test(normalizePathWords(form))) {
       return blocked(agentDirReason("named", value), "backstop/agent-dir");
     }
-    if (npmrcOutsideProject(form)) {
+    if (npmrcOutsideProject(form, cwd)) {
       return blocked(`Blocked by pi-dockerized security policy: ${value}`, "backstop/npmrc");
     }
     for (const pattern of TARGET_RULES) {
@@ -1222,7 +1387,9 @@ export function readTargetStrings(tool, obj) {
   // reads none of them. A named secret (`**/.env`, `id_rsa`) stays refused.
   if (tool === "find" && typeof obj.pattern === "string" && /(^|\/)\*+\.(?:pem|key)$/i.test(obj.pattern)) {
     const { pattern, ...rest } = obj;
-    return collectStrings(rest);
+    const targets = collectStrings(rest);
+    // No path given: find searches the working directory, as grep does.
+    return targets.length > 0 ? targets : ["."];
   }
   if (tool !== "grep") return collectStrings(obj);
   const { pattern, ...rest } = obj;
@@ -1295,33 +1462,6 @@ function foreignNpmrc(path, real, cwd) {
   return landed === undefined || !landed.startsWith(`${projectReal}/`);
 }
 
-// The spaces Pi's normalizePath turns into a plain one.
-const UNICODE_SPACES = /[   -   　﻿]/g;
-
-/**
- * Where Pi's file tools open `p` (resolveToCwd in Pi's path-utils): Unicode
- * spaces made plain, one leading `@` dropped, `~`/`~/` expanded to the agent
- * home, a `file://` URL decoded, then resolved against `cwd`, which drops a
- * trailing `/` or `/.`. So `@.env`, `.env/`, `file:///…/%2egit/config` and
- * `@~/.bashrc` are judged as the file they reach. Relative when there is no
- * cwd.
- */
-export function piToolPath(p, cwd) {
-  let out = p.replace(UNICODE_SPACES, " ");
-  if (out.startsWith("@")) out = out.slice(1);
-  if (out === "~") out = AGENT_HOME;
-  else if (out.startsWith("~/")) out = `${AGENT_HOME}/${out.slice(2)}`;
-  if (/^file:\/\//.test(out)) {
-    try {
-      out = fileURLToPath(out);
-    } catch {
-      return out; // Pi's own fileURLToPath throws too: nothing is opened
-    }
-  }
-  if (out.startsWith("/")) return normalizeLexical(out);
-  return typeof cwd === "string" && cwd.startsWith("/") ? normalizeLexical(`${cwd}/${out}`) : normalizeLexical(out);
-}
-
 // A toolbox links a few files of /etc to the host's (`/etc/hosts` ->
 // `/run/host/etc/hosts`, resolv.conf, host.conf), and the launcher binds
 // exactly those back: read by their /etc name they are no way into /run/host.
@@ -1350,8 +1490,10 @@ function scanReadTargets(strings, tool, cwd, denyPaths = []) {
     }
     // The name-based checks judge the path as written and as Pi reads it,
     // still relative (`.env/` is `.env`): the project's own directory name
-    // is never judged as a file. The agent-dir check judges where it lands.
-    const named = [...new Set([written, piToolPath(written)])].filter(Boolean);
+    // is never judged as a file. With cwd `/` there is no project directory
+    // name to protect: relative paths resolve at the root and are judged by
+    // where they land (`run/host/etc/passwd`).
+    const named = [...new Set([written, piToolPath(written), ...(cwd === "/" ? [landed] : [])])].filter(Boolean);
     if (agentDirTarget(landed, tool, cwd)) {
       return blocked(
         `Blocked by pi-dockerized security policy: refusing to read ${written}`,
@@ -1381,46 +1523,6 @@ function scanReadTargets(strings, tool, cwd, denyPaths = []) {
     }
   }
   return undefined;
-}
-
-// Symlink hops followed before a write target counts as unresolvable.
-const MAX_LINK_HOPS = 40;
-// Linux PATH_MAX (bytes, including the terminating NUL).
-const PATH_MAX = 4096;
-
-/**
- * Where a write to absolute path `p` lands, following symlinks the way the
- * kernel does, including a dangling one (realpath fails on it, but writing
- * through it creates its target). Returns undefined when the chain is too
- * long or unreadable: the caller must refuse.
- */
-export function resolveWriteTarget(p, hops = { left: MAX_LINK_HOPS }) {
-  if (p === "/") return "/";
-  // Past PATH_MAX no write can succeed; refusing also bounds the recursion
-  // (one frame per component: 16k components overflowed the stack).
-  if (p.length > PATH_MAX) return undefined;
-  const real = tryRealpath(p);
-  if (real) return real;
-  const slash = p.lastIndexOf("/");
-  const parent = resolveWriteTarget(p.slice(0, slash) || "/", hops);
-  if (parent === undefined) return undefined;
-  const full = `${parent === "/" ? "" : parent}/${p.slice(slash + 1)}`;
-  let stat;
-  try {
-    stat = lstatSync(full);
-  } catch {
-    return full; // does not exist yet: the write creates exactly this path
-  }
-  if (!stat.isSymbolicLink()) return full;
-  if (--hops.left < 0) return undefined;
-  let link;
-  try {
-    link = readlinkSync(full);
-  } catch {
-    return undefined;
-  }
-  const next = link.startsWith("/") ? link : `${parent}/${link}`;
-  return resolveWriteTarget(normalizeLexical(next), hops);
 }
 
 // Writes stay inside the project (or scratch dir) and never touch git
@@ -1486,7 +1588,7 @@ function scanWriteTargets(strings, roots, base, denyPaths = []) {
         "backstop/protected-write",
       );
     }
-    if (candidates.some((c) => !withinRoots(c, roots))) {
+    if (candidates.some((c) => !withinAliasedRoots(c, roots))) {
       return blocked(
         `Blocked by pi-dockerized security policy: write outside project directory: ${path}`,
         "backstop/write-confinement",
@@ -1606,7 +1708,7 @@ function scanUrl(value) {
 
 /**
  * The local paths a tool names that is no file tool of Pi (tools.mjs,
- * localPaths): a secret is refused, git metadata and a path outside the
+ * localPathsBounded): a secret is refused, git metadata and a path outside the
  * project that exists here (it, or its directory other than `/`) are asked
  * about. `strings` are the paths as written.
  */
@@ -1644,7 +1746,7 @@ function scanToolPaths(tool, strings, base, roots, exists, strict = false, unkno
     const landed = piToolPath(written, base);
     if (!landed.startsWith("/")) continue; // no project directory to resolve against
     const real = tryRealpath(landed) ?? landed;
-    if ([landed, real].some((path) => PROTECTED_WRITE_RE.test(path) || /(?:^|\/)\.gitmodules$/.test(path))) {
+    if ([landed, real].some((path) => PROTECTED_WRITE_RE.test(path))) {
       return {
         ask: true,
         rule: "ask/tool-git-metadata",
@@ -1655,9 +1757,12 @@ function scanToolPaths(tool, strings, base, roots, exists, strict = false, unkno
     // What later sessions load from the project, given to a tool this policy
     // does not model (it may write it): asked about as the write tool asks
     // (refused under strict).
-    const projectPi = unknown && base && withinRoots(landed, [base]) ? writeQuestion(landed) : undefined;
+    const projectPi =
+      unknown && base && withinAliasedRoots(landed, [base])
+        ? writeQuestion(canonicalHomeAlias(landed), canonicalHomeAlias(base))
+        : undefined;
     if (projectPi) return question({ ...projectPi, reason: `the tool ${tool} is given ${written}: ${projectPi.reason}` }, strict);
-    if ([landed, real].every((path) => withinRoots(path, roots))) continue;
+    if ([landed, real].every((path) => withinAliasedRoots(path, roots))) continue;
     const parent = landed.slice(0, landed.lastIndexOf("/")) || "/";
     // Under a home a path is a file whether it exists yet or not (a tool may
     // create it); elsewhere only one that exists here is asked about.
@@ -1701,7 +1806,8 @@ const strictAsk = (what, review, sessionKey) => ({
 });
 
 /** A tool modelled in tools.mjs: only its paths and URLs are judged. */
-export function evaluateModelled({ tool, model, obj, base, roots, strict, approved, exists, secretDenyPaths = [] }) {
+export function evaluateModelled({ tool, model, obj, base, roots, strict, approved, exists, secretDenyPaths = [], disabledRules = [] }) {
+  const disabled = disabledRules instanceof Set ? disabledRules : new Set(Array.isArray(disabledRules) ? disabledRules : []);
   const over = collectStrings(obj).find((value) => value.length > MAX_PAYLOAD_LENGTH);
   if (over !== undefined) {
     return blocked(
@@ -1709,25 +1815,55 @@ export function evaluateModelled({ tool, model, obj, base, roots, strict, approv
       "backstop/payload-too-long",
     );
   }
-  const paths = localPaths(obj, model.paths ?? []);
+  const local = localPathsBounded(obj, model.paths ?? []);
+  if (local.truncated) {
+    return blocked(
+      `Blocked by pi-dockerized security policy: tool "${tool}" input is nested too deeply or too large to check its paths; split it`,
+      "backstop/too-many-paths",
+    );
+  }
+  const paths = local.paths;
   for (const field of model.urls ?? []) {
-    const value = typeof obj[field] === "string" ? obj[field].trim() : "";
-    if (value === "") continue;
-    if (value.length > MAX_EVAL_LENGTH) {
-      return blocked(
-        `Blocked by pi-dockerized security policy: input too long to evaluate safely (> ${MAX_EVAL_LENGTH} chars in one value)`,
-        "backstop/too-long",
-      );
-    }
-    if (OTHER_URL.test(value)) {
-      const hit = scanUrl(value);
-      if (hit) return hit;
+    const fieldValue = obj[field];
+    let values;
+    if (typeof fieldValue === "string") {
+      values = [fieldValue.trim()];
+    } else if (fieldValue === undefined || fieldValue === null) {
+      values = [""];
     } else {
-      paths.push(value); // `file://…` or a bare path: a local file
+      // A structured URL field (`{url: ["…"]}`, `{url: {href: "…"}}`) is
+      // flattened and judged like a string; a shape with no usable string is
+      // refused rather than waved through.
+      values = collectStrings(fieldValue)
+        .map((value) => value.trim())
+        .filter((value) => value !== "");
+      if (values.length === 0) {
+        return blocked(
+          `Blocked by pi-dockerized security policy: the url field "${field}" of tool "${tool}" has no string value to check`,
+          "backstop/metadata",
+        );
+      }
+    }
+    for (const value of values) {
+      if (value === "") continue;
+      if (value.length > MAX_EVAL_LENGTH) {
+        return blocked(
+          `Blocked by pi-dockerized security policy: input too long to evaluate safely (> ${MAX_EVAL_LENGTH} chars in one value)`,
+          "backstop/too-long",
+        );
+      }
+      if (OTHER_URL.test(value)) {
+        const hit = scanUrl(value);
+        if (hit) return hit;
+      } else {
+        paths.push(value); // `file://…` or a bare path: a local file
+      }
     }
   }
   const hit = scanToolPaths(tool, paths, base, roots, exists, strict, false, secretDenyPaths);
-  if (hit) return hit;
+  // `rule.off`: a question the configuration disabled is not asked here
+  // either (evaluateToolCall passes only disablable ids, and none in strict).
+  if (hit && !disabled.has(hit.rule)) return hit;
   if (strict && model.kind === "network" && !approved) {
     return strictAsk(`the network tool ${tool}`, undefined, `tool:${tool}`);
   }
@@ -1737,17 +1873,22 @@ export function evaluateModelled({ tool, model, obj, base, roots, strict, approv
 const GUARD_STATE_ROOTS = [".config/pi-guard", ".cache/pi-guard", ".local/share/pi-guard", ".local/state/pi-guard"];
 
 function normalizeConfiguredPaths(paths, deny) {
-  if (!Array.isArray(paths)) return [];
+  if (!Array.isArray(paths) || paths.length === 0) return [];
   const home = normalizeLexical(SITE.agentHome);
+  const homes = homeRoots();
   const out = [];
   for (const raw of paths) {
-    if (typeof raw !== "string" || !raw.startsWith("/") || raw === "/" || /[\x00-\x1f\x7f]/.test(raw)) continue;
-    const p = normalizeLexical(raw);
-    if (p === "/" || p === home || home.startsWith(`${p}/`)) continue;
-    if (!deny && GUARD_STATE_ROOTS.some((rel) => {
-      const root = normalizeLexical(`${home}/${rel}`);
-      return p === root || p.startsWith(`${root}/`) || root.startsWith(`${p}/`);
-    })) continue;
+    // `guard-env.cleanPath` refuses `/`, control bytes, a home or an ancestor
+    // of one both as written and where symlinks lead (the launcher's own
+    // validator, reused).
+    const p = cleanPath(raw, homes);
+    if (p === undefined) continue;
+    if (!deny) {
+      const stateRoots = GUARD_STATE_ROOTS.map((rel) => normalizeLexical(`${home}/${rel}`));
+      const reachesState = (variant) =>
+        stateRoots.some((root) => variant === root || variant.startsWith(`${root}/`) || root.startsWith(`${variant}/`));
+      if ([p, realOrLexical(p)].some(reachesState)) continue;
+    }
     out.push(p);
   }
   return out;
@@ -1890,13 +2031,23 @@ function evaluateToolCallRaw({
 
   // Writable roots: the session working directory plus the scratch dir. Never
   // treat "/" as a writable root (a session whose directory is "/" must not
-  // become a global write allow), and never resolve a relative path against the
-  // scratch dir: Pi resolves it against the session's own directory, so with no
-  // usable one (`/`, missing) the call is refused instead.
+  // become a global write allow), but still resolve and judge paths against
+  // it: relative reads and relative writes in `/` are judged, and `/` only
+  // remains excluded from the write roots.
   const projectDir =
     typeof cwd === "string" && cwd.startsWith("/") ? normalizeLexical(cwd) : undefined;
-  const base = projectDir === "/" ? undefined : projectDir;
-  const roots = [base, ...EXTRA_WRITE_ROOTS].filter((r) => typeof r === "string");
+  const base = projectDir;
+  const writeBase = projectDir === "/" ? undefined : projectDir;
+  const roots = [
+    ...new Set(
+      [writeBase, ...EXTRA_WRITE_ROOTS]
+        .filter((r) => typeof r === "string")
+        .flatMap((r) => {
+          const variants = homeAliasVariants(r);
+          return variants.length > 0 ? variants : [r];
+        }),
+    ),
+  ];
 
   // A declared command tool: its `command` field is judged as a shell command,
   // with an optional working-directory field when it is inside the project or
@@ -1909,9 +2060,13 @@ function evaluateToolCallRaw({
     declaredCommand = true;
     if (declaredTool.cwdField) {
       const raw = obj[declaredTool.cwdField];
-      if (typeof raw === "string" && raw.trim() !== "" && !/[\x00-\x1f\x7f]/.test(raw)) {
+      if (raw !== undefined && raw !== null && (typeof raw !== "string" || /[\x00-\x1f\x7f]/.test(raw))) {
+        // Present but malformed (a non-string, or a control byte): refused like
+        // a working directory outside the project, never silently ignored.
+        cwdProblem = typeof raw === "string" ? JSON.stringify(raw) : String(raw);
+      } else if (typeof raw === "string" && raw.trim() !== "") {
         const candidate = normalizeLexical(raw.startsWith("/") ? raw : base ? `${base}/${raw}` : raw);
-        const allowed = [base, ...EXTRA_WRITE_ROOTS].filter((root) => typeof root === "string" && root !== "/");
+        const allowed = [writeBase, ...EXTRA_WRITE_ROOTS].filter((root) => typeof root === "string" && root !== "/");
         const resolved = resolveWriteTarget(candidate);
         const resolvedRoots = allowed.map((root) => resolveWriteTarget(root) ?? root);
         if (
@@ -1936,7 +2091,7 @@ function evaluateToolCallRaw({
     if (approval.block) return traced("allowed_tools scope", approval.block);
     return traced(
       "modelled tool",
-      evaluateModelled({ tool, model, obj, base, roots, strict, approved: approval.approved, exists, secretDenyPaths: denyPaths }),
+      evaluateModelled({ tool, model, obj, base, roots, strict, approved: approval.approved, exists, secretDenyPaths: denyPaths, disabledRules: disabled }),
       { detail: { kind: model.kind } },
     );
   }
@@ -2110,7 +2265,7 @@ function evaluateToolCallRaw({
       if (value === "" || data || payload) continue;
       const form = compactBlanks(value);
       const remote = !exec && !/\s/.test(form.trim()) && OTHER_URL.test(form.trim());
-      const hit = exec ? scanShellBackstops(form, shellOpts) : remote ? scanUrl(form.trim()) : scanTargets(form, key);
+      const hit = exec ? scanShellBackstops(form, shellOpts) : remote ? scanUrl(form.trim()) : scanTargets(form, key, base);
       if (hit) {
         matched = true;
         const result = hit.evidence ? hit : { ...hit, evidence: { segment: form } };
@@ -2143,8 +2298,13 @@ function evaluateToolCallRaw({
   // The edit tool reads the file it changes (its old text must match, and
   // its result shows the lines around the change): a secret it may not read
   // it may not edit either (Claude Code's Read rules cover its Edit tool).
-  if (tool === "edit" && typeof obj === "object" && obj !== null && typeof obj.path === "string") {
-    const hit = traced("read targets", scanReadTargets([obj.path], tool, base, denyPaths));
+  if (tool === "edit" && typeof obj === "object" && obj !== null) {
+    // Every path field the write tools use (path, file_path, filePath,
+    // file, paths), not only `path`: an alias the write scan reads is a
+    // target the edit tool can write too.
+    const editPaths = PATH_KEYS.flatMap((key) => collectStrings(obj[key]));
+    if (editPaths.length === 0 && typeof obj.path === "string") editPaths.push(obj.path);
+    const hit = traced("read targets", scanReadTargets(editPaths, tool, base, denyPaths));
     if (hit) return hit;
   }
 
@@ -2166,7 +2326,13 @@ function evaluateToolCallRaw({
 
   // The local paths a tool that is no file tool of Pi names.
   if (!known) {
-    const pathVerdict = scanToolPaths(tool, localPaths(obj), base, roots, exists, strict, true, denyPaths);
+    const local = localPathsBounded(obj);
+    const pathVerdict = local.truncated
+      ? blocked(
+          `Blocked by pi-dockerized security policy: tool "${tool}" input is nested too deeply or too large to check its paths; split it`,
+          "backstop/too-many-paths",
+        )
+      : scanToolPaths(tool, local.paths, base, roots, exists, strict, true, denyPaths);
     traced("tool path rules", pathVerdict);
     const refusal = raise(pathVerdict);
     if (refusal) return refusal;
@@ -2217,7 +2383,7 @@ function evaluateToolCallRaw({
   // checks above and the user.
   if (strict) {
     const dynamic = shellOpts.dynamic.find((entry) =>
-      /^(?:awk-system|awk-pipe|awk-getline|interpreter-exec|xargs-shell|parallel-shell)$/.test(entry.kind),
+      /^(?:awk-system|awk-pipe|awk-getline|awk-write|interpreter-exec|xargs-shell|parallel-shell)$/.test(entry.kind),
     );
     if (dynamic) {
       return traced(
@@ -2246,7 +2412,7 @@ function evaluateToolCallRaw({
   // sessions load from the project; under strict, uploads of local data.
   let shellQuestionHit = false;
   for (const text of commands) {
-    for (const found of shellQuestions(text, { uploads: strict })) {
+    for (const found of shellQuestions(text, { uploads: strict, projectRoot: base })) {
       shellQuestionHit = true;
       if (found.rule && disabled.has(found.rule)) continue;
       const refusal = raise(traced("questions", question(found, strict)));
@@ -2257,7 +2423,10 @@ function evaluateToolCallRaw({
   if (WRITE_TOOLS.has(tool)) {
     let writeQuestionHit = false;
     for (const path of strings) {
-      const found = typeof path === "string" ? writeQuestion(piToolPath(path, base)) : undefined;
+      const found =
+        typeof path === "string"
+          ? writeQuestion(canonicalHomeAlias(piToolPath(path, base)), canonicalHomeAlias(base))
+          : undefined;
       if (!found) continue;
       writeQuestionHit = true;
       const refusal = raise(traced("project write questions", question(found, strict)));
@@ -2265,13 +2434,17 @@ function evaluateToolCallRaw({
     }
     if (!writeQuestionHit) traced("project write questions", undefined);
   }
-  if (cwdProblem && !ask) {
-    ask = {
-      ask: true,
-      rule: "ask/tool-path-outside",
-      intent: intentForRule("ask/tool-path-outside"),
-      reason: `the tool ${tool} is given a working directory outside the project (${cwdProblem})`,
-    };
+  if (cwdProblem) {
+    // Through `raise` like every other question: a rule.off question is not
+    // asked, and the first question raised still wins.
+    raise(
+      traced("tool cwd", {
+        ask: true,
+        rule: "ask/tool-path-outside",
+        intent: intentForRule("ask/tool-path-outside"),
+        reason: `the tool ${tool} is given a working directory outside the project (${cwdProblem})`,
+      }),
+    );
   }
   if (ask) return ask;
 
@@ -2284,7 +2457,11 @@ function evaluateToolCallRaw({
     if (WRITE_TOOLS.has(tool)) {
       // The scratch directory is the session's own: no question.
       const inProject = strings.some(
-        (path) => typeof path === "string" && base !== undefined && withinRoots(piToolPath(path, base), [base]),
+        (path) =>
+          typeof path === "string" &&
+          base !== undefined &&
+          base !== "/" &&
+          withinAliasedRoots(piToolPath(path, base), [base]),
       );
       if (inProject || review) {
         return traced("strict policy", strictAsk("every write to the project", review, `tool:${tool}`));

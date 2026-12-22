@@ -362,17 +362,6 @@
       "tests": ["tests/security-guard.test.mjs"]
     },
     {
-      "ref": "GAP-6",
-      "risk": "R-7",
-      "call": "cd /proc/self && cat environ",
-      "why": "Same, through a path split over two commands",
-      "bounds": [
-        { "file": "extensions/pi-security-guard/backstops.mjs", "symbol": "credentialPrint" },
-        { "file": "bin/pi-guarded", "symbol": "launch_env" }
-      ],
-      "tests": ["tests/security-guard.test.mjs"]
-    },
-    {
       "ref": "GAP-7",
       "risk": "R-1",
       "call": "a=.e; read -r b < part.txt; cat $a$b",

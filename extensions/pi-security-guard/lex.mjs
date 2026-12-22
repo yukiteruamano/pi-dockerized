@@ -10,6 +10,71 @@ const SPACE = /[ \t\r]/;
 const OPERATOR = /[;&|\n()]/;
 const REDIRECT = /[<>]/;
 
+// End of an arithmetic expansion/command (`$(( ... ))` or `(( ... ))`),
+// starting at its first `(`. `<<` inside arithmetic is a shift, not a heredoc.
+export function arithmeticEnd(command, start) {
+  let depth = 0;
+  let quote = "";
+  for (let i = start; i < command.length; i++) {
+    const c = command[i];
+    if (quote) {
+      if (c === quote) quote = "";
+      else if (quote === '"' && c === "\\" && i + 1 < command.length) i++;
+      continue;
+    }
+    if (c === "'" || c === '"' || c === "`") {
+      quote = c;
+      continue;
+    }
+    if (c === "\\" && i + 1 < command.length) {
+      i++;
+      continue;
+    }
+    if (c === "(") depth++;
+    else if (c === ")") {
+      depth--;
+      if (depth <= 0) return i + 1;
+    }
+  }
+  return command.length;
+}
+
+const SIMPLE_ESCAPES = {
+  n: "\n",
+  t: "\t",
+  r: "\r",
+  a: "\x07",
+  b: "\b",
+  f: "\f",
+  v: "\v",
+  e: "\x1b",
+  E: "\x1b",
+  "\\": "\\",
+  "'": "'",
+  '"': '"',
+};
+
+// Decode the body of one `$'...'` string (bash ANSI-C quoting). Shell.mjs
+// imports it too, so a quoted form and a here-document delimiter decode the
+// same way.
+export function decodeAnsiCBody(body) {
+  return body.replace(
+    /\\(?:x([0-9a-fA-F]{1,2})|u([0-9a-fA-F]{1,4})|U([0-9a-fA-F]{1,8})|c(.)|([0-7]{1,3})|(.))/gs,
+    (_, hex, uni, wide, ctl, oct, ch) => {
+      if (hex !== undefined) return String.fromCharCode(parseInt(hex, 16));
+      if (uni !== undefined) return String.fromCharCode(parseInt(uni, 16));
+      if (wide !== undefined) {
+        const cp = parseInt(wide, 16);
+        return cp <= 0x10ffff ? String.fromCodePoint(cp) : "";
+      }
+      // `\cx`: the control character (`\c@` NUL ... `\c_` 0x1f), as bash.
+      if (ctl !== undefined) return String.fromCharCode(ctl.charCodeAt(0) & 0x1f);
+      if (oct !== undefined) return String.fromCharCode(parseInt(oct, 8) & 0xff);
+      return SIMPLE_ESCAPES[ch] ?? "\\" + ch;
+    },
+  );
+}
+
 /**
  * Split a command line into simple command word lists.
  * @param {string} command
@@ -42,7 +107,10 @@ export function lexCommand(command) {
     if (redirect) {
       if (quote) {
         if (c === quote) quote = "";
-        else if (quote === '"' && c === "\\" && i + 1 < command.length) i++;
+        else if (quote === '"' && c === "\\" && i + 1 < command.length) {
+          const next = command[i + 1];
+          if (next === "\n" || next === "$" || next === "`" || next === '"' || next === "\\") i++;
+        }
         continue;
       }
       if (!redirectStarted) {
@@ -77,10 +145,35 @@ export function lexCommand(command) {
         continue;
       }
       if (quote === '"' && c === "\\" && i + 1 < command.length) {
-        value += command[++i];
+        const next = command[i + 1];
+        // POSIX double quotes: `\` escapes only $ ` " \ and newline.
+        if (next === "\n") {
+          i++;
+          continue;
+        }
+        if (next === "$" || next === "`" || next === '"' || next === "\\") {
+          value += next;
+          i++;
+          continue;
+        }
+        value += "\\";
         continue;
       }
       value += c;
+      continue;
+    }
+    if (c === "$" && command[i + 1] === "(" && command[i + 2] === "(") {
+      const end = arithmeticEnd(command, i + 1);
+      started = true;
+      value += command.slice(i, end);
+      i = end - 1;
+      continue;
+    }
+    if (c === "(" && command[i + 1] === "(" && !started) {
+      const end = arithmeticEnd(command, i);
+      started = true;
+      value += command.slice(i, end);
+      i = end - 1;
       continue;
     }
     if (c === "\\" && i + 1 < command.length) {
@@ -130,6 +223,20 @@ export function lexCommand(command) {
           }
           delimiter += ch;
           j++;
+          continue;
+        }
+        if (ch === "$" && command[j + 1] === "'") {
+          // `<<$'\047EOF'`: an ANSI-C quoted delimiter decodes to its word (and
+          // quotes never re-read), so both parsers end the body at the same line.
+          let k = j + 2;
+          while (k < command.length) {
+            if (command[k] === "\\" && k + 1 < command.length) k += 2;
+            else if (command[k] === "'") break;
+            else k++;
+          }
+          if (k >= command.length) break;
+          delimiter += decodeAnsiCBody(command.slice(j + 2, k)).split("\0")[0];
+          j = k + 1;
           continue;
         }
         if (ch === "'" || ch === '"') {

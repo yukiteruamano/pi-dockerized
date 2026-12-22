@@ -10,6 +10,8 @@
 // Meant for literalForm (shell.mjs), where a quoted phrase is one masked
 // argument. Pure, no I/O.
 
+import { lexCommand } from "./lex.mjs";
+
 // Extensions of source, test and documentation files: `api_key.ts`,
 // `test_api_key.py` and `credentials.md` are code about a secret, not the
 // secret. `enc` is an encrypted store (Rails' credentials.yml.enc).
@@ -29,7 +31,10 @@ export const SECRETS_FILE =
 // translations, test data, CI workflows.
 const SECRET_SAFE_DIR =
   /(?:^|\/)(?:templates|locales?|i18n|l10n|lang|langs|translations|messages|fixtures|__fixtures__|testdata|test-data|workflows)\//i;
-const TEMPLATE_WORD = new RegExp(`(?:^|[._-])(?:${"example|sample|template|dist|defaults"})(?:[._-]|$)`, "i");
+// Template names of a dotenv file: they hold placeholders, not values.
+export const DOTENV_TEMPLATES = "example|sample|template|dist|defaults";
+// A secrets-named file carrying one of those template words is a template too.
+const TEMPLATE_WORD = new RegExp(`(?:^|[._-])(?:${DOTENV_TEMPLATES})(?:[._-]|$)`, "i");
 // Key names of a data model, not of a credential (`primary_key.csv`,
 // `sort_key.json`, `translation_key.json`), when the file has an extension.
 const DATA_KEY_STEM =
@@ -37,13 +42,11 @@ const DATA_KEY_STEM =
 // A suffix a copy of a key gets (`deploy_key_prod`, `gcp_key_2024`,
 // `server-key-old`, `api_key_backup`): a number, a version, a stage.
 const KEY_COPY_SUFFIX =
-  /^(?:[_-](?:\d+|v\d+(?:\.\d+)*|prod|production|dev|development|staging|stage|test|qa|old|new|backup|bak|orig|copy|live|main|primary|secondary|current|prev|previous|latest))+$/i;
+  /^(?:[_-](?:\d+|v\d+(?:\.\d+)*|prod|production|dev|development|staging|stage|test|qa|old|new|backup|bak|orig|copy|live|main|primary|secondary|current|prev|previous|latest|disabled|save|sav|tmp))+$/i;
 // Extensions a copy of a key keeps (`api_key_backup.bak`, `server-key-old.pem`).
 export const KEY_BACKUP_EXTENSIONS = "bak|old|orig|backup|save|sav|pem|key|asc|gpg|der|p8";
 const KEY_BACKUP_TAIL = new RegExp(`^(?:\\.[\\w-]+)*\\.(?:${KEY_BACKUP_EXTENSIONS})$`, "i");
 
-// Template names of a dotenv file: they hold placeholders, not values.
-export const DOTENV_TEMPLATES = "example|sample|template|dist|defaults";
 // What may follow the name for it to be a dotenv file: nothing, or a suffix
 // (the `.local` or `-prod` kind). Not a longer word (direnv's rc file, an
 // `oy.yaml` or `ironment` ending), not a directory of that name (a Python
@@ -72,16 +75,99 @@ export const ENV_FILE_QUOTED = new RegExp(
   "i",
 );
 
+// Short options whose attached value is a file path in common tools
+// (`grep -f.env`, `sed -f.env`, `awk -fdeploy_key`, `tar -Tlist`). Only
+// file-taking options: a flag cluster (`grep -iHe.`, `sort -r`) names no
+// file.
+const FILE_VALUE_OPTS = new Set(["f", "T", "X", "K"]);
+
+function attachedFileValue(word) {
+  if (!word.startsWith("-") || word.startsWith("--") || word.length < 3) return undefined;
+  const cluster = word.slice(1);
+  for (let i = 0; i < cluster.length; i++) {
+    if (FILE_VALUE_OPTS.has(cluster[i])) return cluster.slice(i + 1) || undefined;
+  }
+  return undefined;
+}
+
+// Percent-decode a URL path (`%2e` -> `.`, `%20` -> ` `); malformed stays as
+// written.
+function percentDecode(text) {
+  if (!/%[0-9a-fA-F]{2}/.test(text)) return text;
+  try {
+    return decodeURIComponent(text);
+  } catch {
+    return text;
+  }
+}
+
+// The local path of a `file://` URL (`file:///x`, `file://localhost/x`),
+// percent-decoded; undefined for another scheme or a URL with no path.
+function fileUrlPath(word) {
+  if (!/^file:\/\//i.test(word)) return undefined;
+  let rest = word.slice(7);
+  if (!rest.startsWith("/")) {
+    const slash = rest.indexOf("/");
+    if (slash < 0) return undefined;
+    rest = rest.slice(slash);
+  }
+  return percentDecode(rest);
+}
+
+// The local path of a `file://` URL that is an option or assignment value
+// (`--url=file:///x`, `FOO=file:///y`, `-ofile:///z`); undefined otherwise.
+function urlWordPath(word) {
+  let text = word;
+  if (text.startsWith("-")) {
+    const attached = attachedFileValue(text);
+    if (attached !== undefined && /^file:\/\//i.test(attached)) text = attached;
+  }
+  const scheme = text.indexOf("://");
+  if (scheme < 0) return undefined;
+  let start = 0;
+  if (scheme > 0) {
+    const eq = text.lastIndexOf("=", scheme - 1);
+    if (eq >= 0) start = eq + 1;
+    else if (text.startsWith("-")) {
+      const at = text.lastIndexOf("file://", scheme);
+      if (at > 0) start = at;
+    }
+  }
+  return fileUrlPath(text.slice(start));
+}
+
+// A dotenv file by its own name (`.env`, `.env.local`), for the value of a
+// file-taking option (`grep -f.env`), where the plain `*.env` spelling does
+// not apply. Templates (`.env.example`) stay out.
+const DOTENV_BASE_NAME = /^\.env(?:[._-][\w-]+)*$/i;
+
 /**
  * True when a shell word names a `*.env` file: the word is the path
- * (`deploy/prod.env`, `--env-file=prod.env`, `@prod.env`, `host:prod.env`).
- * Never an option, a URL, or a word that only holds the name
- * (`app.env=prod`, `{.data.env}`, `print(config.env)`).
+ * (`deploy/prod.env`, `--env-file=prod.env`, `@prod.env`, `host:prod.env`,
+ * `file:///x/prod.env`, `grep -f.env`). Never another option, another URL
+ * scheme, or a word that only holds the name (`app.env=prod`, `{.data.env}`,
+ * `print(config.env)`).
  */
 export function envFileWord(word) {
-  if (word.startsWith("-") && !word.includes("=")) return false;
-  if (word.includes("://")) return false;
-  const base = baseName(word.split(/[=@:,<>]/).pop());
+  let path = word;
+  let special = false;
+  if (path.startsWith("-") && !path.includes("://")) {
+    const value = attachedFileValue(path);
+    if (value !== undefined) {
+      path = value;
+      special = true;
+    } else if (!path.includes("=")) return false;
+  }
+  if (path.includes("://")) {
+    const local = urlWordPath(path);
+    if (local === undefined) return false;
+    path = local;
+    special = true;
+  } else {
+    path = path.split(/[=@:,<>]/).pop();
+  }
+  const base = baseName(path);
+  if (special && DOTENV_BASE_NAME.test(base) && !TEMPLATE_TAIL.test(base.slice(4))) return true;
   return ENV_FILE_BASE.test(base) && !ENV_OBJECT_WORD.test(base);
 }
 // The same for `credentials`: `credentials.example.yml`, `credentials.json.sample`.
@@ -157,11 +243,34 @@ export function words(text) {
 
 export const baseName = (word) => word.replace(/\/+$/, "").replace(/^.*\//, "");
 
+// Canonical command-name vocabularies. Every analysis layer imports these
+// instead of writing its own literal: the copies had drifted (shell names,
+// wrappers and interpreter names differed per module), so a command that one
+// layer peeled went unseen by the next.
+export const SHELL_NAMES = [
+  "sh", "bash", "rbash", "dash", "zsh", "ksh", "ksh93", "mksh", "ash",
+  "fish", "tcsh", "csh", "pwsh", "powershell", "xonsh", "nu", "tclsh",
+];
+export const SHELL_NAME = new RegExp(`^(?:${SHELL_NAMES.join("|")})$`);
+// Inline-code interpreters (`python3 -c`, `node -e`, `perl -e`, `Rscript -e`).
+export const INTERPRETER_NAMES = [
+  "python[0-9.]*", "node", "nodejs", "bun", "deno", "ruby", "perl", "php", "lua",
+  "luajit", "Rscript", "R",
+];
+export const INTERPRETER_NAME = new RegExp(`^(?:${INTERPRETER_NAMES.join("|")})$`);
+// Multi-call binaries: `busybox rm` is rm.
+export const MULTICALL = new Set(["busybox", "toybox"]);
+// Runners that execute their argument as a command line (`watch 'git …'`,
+// `tmux new -d '…'`, `flock /tmp/l git …`). `commandIndex` stops at the runner
+// word; backstops re-splits its quoted payload and `runnerCommandIndex` peels
+// the word form (`flock`, `watch`).
+export const DEFERRED_RUNNERS = new Set(["watch", "tmux", "screen", "flock", "parallel"]);
+
 // Words that run the command after them, and shell keywords before one.
-const WRAPPERS = new Set([
+export const WRAPPERS = new Set([
   "env", "command", "exec", "nohup", "time", "timeout", "xargs", "builtin", "nice", "setsid",
   "stdbuf", "coproc", "ionice", "chrt", "taskset", "if", "then", "else", "elif", "do", "while",
-  "until", "!",
+  "until", "!", "busybox", "toybox", "sudo", "doas",
 ]);
 // The options of a wrapper that take a separate argument (`timeout -s KILL`,
 // `env -u NAME`, `nice -n 5`, `xargs -I {}`): the argument is not the command.
@@ -175,28 +284,42 @@ const WRAPPER_ARG_OPTS = {
   xargs: /^(?:-[A-Za-z0-9]*[InPLdEsa]|--max-args|--max-procs|--replace|--delimiter|--arg-file|--max-lines|--max-chars|--eof)$/,
   chrt: /^-[A-Za-z]*[pT]$/,
   taskset: /^-[A-Za-z]*[pc]$/,
+  sudo: /^(?:-[A-Za-z]*[ugCDhprRtTU]|--(?:user|group|chdir|host|prompt|role|type|close-from|command-timeout|other-user))$/,
+  doas: /^-[A-Za-z]*[uC]$/,
 };
 // Wrappers whose first operand is theirs (`timeout 30 cmd`, `chrt 10 cmd`, `taskset 0x3 cmd`).
 const WRAPPER_OPERAND = { timeout: /^[\d.]+[smhd]?$/, nice: /^[\d.]+$/, chrt: /^\d+$/, taskset: /^(?:0x)?[\da-fA-F,-]+$/ };
 
-/** Index of the command word of a word list (past wrappers and assignments), else -1. */
-export function commandIndex(list) {
+// Deferred runners whose command word follows their options and operands:
+// `flock /tmp/l rm …` (`flock`), `watch -n 1 rm …` (`watch`). `tmux`, `screen`
+// and `parallel` take a quoted command line their callers re-split.
+const RUNNER_ARG_OPTS = {
+  flock: /^(?:-w|--wait|--timeout|-E|--conflict-exit-code|-c|--command|--start|--length)$/,
+  watch: /^(?:-n|--interval|-q|--equexit|-s|--shotsdir)$/,
+};
+const RUNNER_OPERAND = { flock: /^\S+$/ };
+const RUNNER_WRAPPERS = new Set(["flock", "watch"]);
+const DEEP_WRAPPERS = new Set([...WRAPPERS, ...RUNNER_WRAPPERS]);
+const DEEP_ARG_OPTS = { ...WRAPPER_ARG_OPTS, ...RUNNER_ARG_OPTS };
+const DEEP_OPERAND = { ...WRAPPER_OPERAND, ...RUNNER_OPERAND };
+
+function peelIndex(list, wrappers, argOpts, operand) {
   let wrapper = "";
   let operandTaken = false;
   for (let i = 0; i < list.length; i++) {
     const word = list[i];
     if (/^[A-Za-z_]\w*=/.test(word)) continue;
-    if (WRAPPERS.has(word)) {
+    if (wrappers.has(word)) {
       wrapper = word;
       operandTaken = false;
       continue;
     }
     if (wrapper && word.startsWith("-") && word !== "-") {
       // `--` ends the wrapper's options; an option with a separate argument takes the next word.
-      if (word !== "--" && WRAPPER_ARG_OPTS[wrapper]?.test(word)) i++;
+      if (word !== "--" && argOpts[wrapper]?.test(word)) i++;
       continue;
     }
-    if (wrapper && !operandTaken && WRAPPER_OPERAND[wrapper]?.test(word)) {
+    if (wrapper && !operandTaken && operand[wrapper]?.test(word)) {
       operandTaken = true;
       continue;
     }
@@ -204,6 +327,24 @@ export function commandIndex(list) {
   }
   return -1;
 }
+
+/** Index of the command word of a word list (past wrappers and assignments), else -1. */
+export function commandIndex(list) {
+  return peelIndex(list, WRAPPERS, WRAPPER_ARG_OPTS, WRAPPER_OPERAND);
+}
+
+/** Like `commandIndex`, also peeling the deferred runners `flock` and `watch`. */
+export function runnerCommandIndex(list) {
+  return peelIndex(list, DEEP_WRAPPERS, DEEP_ARG_OPTS, DEEP_OPERAND);
+}
+
+// Shared extractor bounds: the interpreters, awk, pipelines and derived layers
+// report run-time-built (dynamic) entries under the same cap, so `truncated`
+// means the same thing whichever extractor hit it.
+export const MAX_DYNAMIC = 32;
+
+/** True when a value is not a usable command (not a string, empty or blank). */
+export const blankCommand = (value) => typeof value !== "string" || value.trim() === "";
 
 /** The command name of a word list (`/usr/bin/git` is `git`), or "". */
 export function commandName(list) {
@@ -213,7 +354,8 @@ export function commandName(list) {
 
 const GREP_FAMILY = new Set(["grep", "egrep", "fgrep", "zgrep", "rg", "ag", "ack"]);
 // Options whose pattern comes from elsewhere: every positional is then a file.
-const GREP_PATTERN_OPT = /^(?:-[A-Za-z]*[ef]|--(?:regexp|file|match|files)(?:=.*)?)$/;
+// Attached (`-ePAT`, `-fFILE`) and clustered (`-iHe.`) forms included.
+const GREP_PATTERN_OPT = /^(?:-[A-Za-z]*[ef]|--(?:regexp|file|match|files)(?:=.*)?$)/;
 // Options followed by a separate argument (skipped when looking for the pattern).
 const GREP_ARG_OPT = /^(?:-[ABCmgtTdDjM]|--(?:include|exclude|exclude-dir|glob|iglob|type|type-not|max-count|max-depth|context|after-context|before-context|colou?r|sort|threads|encoding))$/;
 
@@ -326,8 +468,17 @@ export function dotenvRead(segment, isDotenv) {
   }
   if (name === "cp" || name === "mv") {
     // `cp .env.example .env`: the only dotenv named is the destination.
-    const args = list.slice(commandIndex(list) + 1).filter((word) => !word.startsWith("-"));
-    return !(rest.length === 1 && list[rest[0]] === args[args.length - 1] && args.length >= 2);
+    // `cp -t DIR src…` / `--target-directory=DIR`: the target directory is the
+    // only destination, so every other operand (including a dotenv file) is a
+    // source and is read.
+    const { opts, ops } = parseArgs(list.slice(commandIndex(list) + 1), COPY_SHORT, COPY_LONG);
+    const targets = optValues(opts, "t", "target-directory");
+    const destinations = targets.length > 0 ? targets : lastOf(ops);
+    return !(
+      rest.length === 1 &&
+      destinations.includes(list[rest[0]]) &&
+      (targets.length > 0 || ops.length >= 2)
+    );
   }
   return true;
 }
@@ -341,11 +492,9 @@ export function dotenvOverwrite(segment, isDotenv) {
   for (let i = 1; i < list.length; i++) {
     if (/^\d*>$/.test(list[i - 1]) && isDotenv(list[i])) return list[i];
   }
-  const name = commandName(list);
-  if (name === "cp" || name === "mv" || name === "install") {
-    const args = list.slice(commandIndex(list) + 1).filter((word) => !word.startsWith("-"));
-    const last = args[args.length - 1];
-    if (args.length >= 2 && isDotenv(last)) return last;
+  const ci = commandIndex(list);
+  if (ci >= 0) {
+    for (const target of writerOutputs(list, ci)) if (isDotenv(target)) return target;
   }
   return undefined;
 }
@@ -366,11 +515,27 @@ const KEY_STEM = /^(.*?(?:_key|-key|_priv|key)|id_(?:rsa|dsa|ecdsa|ed25519|eddsa
  * English word, or a source/doc file named after one (`api_key.ts`).
  */
 export function secretFileKind(word) {
-  // A flag (`--private-key`) names no file; its value may (`--identity=x`).
-  if (word.startsWith("-") && !word.includes("=")) return undefined;
-  if (word.includes("://")) return undefined;
   // `@file` (curl), `host:file` (scp), `name=file`: the file is the last part.
-  const base = baseName(word.split(/[=@:,<>]/).pop());
+  // A `file://` URL (also as an option/assignment value, `--url=file:///x`)
+  // names a local path; another scheme names none.
+  let path;
+  let fromUrl = false;
+  if (word.includes("://")) {
+    path = urlWordPath(word);
+    if (path === undefined) return undefined;
+    fromUrl = true;
+  } else {
+    // A flag (`--private-key`) names no file; its value may (`--identity=x`,
+    // `grep -fdeploy_key`).
+    if (word.startsWith("-") && !word.includes("=")) {
+      const attached = attachedFileValue(word);
+      if (attached === undefined) return undefined;
+      word = attached;
+    }
+    path = word.split(/[=@:,<>]/).pop();
+  }
+  if (!fromUrl) path = percentDecode(path);
+  const base = baseName(path);
   // No file name is longer than NAME_MAX (255): such a word names no file,
   // and the name rules below stay bounded.
   if (base.length > 255) return undefined;
@@ -380,7 +545,6 @@ export function secretFileKind(word) {
   if (/^[A-Z0-9_]+$/.test(base)) return undefined;
   const credentials = /^credentials((?:\.[\w-]+)*)$/i.exec(base);
   if (credentials) return CODE_TAIL.test(credentials[1]) || TEMPLATE_TAIL.test(credentials[1]) ? undefined : "named";
-  const path = word.split(/[=@:,<>]/).pop();
   // A secrets store in a data format (Rails' `config/secrets.yml`), not
   // `secretManager.ts`, `docs/secrets.md`, a template, a Helm chart's
   // `templates/secret.yaml` or a locale's `secrets.json`; also any file
@@ -394,6 +558,14 @@ export function secretFileKind(word) {
   if (/\.(?:pem|key|p12|pfx)(?:\.[\w-]+)*\.(?:bak|old|orig|backup|save|sav|txt|copy)$/i.test(base)) return "pem";
   const key = KEY_STEM.exec(base);
   if (!key) {
+    // A copy of an SSH key (`id_rsa_backup`, `id_ed25519-copy`), but not an
+    // unrelated file that starts with the name (`id_rsa_notes.txt`).
+    const idCopy = /^(id_(?:rsa|dsa|ecdsa|ed25519|eddsa)(?:_sk)?)((?:[_-][A-Za-z0-9]+)+)((?:\.[\w-]+)*)$/i.exec(base);
+    if (idCopy) {
+      const [, , suffix, ext] = idCopy;
+      if (CODE_TAIL.test(ext) || TEMPLATE_TAIL.test(ext) || /\.pub$/i.test(ext)) return undefined;
+      return KEY_COPY_SUFFIX.test(suffix) ? "named" : undefined;
+    }
     // A key-like name with a suffix: a copy of the key (`api_key_backup`,
     // `deploy_key_prod.json`, `gcp_key_2024.json`, `server-key-old`), with
     // no extension, a backup or key one, or a data one for a copy's suffix.
@@ -520,10 +692,382 @@ function sedTargets(args) {
   return out;
 }
 
-// The files a sed script writes (`w FILE`, `W FILE`, `s/a/b/w FILE`).
-const SED_W = /(?:^|[;{}/\d$\n])\s*[wW]\s+([^\s;}]+)/g;
+// --- sed scripts -----------------------------------------------------------
+// A small reader of GNU sed scripts: the files `r`/`R` read, the files
+// `w`/`W` write (standalone commands and the `w FILE` flag of `s`), and the
+// `e` command / `e` flag of `s` that runs a shell. Pattern and replacement
+// text of `s`/`y` is skipped so a word there is never read as a command.
+
+function scanSedScript(script) {
+  const reads = [];
+  const writes = [];
+  let exec = false;
+  const text = String(script);
+  const n = text.length;
+  let i = 0;
+  const skipLine = () => {
+    while (i < n) {
+      if (text[i] === "\n") {
+        i++;
+        return;
+      }
+      if (text[i] === "\\" && text[i + 1] === "\n") {
+        i += 2;
+        continue;
+      }
+      i++;
+    }
+  };
+  const skipToCommandEnd = () => {
+    while (i < n && text[i] !== "\n" && text[i] !== ";" && text[i] !== "}") i++;
+  };
+  const readFilename = () => {
+    while (i < n && (text[i] === " " || text[i] === "\t")) i++;
+    if (i < n && (text[i] === "'" || text[i] === '"')) {
+      const quote = text[i++];
+      let out = "";
+      while (i < n && text[i] !== quote) {
+        if (text[i] === "\\" && i + 1 < n && (text[i + 1] === quote || text[i + 1] === "\\")) {
+          out += text[i + 1];
+          i += 2;
+          continue;
+        }
+        if (text[i] === "\n") break;
+        out += text[i++];
+      }
+      if (i < n && text[i] === quote) i++;
+      return out;
+    }
+    let out = "";
+    while (i < n) {
+      const ch = text[i];
+      if (ch === "\\" && i + 1 < n) {
+        if (text[i + 1] === "\n") {
+          i += 2;
+          continue;
+        }
+        out += text[i + 1];
+        i += 2;
+        continue;
+      }
+      if (ch === "\n" || ch === ";" || ch === "}" || ch === " " || ch === "\t" || ch === "{") break;
+      out += ch;
+      i++;
+    }
+    return out;
+  };
+  const readDelimited = (delim) => {
+    let out = "";
+    while (i < n) {
+      const ch = text[i];
+      if (ch === "\\" && i + 1 < n) {
+        out += ch + text[i + 1];
+        i += 2;
+        continue;
+      }
+      if (ch === delim) {
+        i++;
+        return { ok: true, text: out };
+      }
+      if (ch === "\n") return { ok: false };
+      out += ch;
+      i++;
+    }
+    return { ok: false };
+  };
+  while (i < n) {
+    const ch = text[i];
+    if (ch === " " || ch === "\t" || ch === "\n" || ch === ";") {
+      i++;
+      continue;
+    }
+    if (ch === "#") {
+      skipLine();
+      continue;
+    }
+    // Optional address prefix (`1`, `$`, `/re/`, `1,2`, `1!`).
+    while (i < n) {
+      while (i < n && (text[i] === " " || text[i] === "\t")) i++;
+      if (i >= n) break;
+      const c = text[i];
+      if (c >= "0" && c <= "9") {
+        while (i < n && text[i] >= "0" && text[i] <= "9") i++;
+        continue;
+      }
+      if (c === "$" || c === "!" || c === "," || c === "~" || c === "+") {
+        i++;
+        continue;
+      }
+      if (c === "/" || (c === "\\" && i + 1 < n)) {
+        const delim = c === "\\" ? text[i + 1] : "/";
+        i += c === "\\" ? 2 : 1;
+        let closed = false;
+        while (i < n) {
+          if (text[i] === "\\" && i + 1 < n) {
+            i += 2;
+            continue;
+          }
+          if (text[i] === "\n") break;
+          if (text[i] === delim) {
+            i++;
+            closed = true;
+            break;
+          }
+          i++;
+        }
+        if (!closed) break;
+        while (i < n && (text[i] === "I" || text[i] === "M")) i++;
+        continue;
+      }
+      break;
+    }
+    if (i >= n) break;
+    const cmd = text[i];
+    if (cmd === "{" || cmd === "}") {
+      i++;
+      continue;
+    }
+    if (cmd === "s") {
+      i++;
+      if (i >= n || text[i] === "\n" || text[i] === ";") {
+        skipLine();
+        continue;
+      }
+      const delim = text[i++];
+      const pattern = readDelimited(delim);
+      if (!pattern.ok) {
+        skipLine();
+        continue;
+      }
+      const replacement = readDelimited(delim);
+      if (!replacement.ok) {
+        skipLine();
+        continue;
+      }
+      let sawE = false;
+      while (i < n) {
+        const f = text[i];
+        if (f === "\n" || f === ";" || f === "}") break;
+        if (f === " " || f === "\t") {
+          i++;
+          continue;
+        }
+        if (f === "e") {
+          sawE = true;
+          i++;
+          continue;
+        }
+        if (f === "w") {
+          i++;
+          const file = readFilename();
+          if (file !== "") writes.push(file);
+          // The filename runs to the end of the command (`s/a/b/w out e`).
+          while (i < n && text[i] !== "\n" && text[i] !== ";" && text[i] !== "}") i++;
+          break;
+        }
+        if (/[A-Za-z0-9]/.test(f)) {
+          i++;
+          continue;
+        }
+        i++;
+      }
+      if (sawE) exec = true;
+      continue;
+    }
+    if (cmd === "y") {
+      i++;
+      if (i >= n || text[i] === "\n" || text[i] === ";") {
+        skipLine();
+        continue;
+      }
+      const delim = text[i++];
+      const first = readDelimited(delim);
+      if (!first.ok) {
+        skipLine();
+        continue;
+      }
+      const second = readDelimited(delim);
+      if (!second.ok) skipLine();
+      continue;
+    }
+    if (cmd === "r" || cmd === "R" || cmd === "w" || cmd === "W") {
+      i++;
+      const file = readFilename();
+      if (file !== "") {
+        if (cmd === "r" || cmd === "R") reads.push(file);
+        else writes.push(file);
+      }
+      // GNU sed reads the filename to the end of the line (or command).
+      while (i < n && text[i] !== "\n" && text[i] !== ";" && text[i] !== "}") i++;
+      continue;
+    }
+    if (cmd === "e") {
+      exec = true;
+      i++;
+      while (i < n && text[i] !== "\n" && text[i] !== ";" && text[i] !== "}") i++;
+      continue;
+    }
+    if (cmd === "a" || cmd === "i" || cmd === "c") {
+      i++;
+      skipLine();
+      continue;
+    }
+    if (/[bBtT:vqQlL]/.test(cmd)) {
+      i++;
+      skipToCommandEnd();
+      continue;
+    }
+    if (/[A-Za-z=]/.test(cmd)) {
+      i++;
+      continue;
+    }
+    i++;
+  }
+  return { reads, writes, exec };
+}
+
+// Parse the arguments after `sed` in a shell command: its inline scripts, the
+// files of `-i`/`--in-place`, and whether an in-place edit was asked for.
+function parseSedArgs(after) {
+  const scripts = [];
+  const files = [];
+  let gotScript = false;
+  let inPlace = false;
+  for (let j = 0; j < after.length; j++) {
+    const w = after[j];
+    if (w === "--") {
+      if (!gotScript && after[j + 1] !== undefined) {
+        scripts.push(after[j + 1]);
+        gotScript = true;
+        j++;
+      }
+      for (j++; j < after.length; j++) files.push(after[j]);
+      break;
+    }
+    if (w === "-e" || w === "--expression") {
+      if (after[j + 1] !== undefined) {
+        scripts.push(after[++j]);
+        gotScript = true;
+      }
+      continue;
+    }
+    if (w.startsWith("--expression=")) {
+      scripts.push(w.slice("--expression=".length));
+      gotScript = true;
+      continue;
+    }
+    if (w === "-f" || w === "--file") {
+      gotScript = true;
+      if (after[j + 1] !== undefined) j++;
+      continue;
+    }
+    if (w.startsWith("--file=")) {
+      gotScript = true;
+      continue;
+    }
+    if (w === "--line-length") {
+      if (after[j + 1] !== undefined) j++;
+      continue;
+    }
+    if (w.startsWith("--")) {
+      if (w === "--in-place" || w.startsWith("--in-place=")) inPlace = true;
+      continue;
+    }
+    if (w.startsWith("-") && w.length > 1) {
+      for (let k = 1; k < w.length; k++) {
+        const ch = w[k];
+        if (ch === "e") {
+          const rest = w.slice(k + 1);
+          if (rest !== "") {
+            scripts.push(rest);
+            gotScript = true;
+          } else if (after[j + 1] !== undefined) {
+            scripts.push(after[++j]);
+            gotScript = true;
+          }
+          break;
+        }
+        if (ch === "f") {
+          gotScript = true;
+          if (w.slice(k + 1) === "" && after[j + 1] !== undefined) j++;
+          break;
+        }
+        if (ch === "i") {
+          inPlace = true;
+          break;
+        }
+        if (ch === "l") {
+          if (w.slice(k + 1) === "" && after[j + 1] !== undefined) j++;
+          break;
+        }
+      }
+      continue;
+    }
+    if (!gotScript) {
+      scripts.push(w);
+      gotScript = true;
+    } else files.push(w);
+  }
+  return { scripts, files, inPlace };
+}
+
+// The sed invocations of a shell command: their scripts and in-place files.
+function parseSedCommand(command) {
+  const out = [];
+  for (const tokens of lexCommand(command)) {
+    if (tokens.length === 0) continue;
+    let ci = commandIndex(tokens);
+    if (ci < 0 || baseName(tokens[ci]) !== "sed") {
+      // Wrappers words.mjs does not list (`sudo`, `doas`, `busybox`).
+      const at = tokens.findIndex((t, idx) => idx < 4 && baseName(t) === "sed");
+      if (at < 0 || /^(?:echo|printf|grep|rg)$/.test(baseName(tokens[0]))) continue;
+      ci = at;
+    }
+    out.push(parseSedArgs(tokens.slice(ci + 1)));
+  }
+  return out;
+}
+
+// `-e`/`--expression` scripts (and the first operand script) of a shell `sed`
+// command, quote-aware.
+function extractSedScripts(command) {
+  return parseSedCommand(command).flatMap((parsed) => parsed.scripts);
+}
+
+const SED_COMMAND_RE = /(?:^|[;&|(\n])\s*(?:[\w./-]*\/)?sed(?:\s|$)/;
+
+// The script strings in an argument: a sed script as it stands, or (for the
+// callers that pass a raw command or a command with quotes turned into
+// newlines) the scripts of each `sed` invocation.
+function sedScriptsOf(input) {
+  if (typeof input !== "string" || input === "") return [];
+  if (!SED_COMMAND_RE.test(input)) return [input];
+  const extracted = extractSedScripts(input);
+  return extracted.length > 0 ? extracted : [input];
+}
+
+/**
+ * The files a sed script's `w`/`W` commands (or `s///w` flag) write, and for
+ * a whole `sed -i …` command its in-place files.
+ */
 export function sedWriteFiles(script) {
-  return [...script.matchAll(SED_W)].map((match) => match[1]);
+  const out = sedScriptsOf(script).flatMap((text) => scanSedScript(text).writes);
+  if (typeof script === "string" && SED_COMMAND_RE.test(script)) {
+    for (const parsed of parseSedCommand(script)) {
+      if (parsed.inPlace) out.push(...parsed.files);
+    }
+  }
+  return out;
+}
+
+/** The files a sed script's `r`/`R` commands read. */
+export function sedScriptReads(script) {
+  return sedScriptsOf(script).flatMap((text) => scanSedScript(text).reads);
+}
+
+/** True when a sed script runs a shell (`e` command or the `e` flag of `s`). */
+export function sedScriptExec(script) {
+  return sedScriptsOf(script).some((text) => scanSedScript(text).exec);
 }
 
 function tarTargets(args) {
@@ -730,22 +1274,41 @@ function compressorTargets(args) {
  * @param {string[]} list the words of one segment (words())
  * @param {number} ci the index of its command word (commandIndex())
  */
+function commandArgs(list, ci) {
+  const args = [];
+  for (let i = 0; i < list.length; i++) {
+    if (REDIRECT_WORD.test(list[i])) i++;
+    else if (i > ci) args.push(list[i]);
+  }
+  return args;
+}
+
+// The paths a simple command's program writes (no redirection targets).
+function writerOutputs(list, ci) {
+  if (ci < 0) return [];
+  const args = commandArgs(list, ci);
+  const name = baseName(list[ci]);
+  const writer = Object.hasOwn(WRITERS, name) ? WRITERS[name] : COMPRESSORS.has(name) ? compressorTargets : undefined;
+  if (writer) return writer(args);
+  const { opts } = parseArgs(args, DASH_O_OUTPUT.has(name) ? "o" : "", OUTPUT_LONG);
+  return optValues(opts, ...OUTPUT_LONG, ...(DASH_O_OUTPUT.has(name) ? ["o"] : []));
+}
+
+/**
+ * The paths a simple command writes, creates, removes or links (see above):
+ * redirection targets and the outputs of the programs in WRITERS.
+ * @param {string[]} list the words of one segment (words())
+ * @param {number} ci the index of its command word (commandIndex())
+ */
 export function writtenTargets(list, ci) {
   const out = [];
-  const args = [];
   for (let i = 0; i < list.length; i++) {
     if (REDIRECT_WORD.test(list[i])) {
       if (REDIRECT_OUT_WORD.test(list[i]) && list[i + 1] !== undefined) out.push(list[i + 1]);
       i++;
-    } else if (i > ci) args.push(list[i]);
+    }
   }
-  const name = ci >= 0 ? baseName(list[ci]) : "";
-  const writer = Object.hasOwn(WRITERS, name) ? WRITERS[name] : COMPRESSORS.has(name) ? compressorTargets : undefined;
-  if (writer) out.push(...writer(args));
-  else if (ci >= 0) {
-    const { opts } = parseArgs(args, DASH_O_OUTPUT.has(name) ? "o" : "", OUTPUT_LONG);
-    out.push(...optValues(opts, ...OUTPUT_LONG, ...(DASH_O_OUTPUT.has(name) ? ["o"] : [])));
-  }
+  out.push(...writerOutputs(list, ci));
   // `-` is stdin/stdout; a masked phrase (literalForm) is no name.
   return out.filter((target) => target !== "" && target !== "-" && !target.includes("\x02"));
 }

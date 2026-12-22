@@ -7,7 +7,7 @@
 //                     the rotated FILE.1 is read first when it exists
 //   --since WHEN      only entries since WHEN: 30m, 12h, 7d or an ISO date
 //   --verdict V       deny | ask
-//   --answer A        approved | session | declined | no-dialog (questions)
+//   --answer A        approved | session | declined | unknown | no-dialog (questions)
 //   --mode M          strict | balanced | off
 //   --rule ID         list the entries of one rule (backstop/secret-path,
 //                     ask/git-push, pi-policy/sudo, ...)
@@ -28,7 +28,7 @@
 // Only Node.js builtins are imported; nothing is written.
 
 import { readFileSync } from "node:fs";
-import { defaultAuditFile } from "./audit.mjs";
+import { auditFile, defaultAuditFile } from "./audit.mjs";
 
 const USAGE =
   "usage: pi-guarded --audit [--log FILE] [--since 7d] [--verdict deny|ask] [--answer A] [--mode M] " +
@@ -54,7 +54,11 @@ for (let i = 0; i < argv.length; i++) {
     case "--since": opt.since = value(); break;
     case "--verdict": opt.verdict = value(); break;
     case "--answer": opt.answer = value(); break;
-    case "--mode": opt.mode = value() === "none" ? "off" : argv[i]; break;
+    case "--mode": {
+      const mode = value();
+      opt.mode = mode === "none" ? "off" : mode;
+      break;
+    }
     case "--rule": opt.rule = value(); break;
     case "--tool": opt.tool = value(); break;
     case "--project": opt.project = value().replace(/(.)\/+$/, "$1"); break;
@@ -69,6 +73,11 @@ for (let i = 0; i < argv.length; i++) {
 }
 if (!Number.isInteger(opt.top) || opt.top < 1) usage("--top needs a positive number");
 if (opt.verdict && !["deny", "ask"].includes(opt.verdict)) usage("--verdict is deny or ask");
+// The answers a question logs (audit.mjs): `unknown` is a dialog that closed
+// without an answer, `no-dialog` a session nobody could be asked in.
+const AUDIT_ANSWERS = ["approved", "session", "declined", "unknown", "no-dialog"];
+if (opt.answer && !AUDIT_ANSWERS.includes(opt.answer)) usage(`--answer is ${AUDIT_ANSWERS.join(" | ")}`);
+if (opt.mode && !["strict", "balanced", "off"].includes(opt.mode)) usage("--mode is strict, balanced or off");
 
 const sinceTime = (() => {
   if (!opt.since) return null;
@@ -80,9 +89,11 @@ const sinceTime = (() => {
 })();
 
 const defaultLog = () => {
-  if (opt.defaultLog) return opt.defaultLog;
+  // The writer's own predicate (audit.mjs): a value that is not an absolute
+  // path ("off") turns the log off, and a set value wins over --default-log.
   const named = process.env.PI_DOCKERIZED_AUDIT_FILE;
-  if (named) return named.startsWith("/") ? named : null; // not a path: the log is off
+  if (named !== undefined && named !== "") return auditFile() || null;
+  if (opt.defaultLog) return opt.defaultLog;
   const home = String(process.env.HOME ?? "").replace(/\/+$/, "");
   return home.startsWith("/") ? defaultAuditFile(home) : null;
 };
@@ -119,12 +130,15 @@ const entries = [];
 const events = [];
 let unreadable = 0;
 let found = false;
+let readError = "";
 for (const file of [`${logFile}.1`, logFile]) {
   let text;
   try {
     text = readFileSync(file, "utf8");
-  } catch {
-    continue;
+  } catch (error) {
+    if (error?.code === "ENOENT") continue;
+    readError = `cannot read ${file}: ${error?.message ?? error}`;
+    break;
   }
   found = true;
   for (const line of text.split("\n")) {
@@ -138,6 +152,10 @@ for (const file of [`${logFile}.1`, logFile]) {
       unreadable++;
     }
   }
+}
+if (readError) {
+  console.error(`pi-guarded --audit: ${readError}`);
+  process.exit(1);
 }
 if (!found) {
   console.log(`No audit log yet (${logFile}): nothing was refused or asked about.`);
@@ -158,6 +176,7 @@ const selected = entries.filter(
 );
 
 if (opt.json) {
+  if (unreadable > 0) console.error(`pi-guarded --audit: ${unreadable} unreadable line(s) skipped`);
   for (const entry of selected) console.log(JSON.stringify(entry));
   process.exit(0);
 }

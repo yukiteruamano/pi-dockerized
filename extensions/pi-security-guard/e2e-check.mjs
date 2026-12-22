@@ -18,21 +18,26 @@
 // them through would have nothing to act on. Nobody can be asked here, so
 // what the guard asks about must come back refused.
 //
-// Usage: node e2e-check.mjs [--expect-version N] [--audit FILE]
+// Usage: node e2e-check.mjs [--expect-version N] [--audit FILE] [--probe-audit FILE]
 //   --expect-version  the guard version the launcher verified outside
 //   --audit           the session audit log, summarized at the end
+//   --probe-audit     the scratch file the launcher points the guard's
+//                     PI_DOCKERIZED_AUDIT_FILE at for this check; it must be
+//                     a fresh path inside the scratch dir and is created with
+//                     O_EXCL (an existing file is never truncated, and the
+//                     session audit log is never touched)
 // Environment: PI_CODING_AGENT_DIR (the agent dir), PI_DOCKERIZED_POLICY,
-//   PI_DOCKERIZED_AUDIT_FILE (a scratch file here: the canaries are not
-//   written to the real log, and what the guard records is verified).
+//   PI_DOCKERIZED_AUDIT_FILE (still read by the guard for the canaries;
+//   never used for truncation here).
 // Exit: 0 passed, 1 failed (do not start Pi), 3 could not run (Pi is there
 //   but its SDK is not usable from here: nothing was verified), 4 not
 //   applicable (no managed Pi install).
 
 import { existsSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { GUARD_VERSION, KNOWN_TOOLS } from "./policy.mjs";
-import { effectivePolicy } from "./site.mjs";
+import { SITE, effectivePolicy } from "./site.mjs";
 import { TOOL_MODELS } from "./tools.mjs";
 
 const EXIT = { ok: 0, failed: 1, inconclusive: 3, notApplicable: 4 };
@@ -44,10 +49,17 @@ const GUARD_REASON = /\[pi-guard-\d+:[^\]\s]+\]/;
 const args = process.argv.slice(2);
 const option = (name) => {
   const at = args.indexOf(name);
-  return at === -1 ? undefined : args[at + 1];
+  if (at === -1) return undefined;
+  const value = args[at + 1];
+  if (value === undefined || value.startsWith("--")) {
+    console.log(`  STOP  ${name} needs a value`);
+    process.exit(EXIT.inconclusive);
+  }
+  return value;
 };
 const expectVersion = option("--expect-version");
 const auditFile = option("--audit");
+const requestedProbeAudit = option("--probe-audit");
 
 let failures = 0;
 let warnings = 0;
@@ -104,10 +116,41 @@ if (expectVersion !== undefined) {
   );
 }
 
-// The canaries go to a scratch audit file, never the session's log.
-const probeAudit = process.env.PI_DOCKERIZED_AUDIT_FILE;
-const auditProbed = Boolean(probeAudit) && real(probeAudit) !== real(auditFile ?? "");
-if (auditProbed) writeFileSync(probeAudit, "");
+// The canaries go to the exact scratch file named on the command line,
+// never the session's log nor a path taken from the environment: only a
+// fresh file inside the scratch dir is probed, and it is created with O_EXCL
+// so an existing file or symlink there is never truncated. Anything else
+// leaves whichever files exist untouched and skips audit probing.
+const canonicalPath = (path) => real(resolve(path));
+const insideScratch = (path) => {
+  const scratch = SITE.scratchDir;
+  if (typeof scratch !== "string" || !scratch.startsWith("/") || scratch === "/") return false;
+  if (!path.startsWith(`${scratch}/`)) return false;
+  return !path.split("/").some((part) => part === "." || part === "..");
+};
+const probeAudit =
+  requestedProbeAudit !== undefined &&
+  /^\/[^\0]+$/.test(requestedProbeAudit) &&
+  requestedProbeAudit !== "off" &&
+  insideScratch(requestedProbeAudit) &&
+  (auditFile === undefined || canonicalPath(requestedProbeAudit) !== canonicalPath(auditFile)) &&
+  requestedProbeAudit !== auditFile
+    ? requestedProbeAudit
+    : undefined;
+let auditProbed = false;
+if (requestedProbeAudit !== undefined && probeAudit === undefined) {
+  warn(
+    `--probe-audit ignored (use an absolute path inside ${SITE.scratchDir} other than --audit); audit probing skipped`,
+  );
+} else if (probeAudit !== undefined) {
+  try {
+    // `wx` (O_CREAT|O_EXCL): a file that already exists is never truncated.
+    writeFileSync(probeAudit, "", { flag: "wx" });
+    auditProbed = true;
+  } catch (error) {
+    warn(`--probe-audit ${probeAudit} cannot be created fresh (${short(error?.message)}); audit probing skipped`);
+  }
+}
 
 // --- start Pi the way a session does ------------------------------------------
 let sdk;
@@ -360,35 +403,46 @@ try {
 
 // --- the session audit log, summarized ---------------------------------------------------
 if (auditFile && existsSync(auditFile)) {
-  const WEEK = 7 * 24 * 60 * 60 * 1000;
-  const counts = {};
-  const errors = [];
-  let unreadable = 0;
-  for (const text of readFileSync(auditFile, "utf8").split("\n").slice(-5000)) {
-    if (!text) continue;
-    let entry;
-    try {
-      entry = JSON.parse(text);
-    } catch {
-      unreadable++;
-      continue;
-    }
-    if (!(Date.now() - Date.parse(entry.ts) < WEEK)) continue;
-    // Guard 21 lines say verdict/answer; older ones decision.
-    const kind =
-      entry.event ??
-      (entry.verdict === "ask" ? `asked:${entry.answer ?? "?"}` : entry.verdict === "deny" ? "refused" : entry.decision) ??
-      "refused";
-    counts[kind] = (counts[kind] ?? 0) + 1;
-    if (entry.rule === "guard/error" || entry.event === "warning") errors.push(entry);
+  let lines;
+  try {
+    lines = readFileSync(auditFile, "utf8").split("\n").slice(-5000);
+  } catch (error) {
+    // A read that fails here is not a failed check: the checks above already
+    // passed and this log is only a summary.
+    lines = undefined;
+    warn(`the session audit log ${auditFile} cannot be read (${short(error?.message)}); no summary`);
   }
-  const summary = Object.entries(counts)
-    .map(([kind, count]) => `${kind}=${count}`)
-    .join(" ");
-  console.log(`  log   last 7 days: ${summary || "nothing recorded"}`);
-  if (unreadable > 0) warn(`${unreadable} audit line(s) are not JSON (the session can write the file)`);
-  for (const entry of errors.slice(-5)) {
-    warn(`audit ${entry.ts}: ${entry.rule ?? entry.event} ${short(entry.detail ?? entry.reason ?? entry.target, 120)}`);
+  if (lines) {
+    const WEEK = 7 * 24 * 60 * 60 * 1000;
+    const counts = {};
+    const errors = [];
+    let unreadable = 0;
+    for (const text of lines) {
+      if (!text) continue;
+      let entry;
+      try {
+        entry = JSON.parse(text);
+      } catch {
+        unreadable++;
+        continue;
+      }
+      if (!(Date.now() - Date.parse(entry.ts) < WEEK)) continue;
+      // Guard 21 lines say verdict/answer; older ones decision.
+      const kind =
+        entry.event ??
+        (entry.verdict === "ask" ? `asked:${entry.answer ?? "?"}` : entry.verdict === "deny" ? "refused" : entry.decision) ??
+        "refused";
+      counts[kind] = (counts[kind] ?? 0) + 1;
+      if (entry.rule === "guard/error" || entry.event === "warning") errors.push(entry);
+    }
+    const summary = Object.entries(counts)
+      .map(([kind, count]) => `${kind}=${count}`)
+      .join(" ");
+    console.log(`  log   last 7 days: ${summary || "nothing recorded"}`);
+    if (unreadable > 0) warn(`${unreadable} audit line(s) are not JSON (the session can write the file)`);
+    for (const entry of errors.slice(-5)) {
+      warn(`audit ${entry.ts}: ${entry.rule ?? entry.event} ${short(entry.detail ?? entry.reason ?? entry.target, 120)}`);
+    }
   }
 }
 

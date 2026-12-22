@@ -31,7 +31,17 @@ const DEFAULTS = {
   minPolicy: "off",
   gitHardening: false,
 };
-const MODES = ["off", "balanced", "strict"];
+/** The policy modes, weakest first: a floor only raises (effectivePolicy). */
+export const POLICY_MODES = Object.freeze(["off", "balanced", "strict"]);
+/** The names a requested policy may use: "none" is an alias of "off". */
+export const POLICY_MODE_NAMES = Object.freeze([...POLICY_MODES, "none"]);
+
+/** The canonical policy mode name: "none" is the other name of "off" (the
+ *  one place the alias is mapped; effectivePolicy and the loaders call it). */
+export function policyModeName(requested) {
+  const mode = String(requested ?? "").toLowerCase();
+  return mode === "none" ? "off" : mode;
+}
 
 // An absolute path without `.`/`..`/empty segments (`//`), trailing slash or
 // control bytes: the guard compares it with normalized paths.
@@ -74,19 +84,22 @@ function load() {
   if (!cleanAbsolute(data?.agentHome)) {
     throw new Error("[pi-security-guard] site.json: agentHome must be an absolute path");
   }
-  const aliases = Array.isArray(data.agentHomeAliases) ? data.agentHomeAliases : [];
-  if (!aliases.every(cleanAbsolute)) {
-    throw new Error("[pi-security-guard] site.json: agentHomeAliases must be absolute paths");
+  let aliases = [];
+  if (data.agentHomeAliases !== undefined) {
+    if (!Array.isArray(data.agentHomeAliases) || !data.agentHomeAliases.every(cleanAbsolute)) {
+      throw new Error("[pi-security-guard] site.json: agentHomeAliases must be an array of absolute paths");
+    }
+    aliases = data.agentHomeAliases;
   }
-  const scratchDir = data.scratchDir ?? DEFAULTS.scratchDir;
+  const scratchDir = Object.hasOwn(data, "scratchDir") ? data.scratchDir : DEFAULTS.scratchDir;
   if (!cleanAbsolute(scratchDir)) {
     throw new Error("[pi-security-guard] site.json: scratchDir must be an absolute path");
   }
-  const minPolicy = data.minPolicy ?? DEFAULTS.minPolicy;
-  if (!MODES.includes(minPolicy)) {
+  const minPolicy = Object.hasOwn(data, "minPolicy") ? policyModeName(data.minPolicy) : DEFAULTS.minPolicy;
+  if (!POLICY_MODES.includes(minPolicy)) {
     throw new Error("[pi-security-guard] site.json: minPolicy must be off, balanced or strict");
   }
-  const gitHardening = data.gitHardening ?? DEFAULTS.gitHardening;
+  const gitHardening = Object.hasOwn(data, "gitHardening") ? data.gitHardening : DEFAULTS.gitHardening;
   if (typeof gitHardening !== "boolean") {
     throw new Error("[pi-security-guard] site.json: gitHardening must be true or false");
   }
@@ -107,13 +120,20 @@ export const SITE = Object.freeze(load());
  * "balanced"), raised to the site's floor.
  */
 export function effectivePolicy(requested) {
-  const mode = String(requested || "balanced").toLowerCase();
-  const named = mode === "none" ? "off" : mode;
-  const asked = MODES.includes(named) ? named : "balanced";
-  return MODES.indexOf(asked) >= MODES.indexOf(SITE.minPolicy) ? asked : SITE.minPolicy;
+  const named = policyModeName(requested || "balanced");
+  const asked = POLICY_MODES.includes(named) ? named : "balanced";
+  return POLICY_MODES.indexOf(asked) >= POLICY_MODES.indexOf(SITE.minPolicy) ? asked : SITE.minPolicy;
 }
 
-/** Destructive-git refusal: only an explicit "0" turns it off, never below the floor. */
+// The spellings that turn the destructive-git refusals off (never below the
+// floor): the launcher passes "0", a caller may pass a boolean or a word.
+const GIT_HARDENING_OFF = new Set(["0", "false", "off"]);
+
+/** Destructive-git refusal: an explicit off value turns it off, never below the floor. */
 export function effectiveGitHardening(requested) {
-  return requested !== "0" || SITE.gitHardening;
+  const off =
+    requested === false ||
+    requested === 0 ||
+    (typeof requested === "string" && GIT_HARDENING_OFF.has(requested.trim().toLowerCase()));
+  return !off || SITE.gitHardening;
 }

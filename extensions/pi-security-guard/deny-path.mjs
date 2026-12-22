@@ -6,11 +6,15 @@
 // are roots where a recursive delete is treated like the scratch directory
 // (no question); they never relax backstops or the secret rules.
 //
-// Pure, no I/O.
+// Reads the filesystem only to tell an existing directory from a missing one
+// when tracking `cd`/`pushd`/`popd` (bash keeps the cwd after a failed cd).
 
+import { statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 import { normalizeLexical } from "./scope.mjs";
+import { decodeAnsiC, expandBraces } from "./shell.mjs";
+import * as shell from "./shell.mjs";
 
 const escapeRe = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
@@ -152,8 +156,12 @@ function tokenizeCommand(command) {
   const segments = [];
   let segment = [];
   let token = null;
+  let redirectNext = false;
   const ensure = () => {
-    if (token === null) token = { text: "", glob: false, nested: [] };
+    if (token === null) {
+      token = { text: "", glob: false, nested: [], redir: redirectNext };
+      redirectNext = false;
+    }
     return token;
   };
   const finishToken = () => {
@@ -164,6 +172,7 @@ function tokenizeCommand(command) {
   };
   const finishSegment = () => {
     finishToken();
+    redirectNext = false;
     if (segment.length > 0) {
       segments.push(segment);
       segment = [];
@@ -195,6 +204,7 @@ function tokenizeCommand(command) {
     if (c === "&") {
       if (command[i + 1] === ">") {
         finishToken();
+        redirectNext = true;
         i += command[i + 2] === ">" ? 3 : 2;
         continue;
       }
@@ -216,9 +226,18 @@ function tokenizeCommand(command) {
       finishToken();
       if (command[i + 1] === "&") {
         i += 2;
-        while (i < len && /[0-9-]/.test(command[i])) i++;
+        let j = i;
+        while (j < len && /[0-9-]/.test(command[j])) j++;
+        if (j > i) {
+          // `2>&1`, `>&-`: a file-descriptor duplication, no file operand.
+          i = j;
+          continue;
+        }
+        // `>& file`: bash redirects stdout and stderr to that file.
+        redirectNext = true;
         continue;
       }
+      redirectNext = true;
       i++;
       while (i < len && (command[i] === c || command[i] === "|" || command[i] === "&" || command[i] === ">")) i++;
       continue;
@@ -253,6 +272,17 @@ function tokenizeCommand(command) {
         j++;
       }
       ensure().text += markLiteral(content);
+      i = command[j] === "'" ? j + 1 : j;
+      continue;
+    }
+    if (c === "$" && command[i + 1] === "'") {
+      let j = i + 2;
+      while (j < len && command[j] !== "'") {
+        if (command[j] === "\\") j += 2;
+        else j++;
+      }
+      const raw = command.slice(i, command[j] === "'" ? j + 1 : j);
+      ensure().text += markLiteral(decodeAnsiC(raw));
       i = command[j] === "'" ? j + 1 : j;
       continue;
     }
@@ -336,8 +366,13 @@ function pathVariants(normalized, spellings) {
   return [...variants];
 }
 
-function expandText(value, { cwd, home }) {
+// The `~name` spellings that name the session's home (`/home/me` -> `me`).
+const homeUserNames = (spellings) =>
+  new Set(spellings.map((spelling) => spelling.slice(spelling.lastIndexOf("/") + 1)).filter(Boolean));
+
+function expandText(value, { cwd, home, homeUsers = new Set() }) {
   let unresolved = false;
+  let unknownHome = false;
   const valid = (v) => typeof v === "string" && v.startsWith("/");
   const useCwd = () => {
     if (!valid(cwd)) {
@@ -355,11 +390,22 @@ function expandText(value, { cwd, home }) {
   };
   let p = value;
   p = p.replace(/(?<!\u0001)(?:\$\(\s*(?:\/bin\/)?pwd\s*\)|`\s*(?:\/bin\/)?pwd\s*`)/g, () => useCwd());
-  if (p === "~" || p.startsWith("~/")) p = `${useHome()}${p.slice(1)}`;
-  else if (p === "~+" || p.startsWith("~+/")) p = `${useCwd()}${p.slice(2)}`;
-  else if (p.startsWith("~")) {
-    unresolved = true;
-    return { value: "", unresolved };
+  // A quoted `~` keeps its MARK byte; the shell still expands `"~/x"` to the
+  // home directory, so strip the marker before deciding on the expansion.
+  const head = p.startsWith(MARK) ? p.slice(1) : p;
+  if (head === "~" || head.startsWith("~/")) p = `${useHome()}${head.slice(1)}`;
+  else if (head === "~+" || head.startsWith("~+/")) p = `${useCwd()}${head.slice(2)}`;
+  else if (head.startsWith("~")) {
+    // `~user`: the session's own home when the name matches it, otherwise the
+    // passwd home is not known here: fail closed.
+    const match = /^~([^/]+)(\/.*)?$/.exec(head);
+    if (match && homeUsers.has(match[1])) {
+      p = `${useHome()}${match[2] ?? ""}`;
+    } else {
+      unknownHome = true;
+      unresolved = true;
+      return { value: "", unresolved, unknownHome };
+    }
   }
   p = p.replace(/(?<!\u0001)\$\{(HOME|PWD)(?::?[-=][^{}]*)?\}/g, (_, name) =>
     name === "HOME" ? useHome() : useCwd(),
@@ -367,35 +413,41 @@ function expandText(value, { cwd, home }) {
   p = p.replace(/(?<!\u0001)\$(HOME|PWD)(?![A-Za-z0-9_])/g, (_, name) =>
     name === "HOME" ? useHome() : useCwd(),
   );
-  return { value: p, unresolved };
+  return { value: p, unresolved, unknownHome };
 }
 
-function resolvePathText(value, { cwd, home }, keepMarkers = false) {
-  if (typeof value !== "string") return undefined;
+// Resolve a path word; `unknownHome` reports a `~user` home that is not the
+// session's (its passwd location is unknown here: callers fail closed).
+function resolvePath(value, { cwd, home, homeUsers }, keepMarkers = false) {
+  if (typeof value !== "string") return { path: undefined };
   let p = value;
-  if (p === "" || /\0/.test(p)) return undefined;
+  if (p === "" || /\0/.test(p)) return { path: undefined };
   if (p.startsWith("@")) p = p.slice(1);
   if (p.startsWith("-") && p.includes("=")) p = p.slice(p.indexOf("=") + 1);
   if (/^file:\/\//i.test(p)) {
     try {
       p = fileURLToPath(p);
     } catch {
-      return undefined;
+      return { path: undefined };
     }
   } else if (/^[a-z][a-z0-9+.-]*:\/\//i.test(p)) {
-    return undefined;
+    return { path: undefined };
   }
-  const expanded = expandText(p, { cwd, home });
-  if (expanded.unresolved) return undefined;
+  const expanded = expandText(p, { cwd, home, homeUsers });
+  if (expanded.unresolved) return { path: undefined, unknownHome: expanded.unknownHome };
   p = expanded.value;
   const plain = stripMarks(p);
-  if (plain === "" || plain.startsWith("~")) return undefined;
+  if (plain === "" || plain.startsWith("~")) return { path: undefined };
   if (!plain.startsWith("/")) {
-    if (typeof cwd !== "string" || !cwd.startsWith("/")) return undefined;
+    if (typeof cwd !== "string" || !cwd.startsWith("/")) return { path: undefined };
     p = `${cwd}/${p}`;
   }
   const normalized = normalizeLexical(p);
-  return keepMarkers ? normalized : stripMarks(normalized);
+  return { path: keepMarkers ? normalized : stripMarks(normalized) };
+}
+
+function resolvePathText(value, options, keepMarkers = false) {
+  return resolvePath(value, options, keepMarkers).path;
 }
 
 function componentRegex(component) {
@@ -564,15 +616,18 @@ function matchGlob(pattern, infos, spellings) {
   return undefined;
 }
 
-function checkCandidate(value, glob, { cwd, home, spellings, infos }) {
-  const normalized = resolvePathText(value, { cwd, home }, glob);
-  if (normalized === undefined) return undefined;
-  return glob ? matchGlob(normalized, infos, spellings) : matchNormal(normalized, infos, spellings);
+function checkCandidate(value, glob, { cwd, home, homeUsers, spellings, infos }) {
+  const resolved = resolvePath(value, { cwd, home, homeUsers }, glob);
+  // An unknown `~user` home cannot be placed: refuse fail-closed against the
+  // configured deny roots instead of leaving the path unjudged.
+  if (resolved.unknownHome) return stripMarks(value);
+  if (resolved.path === undefined) return undefined;
+  return glob ? matchGlob(resolved.path, infos, spellings) : matchNormal(resolved.path, infos, spellings);
 }
 
 function checkToken(token, cwd, options) {
   const text = token.text;
-  if (text === "" || text.includes("://")) return undefined;
+  if (text === "") return undefined;
   let hit = checkCandidate(text, token.glob, { ...options, cwd });
   if (hit) return hit;
   // Attached short options: `grep -ffoo/x` names `foo/x` after `-f`.
@@ -595,7 +650,8 @@ function checkToken(token, cwd, options) {
   // this also catches a plain word whose right side names the path.
   if (!text.startsWith("-")) {
     const eq = text.indexOf("=");
-    if (eq > 0) {
+    const scheme = text.indexOf("://");
+    if (eq > 0 && !(scheme >= 0 && scheme < eq)) {
       const candidate = text.slice(eq + 1);
       if (candidate !== "") {
         const glob = token.glob && /[*?[]/.test(candidate);
@@ -608,8 +664,9 @@ function checkToken(token, cwd, options) {
   // (`bash -c "cat /deny/x"`): check each piece after lexical normalization,
   // never raw prefix text, so `/deny/../other` stays outside the root.
   if (/[\s;&|()<>'"`=]/.test(text)) {
-    for (const piece of text.split(/[\s;&|()<>'"`=]+/)) {
-      if (piece === "" || piece === text || piece.includes("://")) continue;
+    const withoutUrls = text.replace(/[a-z][a-z0-9+.-]*:\/\/[^\s'"`<>();|]*/gi, " ");
+    for (const piece of withoutUrls.split(/[\s;&|()<>'"`=]+/)) {
+      if (piece === "" || piece === withoutUrls || piece.includes("://")) continue;
       const glob = token.glob && /[*?[]/.test(piece);
       hit = checkCandidate(piece, glob, { ...options, cwd });
       if (hit) return hit;
@@ -618,9 +675,72 @@ function checkToken(token, cwd, options) {
   return undefined;
 }
 
-function evaluateCommand(command, { cwd, home, spellings, infos }, depth) {
+function evaluateCommand(command, options, depth) {
+  const hit = evaluateCommandForm(command, options, depth);
+  if (hit) return hit;
+  if (command.includes("{")) {
+    if (typeof shell.braceOverflowed === "function" && shell.braceOverflowed(command)) {
+      return "brace expansion exceeded the analysis budget";
+    }
+    if (command.includes(",") || command.includes("..")) {
+      const expanded = expandBraces(command);
+      if (expanded !== command) return evaluateCommandForm(expanded, options, depth);
+    }
+  }
+  return undefined;
+}
+
+// Whether a resolved directory can be entered: `missing` reproduces bash's
+// failed cd/pushd (keeps the current directory); `unknown` fails closed.
+function dirState(dir, home) {
+  if (typeof dir !== "string" || !dir.startsWith("/")) return "unknown";
+  if (/[*?\[\]$`\u0001]/.test(dir)) return "unknown";
+  try {
+    return statSync(dir).isDirectory() ? "ok" : "missing";
+  } catch (error) {
+    if (error?.code === "ENOENT" || error?.code === "ENOTDIR") {
+      // A home that is not mounted in the sandbox (tests) can exist on the
+      // host: do not declare its children missing.
+      if (typeof home === "string" && home.startsWith("/") && (home === dir || dir.startsWith(`${home}/`))) {
+        try {
+          if (!statSync(home).isDirectory()) return "unknown";
+        } catch {
+          return "unknown";
+        }
+      }
+      return "missing";
+    }
+    return "unknown";
+  }
+}
+
+function evaluateCommandForm(command, { cwd, home, homeUsers, spellings, infos }, depth) {
   let effectiveCwd = cwd;
   let previousCwd = cwd;
+  const stack = [cwd];
+  let uncertain = false;
+  const possibleCwds = new Set();
+  const remember = (dir) => {
+    if (typeof dir === "string" && dir.startsWith("/")) possibleCwds.add(dir);
+  };
+  const markUncertain = () => {
+    uncertain = true;
+    for (const dir of stack) remember(dir);
+    remember(effectiveCwd);
+    remember(previousCwd);
+    remember(home);
+  };
+  const settle = (dir) => {
+    uncertain = false;
+    possibleCwds.clear();
+    effectiveCwd = dir;
+  };
+  const cwdChoices = () => {
+    if (!uncertain) return [effectiveCwd];
+    remember(effectiveCwd);
+    for (const dir of stack) remember(dir);
+    return possibleCwds.size > 0 ? [...possibleCwds] : [effectiveCwd];
+  };
   const segments = tokenizeCommand(command);
   for (const segment of segments) {
     let commandIndex = -1;
@@ -628,12 +748,17 @@ function evaluateCommand(command, { cwd, home, spellings, infos }, depth) {
       const token = segment[i];
       if (token.nested && token.nested.length > 0 && depth < 6) {
         for (const inner of token.nested) {
-          const nestedHit = evaluateCommand(inner, { cwd: effectiveCwd, home, spellings, infos }, depth + 1);
-          if (nestedHit) return nestedHit;
+          for (const dir of cwdChoices()) {
+            const nestedHit = evaluateCommand(inner, { cwd: dir, home, homeUsers, spellings, infos }, depth + 1);
+            if (nestedHit) return nestedHit;
+          }
         }
       }
-      const hit = checkToken(token, effectiveCwd, { home, spellings, infos });
-      if (hit) return hit;
+      for (const dir of cwdChoices()) {
+        const hit = checkToken(token, dir, { home, homeUsers, spellings, infos });
+        if (hit) return hit;
+      }
+      if (token.redir) continue;
       if (commandIndex < 0) {
         const plain = stripMarks(token.text);
         if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(plain)) continue;
@@ -643,25 +768,167 @@ function evaluateCommand(command, { cwd, home, spellings, infos }, depth) {
     }
     if (commandIndex >= 0) {
       const cmd = stripMarks(segment[commandIndex].text);
-      if (cmd === "cd" || cmd === "pushd") {
-        let argIndex = commandIndex + 1;
-        while (argIndex < segment.length && /^(?:-[LPe@]+|--)$/.test(stripMarks(segment[argIndex].text))) argIndex++;
-        const arg = segment[argIndex];
-        if (!arg) {
-          if (typeof home === "string" && home.startsWith("/")) {
-            previousCwd = effectiveCwd;
-            effectiveCwd = normalizeLexical(home);
-          } else {
-            effectiveCwd = undefined;
+      if (cmd === "cd" || cmd === "pushd" || cmd === "popd") {
+        const args = [];
+        for (let i = commandIndex + 1; i < segment.length; i++) {
+          if (!segment[i].redir) args.push(segment[i]);
+        }
+        let argIndex = 0;
+        let nflag = false;
+        let badOption = false;
+        while (argIndex < args.length) {
+          const word = stripMarks(args[argIndex].text);
+          if (word === "--") {
+            argIndex++;
+            break;
           }
-        } else if (stripMarks(arg.text) === "-") {
-          const earlier = previousCwd;
-          previousCwd = effectiveCwd;
-          effectiveCwd = earlier;
-        } else {
-          const dir = resolvePathText(arg.text, { cwd: effectiveCwd, home }, false);
-          previousCwd = effectiveCwd;
-          effectiveCwd = dir;
+          if (!word.startsWith("-") || word === "-") break;
+          if (/^[+-]\d+$/.test(word)) break;
+          const allowed = cmd === "cd" ? /^-[LPe@]+$/ : cmd === "pushd" ? /^-[LPe@n]+$/ : /^-n$/;
+          if (!allowed.test(word)) {
+            badOption = true;
+            break;
+          }
+          if (word.includes("n")) nflag = true;
+          argIndex++;
+        }
+        const arg = badOption ? undefined : args[argIndex];
+        const argText = arg ? stripMarks(arg.text) : undefined;
+        if (!badOption) {
+          if (cmd === "popd") {
+            if (argText !== undefined && !/^[+-]\d+$/.test(argText)) {
+              // bash rejects an unknown popd argument and keeps the stack.
+            } else if (argText === undefined || argText === "+0") {
+              if (nflag) {
+                if (stack.length > 1) {
+                  previousCwd = effectiveCwd;
+                  stack.splice(1, 1);
+                }
+                // `popd -n` removes without changing the current directory.
+              } else if (stack.length > 1) {
+                previousCwd = stack.shift();
+                effectiveCwd = stack[0];
+                if (typeof effectiveCwd === "string" && effectiveCwd.startsWith("/")) settle(effectiveCwd);
+                else markUncertain();
+              } else {
+                markUncertain();
+              }
+            } else {
+              const rawOffset = Number(argText.slice(1));
+              const offset = argText[0] === "+" ? rawOffset : stack.length - 1 - rawOffset;
+              if (offset >= 0 && offset < stack.length) {
+                const removed = stack.splice(offset, 1)[0];
+                if (!nflag && offset === 0) {
+                  previousCwd = removed;
+                  effectiveCwd = stack[0];
+                  if (typeof effectiveCwd === "string" && effectiveCwd.startsWith("/")) settle(effectiveCwd);
+                  else markUncertain();
+                } else if (!nflag && offset > 0) {
+                  // removing another entry leaves the current directory alone
+                } else if (nflag && offset === 0) {
+                  // keep stack[0] as the current directory as bash does
+                  stack.unshift(removed);
+                  if (stack.length > 1) stack.splice(1, 1);
+                }
+              }
+            }
+          } else if (cmd === "pushd") {
+            if (argText !== undefined && /^[+-]\d+$/.test(argText)) {
+              const rawOffset = Number(argText.slice(1));
+              const index = argText[0] === "+" ? rawOffset : stack.length - 1 - rawOffset;
+              if (index >= 0 && index < stack.length) {
+                const rotated = [...stack.slice(index), ...stack.slice(0, index)];
+                stack.splice(0, stack.length, ...rotated);
+                previousCwd = effectiveCwd;
+                if (!nflag) {
+                  effectiveCwd = stack[0];
+                  if (typeof effectiveCwd === "string" && effectiveCwd.startsWith("/")) settle(effectiveCwd);
+                  else markUncertain();
+                }
+              }
+            } else if (!arg) {
+              if (stack.length >= 2) {
+                const old = stack[0];
+                const other = stack[1];
+                stack[0] = other;
+                stack[1] = old;
+                previousCwd = old;
+                if (!nflag) {
+                  effectiveCwd = stack[0];
+                  if (typeof effectiveCwd === "string" && effectiveCwd.startsWith("/")) settle(effectiveCwd);
+                  else markUncertain();
+                }
+              } else {
+                markUncertain();
+              }
+            } else if (argText === "-") {
+              const earlier = previousCwd;
+              previousCwd = effectiveCwd;
+              effectiveCwd = earlier;
+              stack[0] = effectiveCwd;
+              if (typeof effectiveCwd === "string" && effectiveCwd.startsWith("/")) settle(effectiveCwd);
+              else markUncertain();
+            } else {
+              const dir = resolvePathText(arg.text, { cwd: effectiveCwd, home, homeUsers }, false);
+              const state = dirState(dir, home);
+              if (state === "missing") {
+                // failed pushd leaves the stack and directory unchanged
+              } else {
+                previousCwd = effectiveCwd;
+                if (nflag) {
+                  if (stack.length > 1) stack.splice(1, 0, dir);
+                  else stack.push(dir);
+                } else {
+                  stack.unshift(dir);
+                  effectiveCwd = dir;
+                }
+                if (state === "unknown") markUncertain();
+                else if (!nflag) settle(dir);
+              }
+            }
+          } else if (!arg) {
+            if (typeof home === "string" && home.startsWith("/")) {
+              previousCwd = effectiveCwd;
+              const dir = normalizeLexical(home);
+              stack[0] = dir;
+              settle(dir);
+            } else {
+              previousCwd = effectiveCwd;
+              effectiveCwd = undefined;
+              stack[0] = undefined;
+              markUncertain();
+            }
+          } else if (argText === "-") {
+            const earlier = previousCwd;
+            if (typeof earlier === "string" && earlier.startsWith("/") && dirState(earlier, home) === "ok") {
+              previousCwd = effectiveCwd;
+              effectiveCwd = earlier;
+              stack[0] = effectiveCwd;
+              settle(effectiveCwd);
+            } else if (typeof earlier === "string" && earlier.startsWith("/") && dirState(earlier, home) === "unknown") {
+              previousCwd = effectiveCwd;
+              effectiveCwd = earlier;
+              stack[0] = effectiveCwd;
+              markUncertain();
+            }
+            // a missing OLDPWD makes bash keep the current directory
+          } else {
+            const dir = resolvePathText(arg.text, { cwd: effectiveCwd, home, homeUsers }, false);
+            const state = dirState(dir, home);
+            if (state === "missing") {
+              // failed cd keeps the current directory
+            } else if (state === "ok") {
+              previousCwd = effectiveCwd;
+              stack[0] = dir;
+              effectiveCwd = dir;
+              settle(dir);
+            } else {
+              previousCwd = effectiveCwd;
+              stack[0] = dir;
+              effectiveCwd = dir;
+              markUncertain();
+            }
+          }
         }
       }
     }
@@ -684,7 +951,8 @@ export function denyPathInCommand(
   const spellings = homeSpellings(home, homeAliases);
   const infos = buildRootInfos(denyPaths, spellings);
   if (infos.length === 0) return undefined;
-  return evaluateCommand(command, { cwd, home, spellings, infos }, 0);
+  const homeUsers = homeUserNames(spellings);
+  return evaluateCommand(command, { cwd, home, homeUsers, spellings, infos }, 0);
 }
 
 /**
@@ -696,10 +964,12 @@ export function pathInDeny(value, { cwd, home = "/", denyPaths = [], homeAliases
   if (typeof value !== "string" || value === "" || denyPaths.length === 0) return undefined;
   const raw = value.trim();
   if (raw === "") return undefined;
-  const normalized = resolvePathText(raw, { cwd, home }, false);
-  if (normalized === undefined) return undefined;
   const spellings = homeSpellings(home, homeAliases);
+  const homeUsers = homeUserNames(spellings);
+  const resolved = resolvePath(raw, { cwd, home, homeUsers }, false);
+  if (resolved.unknownHome) return raw;
+  if (resolved.path === undefined) return undefined;
   const infos = buildRootInfos(denyPaths, spellings);
   if (infos.length === 0) return undefined;
-  return matchNormal(normalized, infos, spellings);
+  return matchNormal(resolved.path, infos, spellings);
 }

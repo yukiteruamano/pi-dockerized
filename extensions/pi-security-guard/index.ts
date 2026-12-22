@@ -51,9 +51,10 @@
 // refused.
 //
 // PI_DOCKERIZED_GIT_HARDENING (`setting.git_hardening`): unset or anything but
-// "0" refuses `git clean -f`, `git reset --hard` and forced/deleting pushes
-// in every mode; "0" makes them destructive actions like the others (asked,
-// or refused in strict).
+// an off value ("0", false, "false", "off"; effectiveGitHardening) refuses
+// `git clean -f`, `git reset --hard` and forced/deleting pushes in every mode;
+// an off value makes them destructive actions like the others (asked, or
+// refused in strict).
 //
 // The vendored unsafe/injection pattern sets in ./policies/*.json (upstream
 // opencode-policy, MIT — see policies/README.md) are evaluated with the same
@@ -66,8 +67,9 @@
 //                              session-created one is never read.
 // Output:
 //   the audit log (audit.mjs) — one JSON line per refusal and per question
-//                              with its answer (not an approved strict
-//                              blanket question), one per guard warning.
+//                              with its answer (the strict blanket question
+//                              included: a session answer is a lasting grant),
+//                              one per guard warning.
 //                              PI_DOCKERIZED_AUDIT_FILE names it; an installed
 //                              guard defaults to
 //                              ~/.local/state/pi-guard/audit.jsonl. Read it
@@ -80,9 +82,10 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { existsSync } from "node:fs";
 import { pathToFileURL } from "node:url";
-import { auditEntry, auditFile, writeAudit } from "./audit.mjs";
+import { auditEntry, auditFile, auditRedact, writeAudit } from "./audit.mjs";
 import { AGENT_HOMES } from "./backstops.mjs";
 import {
+  BALANCED_EXCLUDED_WARNINGS,
   GUARD_VERSION,
   auditInput,
   compile,
@@ -99,21 +102,24 @@ import {
   coveredByHook,
   installProcessHook,
   isSubSession,
+  pendingQuestion,
   processState,
   rememberUi,
+  trackQuestion,
 } from "./process.mjs";
-import { SITE, effectiveGitHardening, effectivePolicy } from "./site.mjs";
+import { POLICY_MODE_NAMES, SITE, effectiveGitHardening, effectivePolicy, policyModeName } from "./site.mjs";
 import { footerForIntent, intentForRule } from "./rules.mjs";
 import { readGuardConfigEnv } from "./guard-env.mjs";
 import { SPAWN_TOOLS } from "./tools.mjs";
 
-const KNOWN_MODES = ["strict", "balanced", "off", "none"];
 const REQUESTED_MODE = (process.env.PI_DOCKERIZED_POLICY || "balanced").toLowerCase();
 // Raised to the floor of a system install (site.json minPolicy), if any.
-const POLICY_MODE = effectivePolicy(REQUESTED_MODE);
+// `none` is normalized by the single alias mapping (site.mjs), like every
+// layer: the mode in force and the predicates below judge one spelling.
+const POLICY_MODE = effectivePolicy(policyModeName(REQUESTED_MODE));
 const ALLOW_FILE = process.env.PI_DOCKERIZED_ALLOW_FILE || "";
-// Only an explicit "0" turns the destructive-git backstop off, and never
-// where site.json pins it (gitHardening).
+// An explicit off value ("0", false, "false", "off") turns the destructive-git
+// backstop off, and never where site.json pins it (gitHardening).
 const GIT_HARDENING = effectiveGitHardening(process.env.PI_DOCKERIZED_GIT_HARDENING);
 const AUDIT_FILE = auditFile({ homes: AGENT_HOMES, native: SITE.native });
 // Guard configuration lists from the launcher, read once when this module
@@ -173,19 +179,22 @@ const warningLine = () => {
 // Never degrade silently: a missing or broken pattern file leaves only the
 // built-in backstops active, so say so on stderr and in the audit log.
 const warn = (message: string) => {
-  const text = String(message).replace(/[\x00-\x1f\x7f]/g, " ").slice(0, 400);
+  const text = auditRedact(String(message).replace(/[\x00-\x1f\x7f]/g, " ")).slice(0, 400);
   WARNINGS.push(text);
   console.error(`[pi-security-guard] WARNING: ${text}`);
   record({ ts: new Date().toISOString(), hook: "pi", v: GUARD_VERSION, event: "warning", detail: text });
 };
 
-if (!KNOWN_MODES.includes(REQUESTED_MODE)) {
-  warn(`unknown policy "${REQUESTED_MODE}", using "balanced"`);
+if (!POLICY_MODE_NAMES.includes(REQUESTED_MODE)) {
+  // The mode actually in force: an unknown name falls back to balanced and is
+  // then raised to the site floor like any other (the wording names it).
+  warn(`unknown policy "${REQUESTED_MODE}", using "${POLICY_MODE}"`);
 }
+for (const message of BALANCED_EXCLUDED_WARNINGS) warn(message);
 
 const loadCompiled = (url: URL) =>
-  compile(loadRuleFile(url, warn), (rule: any) =>
-    warn(`${url.pathname}: skipped invalid rule ${rule?.id ?? "(no id)"}`),
+  compile(loadRuleFile(url, warn), (rule: any, message?: string) =>
+    warn(`${url.pathname}: skipped invalid rule ${rule?.id ?? "(no id)"}${message ? ` (${message})` : ""}`),
   );
 
 const loadVendored = (name: string) =>
@@ -207,7 +216,9 @@ const ALLOWED_TOOLS = (process.env.PI_DOCKERIZED_ALLOWED_TOOLS || "")
   .map((name) => name.trim())
   .filter(Boolean);
 
-if (POLICY_MODE !== "off" && UNSAFE_PATTERNS.length === 0) {
+// What was loaded (as selftest.mjs checks), not what the mode selects: the
+// selection legitimately drops rules in balanced and is empty in off/none.
+if (POLICY_MODE !== "off" && ALL_UNSAFE.length === 0) {
   warn("no vendored unsafe-tool patterns loaded; only built-in backstops are active");
 }
 
@@ -226,7 +237,7 @@ const refuse = (
   original?: string,
 ) => {
   const id = rule || "unknown";
-  const sections = [tagged(reason, id)];
+  const sections = [tagged(redact(String(reason ?? ""), 600), id)];
   if (
     evidence &&
     typeof evidence.segment === "string" &&
@@ -278,32 +289,58 @@ const judge = async (event: any, ctx: any) => {
       );
     }
     // A question. The blanket one of the strict policy can be answered for
-    // the rest of the session, per tool (never for the shell).
+    // the rest of the session, per tool (never for the shell) and per
+    // session (a main session and its subagents have distinct ids). A
+    // context without a usable session id has no "for this session": it
+    // must not share one key with every other id-less context.
     const key = result.sessionKey;
-    if (key && state.sessionAllowed.has(key)) return undefined;
-    const shown = redact(auditInput(tool, event?.input), 600);
-    const warning = warningLine();
-    const answer = await askUser(ctx, {
-      title: result.blanket ? "pi-guarded: confirm (strict policy)" : "pi-guarded: confirm",
-      message: `${result.reason}.\n\n${shown}${warning ? `\n\n${warning}` : ""}\n\nAllow it this once?`,
-      sessionChoice: key ? `Allow ${tool} for this session` : undefined,
-    });
-    // The blanket question would only be noise in the log; its refusals are not.
-    if (!result.blanket || (answer !== "approved" && answer !== "session")) {
-      audit(event, ctx, "ask", result.rule, result.reason, answer);
+    const sessionId = contextSession(ctx);
+    const sessionKey =
+      key && typeof sessionId === "string" && sessionId.trim() !== "" ? `${sessionId}\0${key}` : undefined;
+    if (sessionKey && state.sessionAllowed.has(sessionKey)) return undefined;
+    // One dialog per session key: a concurrent call of the same session waits
+    // for the answer in flight and re-checks the session grant instead of
+    // queueing a second dialog (whose Deny would answer for both calls).
+    if (sessionKey) {
+      for (let pending = pendingQuestion(sessionKey); pending; pending = pendingQuestion(sessionKey)) {
+        await pending;
+        if (state.sessionAllowed.has(sessionKey)) return undefined;
+      }
     }
-    if (answer === "session" && key) state.sessionAllowed.add(key);
+    const safeReason = redact(String(result.reason ?? ""), 600);
+    let shown = "";
+    try {
+      shown = redact(auditInput(tool, event?.input), 600);
+    } catch {
+      // an input the policy cannot walk: shown without it
+    }
+    const warning = warningLine();
+    const question = askUser(ctx, {
+      title: result.blanket ? "pi-guarded: confirm (strict policy)" : "pi-guarded: confirm",
+      message: `${safeReason}.\n\n${shown}${warning ? `\n\n${warning}` : ""}\n\nAllow it this once?`,
+      sessionChoice: sessionKey ? `Allow ${tool} for this session` : undefined,
+    });
+    if (sessionKey) trackQuestion(sessionKey, question);
+    const answer = await question;
+    // Every question is logged with its answer, the strict blanket question
+    // included: a "for this session" answer is a lasting grant to audit.
+    audit(event, ctx, "ask", result.rule, result.reason, answer);
+    if (answer === "session" && sessionKey) state.sessionAllowed.add(sessionKey);
     if (answer === "approved" || answer === "session") return undefined;
+    const unconfirmed =
+      answer === "unknown"
+        ? `${PREFIX}: ${safeReason}. The confirmation dialog closed without an answer; tell the user what you wanted to run and ask them how to proceed.`
+        : `${PREFIX}: ${safeReason}. This needs the user's confirmation and this session has no dialog to ask; tell the user what you wanted to run.`;
     return answer === "declined"
       ? refuse(
-          `${PREFIX}: the user declined this action (${result.reason}). Do not retry or rephrase it; ask the user how to proceed.`,
+          `${PREFIX}: the user declined this action (${safeReason}). Do not retry or rephrase it; ask the user how to proceed.`,
           result.rule,
           undefined,
           result.evidence,
           typeof event?.input?.command === "string" ? event.input.command : undefined,
         )
       : refuse(
-          `${PREFIX}: ${result.reason}. This needs the user's confirmation and this session has no dialog to ask; tell the user what you wanted to run.`,
+          unconfirmed,
           result.rule,
           undefined,
           result.evidence,

@@ -325,11 +325,17 @@ const dir = installExtension("ext");
   check("strict asks about commands and writes, not about reads", yes.asked.length === 2, JSON.stringify(yes.asked));
   check("the strict question says so", /strict policy/.test(yes.asked[0]?.title ?? ""), yes.asked[0]?.title);
   check("the shell is never approved for a session", yes.asked[0]?.kind === "confirm" && yes.asked[1]?.kind === "select");
-  check("an approved blanket question is not logged", readAudit(audit).filter((e) => e.tool).length === 0);
+  const approved = readAudit(audit).filter((e) => e.tool);
+  check(
+    "an approved blanket question is logged with its answer",
+    approved.length === 2 &&
+      approved.every((e) => e.verdict === "ask" && e.answer === "approved" && e.rule === "strict/ask" && e.mode === "strict"),
+    JSON.stringify(approved),
+  );
 
   const no = runEvents(dir, calls, { ...STRICT, GUARD_UI: "no", PI_DOCKERIZED_AUDIT_FILE: audit });
   check("strict: declined work is blocked", no.results?.[0]?.block === true && no.results?.[1]?.block === true && no.results?.[2] === null);
-  const declined = readAudit(audit).filter((e) => e.tool);
+  const declined = readAudit(audit).filter((e) => e.tool && e.answer === "declined");
   check(
     "a declined blanket question is logged",
     declined.length === 2 && declined.every((e) => e.verdict === "ask" && e.answer === "declined" && e.rule === "strict/ask" && e.mode === "strict"),

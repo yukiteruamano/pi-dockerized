@@ -76,7 +76,8 @@ recognises them (`destructive.mjs`):
 - The backstops are not negotiable: `rm -rf /`, a secret read or a host
   escape is refused, never asked.
 
-Every answer is in the audit log (`approved`, `declined`, `no-dialog`).
+Every answer is in the audit log (`approved`, `declined`, `session`, `no-dialog`,
+or `unknown` when the dialog closed without choosing an option).
 The same dialog asks about a `git push` or `git rebase`, a download piped
 into a shell and a write to what later Pi sessions load from the project
 (see [Policy modes](#policy-modes)).
@@ -185,12 +186,13 @@ host home.
 asked about (verdict, your answer, rule, intent, reason, tool, session,
 whether a subagent made it, project, the redacted input; the answer is
 `approved`, `declined`, `session` — approved for the rest of the session —
-or `no-dialog`), one per Pi process that loads the guard (`start`: guard
-version, policy, rule count, whether the process-wide hook covers every
-session, and any load-time warnings) and per guard warning.
-Calls that simply pass are not logged, nor is an approved blanket question
-of `strict`. The model cannot read or change the log: tool calls naming it
-are refused.
+`no-dialog`, or `unknown` when the dialog closed without an answer), one per
+Pi process that loads the guard (`start`: guard version, policy, rule count,
+whether the process-wide hook covers every session, and any load-time
+warnings) and per guard warning. An approved blanket question of `strict` is
+logged too, with its answer, so a session-wide grant is on record. Calls that
+simply pass are not logged. The model cannot read or change the log: tool
+calls naming it are refused.
 
 ```bash
 pi-guarded --audit                       # summary: verdicts, answers, rules ranked, guard starts

@@ -74,8 +74,13 @@ export const TOOL_PATTERNS = [
 export const toolModel = (name) =>
   TOOL_MODELS.get(name) ?? TOOL_PATTERNS.find(([pattern]) => pattern.test(name))?.[1];
 
-/** Tools that start a session of their own (refused where the guard cannot follow it). */
-export const SPAWN_TOOLS = new Set(["Agent", "SubagentWorkflow"]);
+/**
+ * Tools that start or drive a session of their own, derived from the
+ * `kind: "agent"` models above (refused where the guard cannot follow it).
+ */
+export const SPAWN_TOOLS = new Set(
+  [...TOOL_MODELS].filter(([, model]) => model?.kind === "agent").map(([name]) => name),
+);
 
 // Where a package keeps files it tells the model to edit and hand back:
 // pi-subagents saves each workflow script under the temp dir ("edit the
@@ -109,34 +114,87 @@ const OTHER_URL = /^[A-Za-z][A-Za-z0-9+.-]*:\/\//;
 const MAX_PATH_VALUE = 4096;
 /** More distinct paths than this in one call are refused: nothing is waved through unjudged. */
 export const MAX_TOOL_PATHS = 64;
+/** Bounds for localPathsBounded: nested or huge inputs are refused, never read partially. */
+const MAX_PATH_DEPTH = 512;
+const MAX_PATH_NODES = 100000;
+
+function recordPathValue(value, key, only, found) {
+  if (typeof value !== "string") return;
+  let text = value;
+  if (text.length <= MAX_PATH_VALUE + 256) text = text.replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, "");
+  if (text.length === 0 || text.length > MAX_PATH_VALUE || /[\0-\x1f]/.test(text)) return;
+  // A JSONPath (`$.data.key`, `$[0]`) selects in a document, not a file.
+  if (/^\$[.[]/.test(text)) return;
+  const keyed = (PATH_KEY.test(key.toLowerCase()) || PATH_KEY_CAMEL.test(key)) && !OTHER_URL.test(text);
+  if (only || PATH_PREFIX.test(text) || keyed) found.add(text);
+}
 
 /**
- * The distinct local paths a tool input names, sorted. `only` restricts the
- * walk to the listed top-level fields (a modelled tool's `paths`).
+ * The distinct local paths a tool input names, sorted. `knownPaths` restricts
+ * the walk to the listed top-level fields (a modelled tool's `paths`);
+ * `truncated` says the walk stopped before reading everything, which the
+ * caller refuses. Generous depth/node caps and cycle safety: never read
+ * partially.
  * @param {unknown} input
- * @param {string[]} [only]
+ * @param {string[]} [knownPaths] top-level fields to walk (a modelled tool's `paths`)
+ * @returns {{ paths: string[], truncated: boolean }}
  */
-export function localPaths(input, only) {
+export function localPathsBounded(input, knownPaths) {
   const found = new Set();
-  const walk = (value, key, depth) => {
-    if (typeof value === "string") {
-      let text = value;
-      if (text.length <= MAX_PATH_VALUE + 256) text = text.replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, "");
-      if (text.length === 0 || text.length > MAX_PATH_VALUE || /[\0-\x1f]/.test(text)) return;
-      // A JSONPath (`$.data.key`, `$[0]`) selects in a document, not a file.
-      if (/^\$[.[]/.test(text)) return;
-      const keyed = (PATH_KEY.test(key.toLowerCase()) || PATH_KEY_CAMEL.test(key)) && !OTHER_URL.test(text);
-      if (only || PATH_PREFIX.test(text) || keyed) found.add(text);
-    } else if (Array.isArray(value)) {
-      for (const item of value) walk(item, key, depth + 1);
-    } else if (value && typeof value === "object" && depth < 32) {
-      for (const [name, item] of Object.entries(value)) walk(item, name, depth + 1);
+  let truncated = false;
+  let visitedNodes = 0;
+  const visited = new WeakSet();
+  const walk = (root, rootKey, rootDepth) => {
+    const stack = [{ value: root, key: rootKey, depth: rootDepth }];
+    while (stack.length > 0 && !truncated) {
+      const { value, key, depth } = stack.pop();
+      if (typeof value === "string") {
+        recordPathValue(value, key, Boolean(knownPaths), found);
+        continue;
+      }
+      if (Array.isArray(value)) {
+        if (value.length === 0) continue;
+        if (depth >= MAX_PATH_DEPTH) {
+          truncated = true;
+          return;
+        }
+        if (visited.has(value)) continue;
+        visited.add(value);
+        if (visitedNodes + value.length > MAX_PATH_NODES) {
+          truncated = true;
+          return;
+        }
+        visitedNodes += value.length;
+        for (let i = value.length - 1; i >= 0; i--) {
+          stack.push({ value: value[i], key, depth: depth + 1 });
+        }
+        continue;
+      }
+      if (value && typeof value === "object") {
+        const entries = Object.entries(value);
+        if (entries.length === 0) continue;
+        if (depth >= MAX_PATH_DEPTH) {
+          truncated = true;
+          return;
+        }
+        if (visited.has(value)) continue;
+        visited.add(value);
+        if (visitedNodes + entries.length > MAX_PATH_NODES) {
+          truncated = true;
+          return;
+        }
+        visitedNodes += entries.length;
+        for (let i = entries.length - 1; i >= 0; i--) {
+          stack.push({ value: entries[i][1], key: entries[i][0], depth: depth + 1 });
+        }
+        continue;
+      }
     }
   };
-  if (only) {
-    for (const field of only) walk(input?.[field], field, 0);
+  if (knownPaths) {
+    for (const field of knownPaths) walk(input?.[field], field, 0);
   } else {
     walk(input, "", 0);
   }
-  return [...found].sort();
+  return { paths: [...found].sort(), truncated };
 }

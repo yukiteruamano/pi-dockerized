@@ -1,6 +1,6 @@
 // pi-guarded --explain: explain one shell command's verdict offline.
 //
-// Usage: node explain-cli.mjs [--json] [--cwd DIR] [--help] <command>
+// Usage: node explain-cli.mjs [--json] [--cwd DIR] [--tool NAME] [--help] <command>
 //
 // Exit: 0 when the command was judged (allow, ask and deny all succeed),
 //       2 usage error, 1 unexpected error. The launcher checks the guard's
@@ -12,13 +12,14 @@ import { resolve } from "node:path";
 
 import { explainCall, formatExplanation } from "./explain.mjs";
 
-const USAGE = `usage: pi-guarded --explain [--json] [--cwd DIR] <command>
+const USAGE = `usage: pi-guarded --explain [--json] [--cwd DIR] [--tool NAME] <command>
 
 Explain what the guard would decide for one shell command, using the current
 configuration and policy mode (--policy M before --explain changes it).
 
   --json       print one JSON object
   --cwd DIR    evaluate relative paths against DIR (default: the current directory)
+  --tool NAME  judge the command as tool NAME (default: bash)
   --help       this text`;
 
 function usage(message) {
@@ -29,6 +30,7 @@ function usage(message) {
 
 let json = false;
 let cwd;
+let tool = "bash";
 const words = [];
 const args = process.argv.slice(2);
 for (let i = 0; i < args.length; i++) {
@@ -37,6 +39,9 @@ for (let i = 0; i < args.length; i++) {
   else if (arg === "--cwd") {
     if (i + 1 >= args.length) usage("--cwd needs a directory");
     cwd = args[++i];
+  } else if (arg === "--tool") {
+    if (i + 1 >= args.length) usage("--tool needs a tool name");
+    tool = args[++i];
   } else if (arg === "--help" || arg === "-h") {
     console.log(USAGE);
     process.exit(0);
@@ -52,6 +57,7 @@ for (let i = 0; i < args.length; i++) {
 if (words.length !== 1) usage(words.length === 0 ? "give the command to explain" : "give exactly one command argument (quote it)");
 const command = words[0];
 if (command.trim() === "") usage("the command is empty");
+if (tool.trim() === "") usage("--tool needs a tool name");
 let resolvedCwd = process.cwd();
 if (cwd !== undefined) {
   resolvedCwd = resolve(cwd);
@@ -65,7 +71,7 @@ if (cwd !== undefined) {
 }
 
 try {
-  const explanation = explainCall({ tool: "bash", command, cwd: resolvedCwd });
+  const explanation = explainCall({ tool, command, cwd: resolvedCwd });
   console.log(json ? JSON.stringify(explanation, null, 2) : formatExplanation(explanation));
   process.exit(0);
 } catch (error) {

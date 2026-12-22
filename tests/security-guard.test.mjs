@@ -2342,7 +2342,9 @@ check("AGENT_DIR_RE: out of a package dir", AGENT_DIR_RE.test("cat ~/.pi/agent/g
   check("minPolicy keeps a stricter request", floor({ minPolicy: "balanced" }, { PI_DOCKERIZED_POLICY: "strict" }) === "strict");
   check("minPolicy strict wins", floor({ minPolicy: "strict" }, { PI_DOCKERIZED_POLICY: "balanced" }) === "strict");
   check("no floor keeps off", floor({}, { PI_DOCKERIZED_POLICY: "off" }) === "off");
-  check("an invalid minPolicy fails", floor({ minPolicy: "none" }, {}) !== "balanced");
+  check("an invalid minPolicy fails", floor({ minPolicy: "turbo" }, {}) !== "balanced");
+  // `none` is the other name of `off` (site.mjs policyModeName): a valid floor.
+  check("minPolicy none is off", floor({ minPolicy: "none" }, { PI_DOCKERIZED_POLICY: "off" }) === "off");
   {
     const probeGit = `
       const s = await import(${JSON.stringify(join(repo, "extensions/pi-security-guard/site.mjs"))});

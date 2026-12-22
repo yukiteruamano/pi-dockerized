@@ -7,7 +7,7 @@
 // --wrapper NAME, --tool DECL (any order).
 
 import { isDisablable, isKnownRule } from "./rules.mjs";
-import { TOOL_MODELS } from "./tools.mjs";
+import { TOOL_MODELS, toolModel } from "./tools.mjs";
 import { parseCommandTool, parseRuleMessage, wrapperProblem } from "./guard-env.mjs";
 
 const BUILTIN_TOOLS = new Set([
@@ -54,7 +54,10 @@ for (let i = 0; i < args.length; i++) {
     const parsed = parseCommandTool(value);
     if (parsed.error) {
       problems.push(`tool.command '${value}': ${parsed.error}`);
-    } else if (RESERVED_TOOLS.has(parsed.name)) {
+    } else if (RESERVED_TOOLS.has(parsed.name) || toolModel(parsed.name) !== undefined) {
+      // Modelled tools are named or matched by TOOL_PATTERNS (`mcp__github__…`):
+      // the policy returns undefined for every toolModel() match, so a
+      // declaration under such a name would never be used.
       problems.push(`tool.command '${value}': '${parsed.name}' is a built-in or modelled tool and cannot be redeclared`);
     }
   } else {

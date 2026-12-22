@@ -17,9 +17,7 @@ import { GUARD_VERSION, evaluateToolCall, modeOptions, redact } from "./policy.m
 import { readGuardConfigEnv } from "./guard-env.mjs";
 import { loadRuleSets } from "./rule-sets.mjs";
 import { footerForIntent, intentForRule, ruleMeta } from "./rules.mjs";
-import { SITE, effectiveGitHardening, effectivePolicy } from "./site.mjs";
-
-const KNOWN_MODES = ["strict", "balanced", "off", "none"];
+import { POLICY_MODE_NAMES, SITE, effectiveGitHardening, effectivePolicy } from "./site.mjs";
 
 /**
  * Explain what the guard would decide for one tool call.
@@ -44,19 +42,15 @@ export function explainCall(options = {}) {
   } = options;
   const warnings = [];
   const requestedRaw = String(policy ?? process.env.PI_DOCKERIZED_POLICY ?? "balanced").toLowerCase();
-  if (!KNOWN_MODES.includes(requestedRaw)) {
-    warnings.push(`unknown policy "${requestedRaw}", using "balanced"`);
-  }
   const mode = effectivePolicy(requestedRaw);
-  const requestedGit =
-    gitHardening === undefined
-      ? process.env.PI_DOCKERIZED_GIT_HARDENING === "0"
-        ? "0"
-        : "1"
-      : gitHardening === false || gitHardening === "0"
-        ? "0"
-        : "1";
-  const git = effectiveGitHardening(requestedGit);
+  if (!POLICY_MODE_NAMES.includes(requestedRaw)) {
+    // The mode in force: an unknown name falls back to balanced, raised to the floor.
+    warnings.push(`unknown policy "${requestedRaw}", using "${mode}"`);
+  }
+  // effectiveGitHardening owns the off spellings ("0", false, "false", "off").
+  const git = effectiveGitHardening(
+    gitHardening === undefined ? process.env.PI_DOCKERIZED_GIT_HARDENING : gitHardening,
+  );
   const toolsList = Array.isArray(allowedTools)
     ? allowedTools.map(String).map((name) => name.trim()).filter(Boolean)
     : String(allowedTools ?? process.env.PI_DOCKERIZED_ALLOWED_TOOLS ?? "")

@@ -8,13 +8,16 @@
 // optional site.json once, at load).
 
 import { SITE } from "./site.mjs";
+import { lexCommand } from "./lex.mjs";
 import { commandWrites, expandBraces } from "./shell.mjs";
 import {
   CODE_EXTENSIONS,
+  DEFERRED_RUNNERS,
   DOTENV_TAIL,
   DOTENV_TEMPLATES,
   ENV_FILE_NAME,
   SAFE_KEY_WORDS,
+  SHELL_NAMES,
   baseName,
   commandIndex,
   envFileWord,
@@ -22,6 +25,8 @@ import {
   grepPatternIndex,
   piped,
   secretFileKind,
+  sedScriptExec,
+  sedScriptReads,
   sedWriteFiles,
   segments,
   splitCommands,
@@ -34,21 +39,22 @@ import {
 // credentials src/`): secretNameLeak judges them by position. A project's own
 // `.npmrc` is configuration; the home's is refused by npmrcOutsideProject.
 export const SECRET_PATH_RE =
-  /(^|[\/\s'"=:(])[\w.-]*auth\.json([\s'"\/):;,]|$)|(^|[\/\s'"=:(])trust\.json([\s'"\/):;,]|$)|(^|[\/\s'"=:(])\.mcp-auth([\/\s'"=:;,]|$)|(^|[\/\s'"=:(])\.gitconfig([\s'"\/):;,]|$)|(^|[\/\s'"=:(])\.composio([\/\s'"=:;,]|$)|(^|[\/\s'"=:(])\.ssh(?:\.(?:bak|backup|copy|disabled|old|orig|save|tmp))?(?!\/(?:[^\s'"\/):;]*\.pub|known_hosts2?|authorized_keys2?|allowed_signers)(?![\w.-]))([\/\s'"):;,]|$)|(^|[\/\s'"=:(])\.(?:git-credentials|netrc|aws|kube|gcp)(?:\.(?:bak|backup|copy|disabled|old|orig|save|tmp))?([\s'"\/):;,]|$)|(^|[\/\s'"=:(])\.pypirc(?:\.(?:bak|backup|copy|disabled|old|orig|save|tmp))?(?=[\s'"\/):;,]|$)|(^|[\/\s'"=:(])\.m2\/settings\.xml(?:\.(?:bak|backup|copy|disabled|old|orig|save|tmp))?([\s'"\/):;,]|$)|(^|[\/\s'"=:(])\.gradle\/(?:gradle\.properties|init(?:\.d\/[^\/\s'"):;,]+)?\.gradle)(?:\.(?:bak|backup|copy|disabled|old|orig|save|tmp))?([\s'"\/):;,]|$)|(^|[\/\s'"=:(])\.nuget\/(?:[^\/\s'"=:;,()]+\/)*nuget\.config(?:\.(?:bak|backup|copy|disabled|old|orig|save|tmp))?([\s'"\/):;,]|$)|(^|[\/\s'"=:(])\.docker\/config\.json(?:\.(?:bak|backup|copy|disabled|old|orig|save|tmp))?([\s'"):;,]|$)|(^|[\/\s'"=:(])id_(rsa|dsa|ecdsa|ed25519|ed25519_sk|ecdsa_sk|eddsa)([\s'"\/):;,]|$)|(^|[\/\s'"=:(])\.(?:config\/(?:gh|gcloud|google-chrome[\w-]*|chromium|BraveSoftware|microsoft-edge[\w-]*|vivaldi|opera|pi-guard|claude-guard|rpiv-web-tools)|local\/share\/keyrings|local\/state\/(?:pi|claude)-guard|password-store|mozilla|librewolf|waterfox|thunderbird|keychain)([\/\s'"):;,]|$)|(^|[\/\s'"=:(])\.gnupg(?:\.(?:bak|backup|copy|disabled|old|orig|save|tmp))?(?!\/public-keys\.d(?![\w.-]))([\/\s'"):;,]|$)|\.var\/app\/[^\s'"\/]+\/config\/(?:google-chrome[\w-]*|chromium|BraveSoftware|microsoft-edge[\w-]*|vivaldi|opera)([\/\s'"):;,]|$)|(^|[\/\s'"=:(])\.claude(?:\.json|\/\.credentials\.json)([\s'"):;,]|$)|(^|[\/\s'"=:(])\.(?:(?:bash|zsh|python|psql|mysql|sqlite|node_repl)_history|pgpass|my\.cnf|vault-token)([\s'"):;,]|$)|(^|[\/\s'"=:(])fish_history([\s'"):;,]|$)|[\w.-]\.(?:p12|pfx|jks|keystore)([\s'"):;,]|$)/i;
+  /(^|[\/\s'"=:(<>@,])[\w.-]*auth\.json([\s'"\/):;,@<>]|$)|(^|[\/\s'"=:(<>@,])trust\.json([\s'"\/):;,@<>]|$)|(^|[\/\s'"=:(<>@,])\.mcp-auth([\/\s'"=:;,@<>]|$)|(^|[\/\s'"=:(<>@,])\.gitconfig([\s'"\/):;,@<>]|$)|(^|[\/\s'"=:(<>@,])\.composio([\/\s'"=:;,@<>]|$)|(^|[\/\s'"=:(<>@,])\.ssh(?:\.(?:bak|backup|copy|disabled|old|orig|save|tmp))?(?!\/(?:[^\s'"\/):;]*\.pub|known_hosts2?|authorized_keys2?|allowed_signers)(?![\w.-]))([\/\s'"):;,@<>]|$)|(^|[\/\s'"=:(<>@,])\.(?:git-credentials|netrc|aws|kube|gcp)(?:\.(?:bak|backup|copy|disabled|old|orig|save|tmp))?([\s'"\/):;,@<>]|$)|(^|[\/\s'"=:(<>@,])\.pypirc(?:\.(?:bak|backup|copy|disabled|old|orig|save|tmp))?(?=[\s'"\/):;,@<>]|$)|(^|[\/\s'"=:(<>@,])\.m2\/settings\.xml(?:\.(?:bak|backup|copy|disabled|old|orig|save|tmp))?([\s'"\/):;,@<>]|$)|(^|[\/\s'"=:(<>@,])\.gradle\/(?:gradle\.properties|init(?:\.d\/[^\/\s'"):;,]+)?\.gradle)(?:\.(?:bak|backup|copy|disabled|old|orig|save|tmp))?([\s'"\/):;,@<>]|$)|(^|[\/\s'"=:(<>@,])\.nuget\/(?:[^\/\s'"=:;,()]+\/)*nuget\.config(?:\.(?:bak|backup|copy|disabled|old|orig|save|tmp))?([\s'"\/):;,@<>]|$)|(^|[\/\s'"=:(<>@,])\.docker\/config\.json(?:\.(?:bak|backup|copy|disabled|old|orig|save|tmp))?([\s'"):;,@<>]|$)|(^|[\/\s'"=:(<>@,])id_(rsa|dsa|ecdsa|ed25519|ed25519_sk|ecdsa_sk|eddsa)([\s'"\/):;,@<>]|$)|(^|[\/\s'"=:(<>@,])\.(?:config\/(?:gh|gcloud|google-chrome[\w-]*|chromium|BraveSoftware|microsoft-edge[\w-]*|vivaldi|opera|pi-guard|claude-guard|rpiv-web-tools)|local\/share\/keyrings|local\/state\/(?:pi|claude)-guard|password-store|mozilla|librewolf|waterfox|thunderbird|keychain)([\/\s'"):;,@<>]|$)|(^|[\/\s'"=:(<>@,])\.gnupg(?:\.(?:bak|backup|copy|disabled|old|orig|save|tmp))?(?!\/public-keys\.d(?![\w.-]))([\/\s'"):;,@<>]|$)|\.var\/app\/[^\s'"\/]+\/config\/(?:google-chrome[\w-]*|chromium|BraveSoftware|microsoft-edge[\w-]*|vivaldi|opera)([\/\s'"):;,@<>]|$)|(^|[\/\s'"=:(<>@,])\.claude(?:\.json|\/\.credentials\.json)([\s'"):;,@<>]|$)|(^|[\/\s'"=:(<>@,])\.(?:(?:bash|zsh|python|psql|mysql|sqlite|node_repl)_history|pgpass|my\.cnf|vault-token)([\s'"):;,@<>]|$)|(^|[\/\s'"=:(<>@,])fish_history([\s'"):;,@<>]|$)|[\w.-]\.(?:p12|pfx|jks|keystore)([\s'"):;,@<>]|$)/i;
 
 const LEAK_VERB =
   "cat|tac|less|more|head|tail|grep|egrep|fgrep|rg|sed|awk|cut|strings|xxd|od|" +
   "hexdump|base64|base32|cp|mv|install|scp|rsync|tar|zip|gzip|bzip2|xz|curl|wget|" +
   "nc|ncat|socat|telnet|python[0-9.]*|node|deno|bun|perl|ruby|php|" +
   "sort|nl|rev|tr|split|comm|join|paste|pr|fmt|expand|unexpand|fold|csplit|" +
-  "diff|cmp|xargs|dd|bat|batcat|zcat|zless|zmore|uniq|iconv|column|jq|yq|gojq";
+  "diff|cmp|xargs|dd|bat|batcat|zcat|zless|zmore|uniq|iconv|column|jq|yq|gojq|" +
+  "vi|vim|nvim|view|ex|ed|emacs|nano";
 
 // The subset that prints or copies a file whole (a bare `*key` word after
 // `grep` is a search term far more often than a file).
 const READ_VERB =
   "cat|tac|less|more|head|tail|cp|mv|install|scp|rsync|tar|zip|gzip|bzip2|xz|" +
   "base64|base32|xxd|od|hexdump|strings|dd|python[0-9.]*|node|deno|bun|perl|ruby|php|" +
-  "bat|batcat|zcat|zless|zmore";
+  "bat|batcat|zcat|zless|zmore|vi|vim|nvim|view|ex|ed|emacs|nano";
 
 // A dotenv file by any name (`.env`, `.env.local`, `x/.env.production`), but
 // not its templates (`.env.example`, `.env.sample`, ...) nor direnv's `.envrc`.
@@ -66,19 +72,72 @@ export const DENY_SECRET_PATH = [
  * word is that path (words.mjs, envFileWord).
  */
 export const isDotenv = (word) => DENY_SECRET_PATH[0].test(word) || envFileWord(word);
+const FILE_URL_DOTENV = new RegExp(
+  `file:\\/\\/[^\\s'"|;&<>]*\\.env${DOTENV_TAIL}(?=[\\s'"|;&<>?#]|$)`,
+  "i",
+);
 
 // The home's `.npmrc` (registry tokens), reached through `~`, `$HOME`, an
 // absolute path or a parent directory; and any `.npmrc` once the command
 // leaves the project (`cd ~ && cat .npmrc`). A relative one is the project's.
-const PATH_CHARS = "[\\w.\\/+%-]";
-const HOME_NPMRC_RE = new RegExp(
-  `(^|[\\s'"=:(@<>])(?:(?:~|\\$HOME|\\$\\{HOME\\}|\\/)(?:${PATH_CHARS}*\\/)?|(?:${PATH_CHARS}*\\/)?\\.\\.\\/(?:${PATH_CHARS}*\\/)?)\\.npmrc(?=[\\s'"\\/):;,|&<>]|$)`,
-);
-const ANY_NPMRC_RE = /(^|[\/\s'"=:(@<>])\.npmrc(?=[\s'"\/):;,|&<>]|$)/;
 const CD_AWAY_RE = /(?:^|[;&|(`\n{]\s*)(?:cd|pushd)(?:\s+['"]?(?:~|\$|\/|\.\.|-)|\s*(?:[;&|\n)]|$))/;
+const NPMRC_WORD_RE = /(?:^|[\s'"=:(<>@,])((?:[^\s'"<>|;&(){},]*?\/)?\.npmrc)(?=[\s'"\/):;,|&<>]|$)/g;
+const normalizeAbsolute = (path) => {
+  const parts = [];
+  for (const part of path.split("/")) {
+    if (part === "" || part === ".") continue;
+    if (part === "..") {
+      if (parts.length > 0) parts.pop();
+      continue;
+    }
+    parts.push(part);
+  }
+  return "/" + parts.join("/");
+};
+const underCwd = (path, cwd) => {
+  if (typeof cwd !== "string" || !cwd.startsWith("/")) return false;
+  const normalized = normalizeAbsolute(path);
+  const base = normalizeAbsolute(cwd);
+  return normalized === base || normalized.startsWith(base === "/" ? "/" : `${base}/`);
+};
+// `${HOME%/}`, `${HOME:-…}`, `${PWD}` name the same home/working directory as
+// their bare spellings.
+const normalizeNpmrcCommand = (command) =>
+  command.replace(/\$\{(HOME|PWD)[^}]*\}/g, (_, name) => `$${name}`);
+// The local path of a `file://` URL (`file:///x`, `file://localhost/x`); an
+// authority naming another host is not local (fail closed: undefined).
+const fileUrlLocalPath = (path) => {
+  const rest = path.slice("file://".length);
+  const slash = rest.indexOf("/");
+  const authority = slash < 0 ? rest : rest.slice(0, slash);
+  if (authority !== "" && !/^localhost$/i.test(authority)) return undefined;
+  const local = slash < 0 ? "/" : rest.slice(slash);
+  try {
+    return decodeURIComponent(local);
+  } catch {
+    return local;
+  }
+};
 /** True when a (de-obfuscated) command names an `.npmrc` outside the project. */
-export const npmrcOutsideProject = (command) =>
-  HOME_NPMRC_RE.test(command) || (ANY_NPMRC_RE.test(command) && CD_AWAY_RE.test(command));
+export const npmrcOutsideProject = (command, cwd) => {
+  const cdAway = CD_AWAY_RE.test(command);
+  for (const match of normalizeNpmrcCommand(command).matchAll(NPMRC_WORD_RE)) {
+    let path = match[1];
+    if (/^file:\/\//i.test(path)) {
+      path = fileUrlLocalPath(path);
+      if (path === undefined) return true;
+    }
+    if (/(?:^|\/)\.\.(?:\/|$)/.test(path)) return true;
+    if (path.startsWith("$PWD/") || path.startsWith("${PWD}/")) continue;
+    if (path.startsWith("~") || /^\$(?:HOME|\{HOME\})/.test(path)) return true;
+    if (path.startsWith("/")) {
+      if (cwd === undefined || !underCwd(path, cwd)) return true;
+      continue;
+    }
+    if (cdAway) return true;
+  }
+  return false;
+};
 
 // The lookbehind anchors each name scan to a token start: unanchored, the
 // `[\w.-]*` is retried at every offset and long tokens make it quadratic.
@@ -114,6 +173,13 @@ const PI_RUN =
 // `read NAME`, `export NAME`, `declare NAME`.
 const PI_GUARD_VARIABLE =
   `(?:\\bPI_(?:DOCKERIZED|GUARD)\\w*\\s*\\+?=|\\b(?:printf\\s+-v|read(?:\\s+-\\S+)*|export(?:\\s+-\\S+)*|declare(?:\\s+-\\S+)*|typeset(?:\\s+-\\S+)*|local)\\s+PI_(?:DOCKERIZED|GUARD)\\w*\\b)`;
+// git's environment variables set without `=`, by a name assignment.
+const GIT_VARIABLE_NAME = "GIT_(?:TEMPLATE_DIR|DIR|WORK_TREE|COMMON_DIR|CONFIG_\\w+|CONFIG)";
+const GIT_VARIABLE =
+  `(?:\\b${GIT_VARIABLE_NAME}\\s*\\+?=|\\b(?:printf\\s+-v|read(?:\\s+-\\S+)*|export(?:\\s+-\\S+)*|declare(?:\\s+-\\S+)*|typeset(?:\\s+-\\S+)*|local)\\s+${GIT_VARIABLE_NAME}\\b)`;
+// Config keys that make git run a program (or copy hooks) on the host.
+const UNSAFE_GIT_CONFIG_KEY =
+  "(?:core\\.(?:hookspath|fsmonitor|sshcommand|editor|pager|askpass)|credential\\.helper|gpg\\.(?:ssh\\.)?program|include(?:if)?\\.|diff\\.external|filter\\.[^\\s=]*\\.(?:clean|smudge|process)|init\\.templatedir)";
 
 // Files the host runs later (shell start-up, autostart, user units, SSH
 // logins) and the PATH directory in front of the system: writing them turns
@@ -123,7 +189,7 @@ const PERSIST_TARGET =
   "|\\.config\\/(?:autostart|systemd\\/user|environment\\.d|fish\\/config\\.fish|plasma-workspace\\/(?:env|shutdown)|git\\/(?:config|hooks|attributes))(?![\\w.-])" +
   // The drop-in directories a start-up file sources (Fedora's ~/.bashrc.d).
   "|\\.(?:bashrc|zshrc|bash_profile|profile|zshenv)\\.d(?:\\/|(?![\\w.-]))|\\.ssh\\/rc(?![\\w.-])" +
-  "|\\.local\\/share\\/(?:systemd\\/user|applications)(?![\\w.-])|\\.local\\/bin\\/|authorized_keys2?(?![\\w.-])" +
+  "|\\.local\\/share\\/(?:systemd\\/user|applications)(?![\\w.-])|\\.local\\/bin\\/|\\.ssh\\/authorized_keys2?(?![\\w.-])" +
   "|(?:~|\\$HOME|\\$\\{HOME\\})\\/(?:go\\/)?bin\\/|\\.(?:cargo|bun|deno|volta|pyenv|nvm|golang)\\/(?:[\\w.-]+\\/)*bin\\/)";
 
 /**
@@ -134,7 +200,30 @@ const PERSIST_TARGET =
 let persistencePathRe;
 export function persistencePath(path) {
   persistencePathRe ??= new RegExp(`(?:^|\\/)${PERSIST_TARGET}|${GUARD_TARGET}|(?:^|\\/)\\.local\\/bin\\/`, "i");
-  const p = path.replace(/^(?:\$HOME|\$\{HOME\})(?=\/|$)/, "~");
+  let p = path.replace(/^(?:\$HOME|\$\{HOME\})(?=\/|$)/, "~");
+  for (const home of [...AGENT_HOMES].sort((a, b) => b.length - a.length)) {
+    if (p === home) {
+      p = "~";
+      break;
+    }
+    if (p.startsWith(`${home}/`)) {
+      p = `~${p.slice(home.length)}`;
+      break;
+    }
+  }
+  if (!p.startsWith("~")) p = p.replace(/^(?:\/var)?\/home\/[^\/]+(?=\/|$)/, "~");
+  if (p.startsWith("~/")) {
+    const stack = [];
+    for (const part of p.slice(2).split("/")) {
+      if (part === "" || part === ".") continue;
+      if (part === "..") {
+        if (stack.length > 0) stack.pop();
+        continue;
+      }
+      stack.push(part);
+    }
+    p = `~/${stack.join("/")}`;
+  }
   return persistencePathRe.test(p.endsWith("/") ? p : `${p}/`);
 }
 
@@ -253,8 +342,11 @@ const target = (re) => (TARGET_RULES.add(re), re);
 // The privilege tools are not listed: as a command they are refused outright
 // (program rules below), as an argument (`grep -rn doas docs/`) they are a word.
 // `trap '…' EXIT` runs its quoted argument as a command line later.
+// The shell names are the shared vocabulary (words.mjs): a shell one layer
+// recognises cannot be invisible to the reparser.
+const SHELL_REPARSER_SHELLS = [...SHELL_NAMES].sort((a, b) => b.length - a.length).join("|");
 const SHELL_REPARSER_WORDS =
-  "(?:r?ba|da|z|k|mk|tc|c|a)?sh|ksh93|fish|nu|pwsh|xonsh|tclsh|eval|source|trap|watch|ssh|" +
+  `(?:${SHELL_REPARSER_SHELLS})|eval|source|trap|watch|ssh|` +
   // `xargs` runs what follows it: a shell or interpreter named there counts
   // by its own name; a search it runs (`xargs grep -n 'id_rsa'`) reads no
   // code. Any other command after its plain flags keeps it a reparser.
@@ -350,7 +442,16 @@ const named = (id, ...rules) => {
 const gated = (gate, re) =>
   Object.assign(re, { test: (text) => gate.test(text) && RegExp.prototype.test.call(re, text) });
 /** The rule id of a DENY_BASH (or TARGET_RULES) pattern. */
-export const ruleId = (pattern) => `backstop/${RULE_IDS.get(pattern) ?? "bash"}`;
+/**
+ * The rule id of a DENY_BASH (or TARGET_RULES) pattern. A pattern no `named()`
+ * group registered has no rule id: failing loudly beats recording a refusal
+ * under a rule the docs do not list (`backstop/bash`).
+ */
+export const ruleId = (pattern) => {
+  const id = RULE_IDS.get(pattern);
+  if (id === undefined) throw new Error("ruleId: pattern is not in a named backstop group");
+  return `backstop/${id}`;
+};
 
 // --- writes, judged by what a command writes ----------------------------------
 // The GIT_WRITE_VERB rules find a writer's name anywhere before a protected
@@ -482,9 +583,8 @@ export const DENY_BASH = [
   ...named("system-destroy",
     // Verb rules: `grep -rn 'rm -rf /' docs/` and `echo "never chmod 777 /"`
     // carry the words, they do not run them.
-    verb(/\brm\s+(-[a-zA-Z]+\s+)*-[a-zA-Z]*[rf][a-zA-Z]*\s+\/(\s|$)/),
-    // `/` as the last operand of one rm (`rm -rf build && du -sh /` has none).
-    verb(/\brm\s+[^\n|;&]*\s\/+\s*(?=[;|&\n)]|$)/),
+    // Long flags, reordered flags and a redirect after the operand match too.
+    verb(/\brm\s+(?:[^\n|;&]*\s)?\/+(?=[\s;|&)]|$)/),
     verb(/\brm\s+[^\n|;&]*\s\/\*([\s;|&]|$)/),
     verb(/\brm\s+[^\n|;&]*\/\.\.(\/|$)/),
     // A find that deletes from the root (`find / -name '*.log' -delete`).
@@ -494,7 +594,7 @@ export const DENY_BASH = [
     // Image files (`of=/tmp/pi/test.img`) and the sinks are ordinary.
     /\bdd\b[^|;&]*\bof=\/dev\/(?!(?:null|zero|full|stdout|stderr|tty)(?![\w-])|fd\/|shm\/)/,
     program("shutdown|reboot|halt|poweroff"),
-    verb(/\bchmod\s+(-[a-zA-Z]+\s+)*0?777\s+\/(\s|$)/),
+    verb(/\bchmod\s+(?:(?:-{1,2}[A-Za-z][\w-]*|0?777)\s+)*\/+(?=[\s;|&)]|$)/),
     verb(/\bchmod\s+[^\n|;&]*\s\/\*([\s;|&]|$)/),
     verb(/\bchmod\s+[^\n|;&]*\/\.\.(\/|$)/),
     verb(/\bchown\s+[^\n|;&]*\s\/([\s;|&*]|$)/),
@@ -531,6 +631,7 @@ export const DENY_BASH = [
   ),
   ...named("secret-path",
     target(SECRET_PATH_RE),
+    target(FILE_URL_DOTENV),
   ),
   ...named("key-material",
     // Key files, key-like names and `credentials` read by a command that prints
@@ -668,26 +769,59 @@ export const DENY_BASH = [
     // Config-defined programs, also through `git -c` (inline config).
     // init.templateDir copies hooks into the git dir on `git init`. A plain
     // `git config` read (`--get`, `--list`) only prints the value.
-    /\bgit\b(?!\s+config\s+(?:--(?:show-origin|show-scope|null|includes|no-includes|global|system|local|worktree)\s+)*(?:--get(?:-all|-regexp|-urlmatch)?|-l|--list|get|list)\s)[^\n|;&]*\b(?:core\.(?:hookspath|fsmonitor|sshcommand|editor|pager|askpass)|credential\.helper|gpg\.(?:ssh\.)?program|include(?:if)?\.|diff\.external|filter\.[^\s=]*\.(?:clean|smudge|process)|init\.templatedir)/i,
+    new RegExp(
+      `${PROGRAM_START}(?:[\\w.-]*\\/)*git\\b` +
+        `(?:\\s+(?:-[Cc]|--git-dir|--work-tree|--namespace|--config-env|--super-prefix|--attr-source)(?:=|\\s+)\\S+|\\s+-\\S+)*` +
+        `\\s+config\\b(?!\\s+(?:(?:--(?:show-origin|show-scope|null|includes|no-includes|global|system|local|worktree))\\s+)*(?:--get(?:-all|-regexp|-urlmatch)?|-l|--list|get|list)\\s)` +
+        `[^\\n|;&]*\\b${UNSAFE_GIT_CONFIG_KEY}`,
+      "i",
+    ),
+    // Inline `git -c` config (`git -c core.hooksPath=…`, `--config-env`).
+    new RegExp(
+      `${PROGRAM_START}(?:[\\w.-]*\\/)*git\\b[^\\n|;&]*\\s(?:-c\\s*|--config-env(?:=|\\s+))['"]?${UNSAFE_GIT_CONFIG_KEY}`,
+      "i",
+    ),
+    // `git clone --config core.hooksPath=…` (writes the new repo's config).
+    new RegExp(
+      `${PROGRAM_START}(?:[\\w.-]*\\/)*git\\b[^\\n|;&]*\\s--config(?:=|\\s+)['"]?${UNSAFE_GIT_CONFIG_KEY}`,
+      "i",
+    ),
+    // `git submodule foreach 'git config core.hooksPath …'` runs the command
+    // in every submodule (git runs it through a shell).
+    new RegExp(
+      `${PROGRAM_START}(?:[\\w.-]*\\/)*git\\b[^\\n|;&]*\\bsubmodule\\b[^\\n|;&]*\\bforeach\\b[^\\n|;&]*\\b${UNSAFE_GIT_CONFIG_KEY}`,
+      "i",
+    ),
     // `git init/clone --template` copies a session-written hooks dir into the
     // git dir (also when re-initializing the project's repository), and
     // `--separate-git-dir` moves the git dir where the write tool may reach it.
     new RegExp(
-      `\\bgit\\b(?=[^\\n|;&]*\\b(?:init|clone)\\b)${allOf("\\s--(?:template|separate-git-dir)\\b")}`,
+      `${PROGRAM_START}(?:[\\w.-]*\\/)*git\\b(?=[^\\n|;&]*\\b(?:init|clone)\\b)${allOf("\\s--(?:template|separate-git-dir)\\b")}`,
       "i",
     ),
     // The same through the environment, plus whole config injection
     // (GIT_CONFIG_COUNT/KEY_n/VALUE_n, GIT_CONFIG_GLOBAL, GIT_CONFIG_PARAMETERS).
-    /\bGIT_(?:TEMPLATE_DIR|DIR|WORK_TREE|COMMON_DIR|CONFIG_\w+|CONFIG)\s*=/,
+    new RegExp(GIT_VARIABLE),
     // A program git runs for one transport: `--upload-pack`/`-u` of clone,
     // fetch and ls-remote, `--receive-pack`, `--exec` and the ext:: transport.
-    /\bgit\b[^\n|;&]*(?:\s--(?:upload-pack|receive-pack|exec)\b|\sext::)/i,
-    /\bgit\b(?:\s+-\S+)*\s+(?:clone|fetch|ls-remote|pull)\b[^\n|;&]*\s-u(?:\s+|=|(?=\/))\S/,
+    new RegExp(
+      `${PROGRAM_START}(?:[\\w.-]*\\/)*git\\b[^\\n|;&]*(?:\\s--(?:upload-pack|receive-pack|exec)\\b|\\sext::)`,
+      "i",
+    ),
+    new RegExp(
+      `${PROGRAM_START}(?:[\\w.-]*\\/)*git\\b(?:\\s+-\\S+)*\\s+(?:clone|fetch|ls-remote|pull)\\b[^\\n|;&]*\\s-u(?:\\s+|=|(?=\\/))\\S`,
+    ),
     // Inline `-c` shell aliases and `--config-env` aliases in raw/quoted forms
     // (also when token parsing meets a splitting operator inside the value).
     // Non-shell aliases (`git -c alias.p=push p`) stay ordinary.
-    /\bgit\b[^\n|;&]*\s(?:-c\s*|--config-env(?:=|\s+))['"]?alias\.[^\s=;|&'"]+=['"]*\s*!/i,
-    /\bgit\b[^\n|;&]*\s--config-env(?:=|\s+)['"]?alias\.[^\s=;|&'"]+(?=[\s=;|&'"]|$)/i,
+    new RegExp(
+      `${PROGRAM_START}(?:[\\w.-]*\\/)*git\\b[^\\n|;&]*\\s(?:-c\\s*|--config-env(?:=|\\s+))['"]?alias\\.[^\\s=;|&'"]+=['"]*\\s*!`,
+      "i",
+    ),
+    new RegExp(
+      `${PROGRAM_START}(?:[\\w.-]*\\/)*git\\b[^\\n|;&]*\\s--config-env(?:=|\\s+)['"]?alias\\.[^\\s=;|&'"]+(?=[\\s=;|&'"]|$)`,
+      "i",
+    ),
   ),
   ...named("pi-self",
     // Pi self-management: extensions, MCP servers and Pi itself are installed
@@ -851,9 +985,17 @@ export const findRuns = (command) =>
 // Read by hand: one regex with a back-reference is cubic on a long line.
 const FUNCTION_DEF = /(?<![:\w])([:\w]{1,64})\s{0,8}\(\s{0,8}\)\s{0,8}\{/g;
 export function forkBomb(command) {
+  let budget = command.length + 256;
   for (const def of command.matchAll(FUNCTION_DEF)) {
     const from = def.index + def[0].length;
-    const body = command.slice(from, from + 256).split(/[}\n]/)[0].replace(/\s+/g, "");
+    let to = command.indexOf("}", from);
+    const newline = command.indexOf("\n", from);
+    if (newline !== -1 && (to === -1 || newline < to)) to = newline;
+    if (to === -1) to = command.length;
+    const length = to - from;
+    if (length > budget) return true;
+    budget -= length;
+    const body = command.slice(from, to).replace(/\s+/g, "");
     if (body.includes(`${def[1]}|${def[1]}`) && body.includes("&")) return true;
   }
   return false;
@@ -888,12 +1030,23 @@ export function globSecretKind(word) {
   if (GLOB_CREDENTIAL_PROBES.some((name) => re.test(name)) && aimed("credentials")) return "named";
   if (GLOB_KEY_NAME_PROBES.some((name) => re.test(name)) && aimed("id_rsa_dsa_ecdsa_ed25519")) return "named";
   for (const [kind, suffix, core] of GLOB_KEY_SUFFIX_PROBES) {
-    if (globCanEndWith(base, re, suffix) && aimed(core)) return kind;
+    if (globCanEndWith(base, suffix) && aimed(core)) return kind;
   }
   return undefined;
 }
 
-const secretKind = (word) => secretFileKind(word) ?? globSecretKind(word);
+const DEFAULT_KEY_COPY_BASE =
+  /^id_(?:rsa|dsa|ecdsa|ed25519|eddsa)(?:[._-](?:bak|backup|copy|disabled|old|orig|save|tmp|pem|key|txt))+(?:\.[\w-]+)*$/i;
+const defaultKeyCopyKind = (word) => {
+  if (word.startsWith("-") && !word.includes("=")) return undefined;
+  const base = baseName(word.split(/[=@:,<>]/).pop());
+  if (/\.pub$/i.test(base)) return undefined;
+  return DEFAULT_KEY_COPY_BASE.test(base) ? "named" : undefined;
+};
+const secretKind = (word) => {
+  const plain = word.replace(/^file:\/\//i, "");
+  return secretFileKind(plain) ?? defaultKeyCopyKind(plain) ?? globSecretKind(word);
+};
 
 /**
  * The secret a content filter glob selects (the grep tool's `glob`, passed
@@ -964,24 +1117,28 @@ export function secretNameLeak(command, only = () => true) {
 // `env`/`printenv` with only flags or assignments dumps every variable,
 // provider keys included: `env -0`, `printenv --null`, `env -u X`, `env > f`,
 // `$(env FOO=1)`, also by path or behind a wrapper (`/usr/bin/env`,
-// `command env`). Piped straight into a grep that keeps only a literal name
-// prefix (`env | grep -i '^PI_'`) it prints those variables and no other; a
-// broad pattern (`env | grep KEY`), `-v` or any other reader still dumps.
+// `command env`), and `env`/`watch` running another `env`/`printenv`
+// (`env env`, `env printenv`, `watch printenv`). Piped straight into a grep
+// that keeps only a literal name prefix (`env | grep -i '^PI_'`) it prints
+// those variables and no other; a broad pattern (`env | grep KEY`) or a
+// one-letter prefix (`^A`) still dumps.
 const ENV_WRAPPER = new Set([
   "command", "exec", "nohup", "builtin", "time", "setsid", "busybox", "nice", "timeout", "stdbuf",
 ]);
 const ENV_FLAG = /^--?[A-Za-z0-9][\w-]*(?:=.*)?$/;
 const ENV_ARG_FLAG = /^(?:-[A-Za-z]*[uC]|--unset|--chdir)$/;
-const ENV_NARROW = /^\^[A-Za-z_][A-Za-z0-9_]*$/;
+const ENV_NARROW =
+  /^\^(?:PATH|HOME|PWD|OLDPWD|SHELL|TERM|COLORTERM|USER|LOGNAME|LANG|LANGUAGE|LC_[A-Za-z0-9_]*|TZ|TMPDIR|XDG_[A-Za-z0-9_]*|SHLVL|HOSTNAME|DISPLAY|WAYLAND_DISPLAY|PI_[A-Za-z0-9_]*|NODE_(?:ENV|PATH|OPTIONS)|EDITOR|VISUAL|PAGER)$/i;
+const MAX_ENV_DEPTH = 8;
 const unquoteWords = (text) => words(text).map((w) => w.replace(/^['"]+|['"]+$/g, ""));
 
-/** Index of the env/printenv word when the command is a bare environment dump. */
-function envDumpIndex(list) {
+/** Index of the env/printenv/watch word (past wrappers), else -1. */
+function envDumpStart(list) {
   let i = 0;
   for (; i < list.length; i++) {
     const word = list[i];
     const name = baseName(word);
-    if (name === "env" || name === "printenv") break;
+    if (name === "env" || name === "printenv" || name === "watch") return i;
     if (
       /^[A-Za-z_]\w*=/.test(word) ||
       ENV_WRAPPER.has(name) ||
@@ -992,23 +1149,87 @@ function envDumpIndex(list) {
     }
     return -1;
   }
-  if (i >= list.length) return -1;
-  const rest = list.slice(i + 1);
-  for (let k = 0; k < rest.length; k++) {
-    const w = rest[k];
+  return -1;
+}
+
+/** True when `printenv` (with its options) prints the whole environment. */
+function printenvDumps(list, start) {
+  for (let k = start + 1; k < list.length; k++) {
+    const w = list[k];
     if (/^\d*>>?$|^\d*<$/.test(w)) {
-      k++; // a redirect and its target
+      k++; // redirect target
       continue;
     }
-    if (w === "-S" || w.startsWith("--split-string")) return -1; // runs a command line
-    if (ENV_ARG_FLAG.test(w)) {
-      k++; // -u NAME, -C DIR, --unset NAME
-      continue;
-    }
-    if (w === "--" || ENV_FLAG.test(w) || /^[A-Za-z_]\w*=/.test(w)) continue;
-    return -1; // an operand: `printenv NAME`, `env FOO=1 cmd`
+    if (w === "--") return k + 1 >= list.length;
+    if (w.startsWith("-") && w !== "-") continue; // printenv has no value options
+    return false; // a variable name narrows it
   }
-  return i;
+  return true;
+}
+
+/** True when `watch` runs an env/printenv dump as its command. */
+function watchDumps(list, start, depth) {
+  let j = start + 1;
+  for (; j < list.length; j++) {
+    const w = list[j];
+    if (/^\d*>>?$|^\d*<$/.test(w)) {
+      j++;
+      continue;
+    }
+    if (w === "--") {
+      j++;
+      break;
+    }
+    // -n/--interval and -q/--equexit take a value (separate or attached).
+    if (w === "-n" || w === "--interval" || w === "-q" || w === "--equexit") {
+      j++;
+      continue;
+    }
+    if (/^--(?:interval|equexit)=/.test(w) || /^-[A-Za-z]*[nq]./.test(w)) continue;
+    if (w.startsWith("-") && w !== "-") continue;
+    break;
+  }
+  if (j >= list.length) return false;
+  return envDumpList(list.slice(j), depth + 1);
+}
+
+/** True when `env` itself (with options and the command it runs) dumps all. */
+function envDumps(list, start, depth) {
+  let j = start + 1;
+  for (; j < list.length; j++) {
+    const w = list[j];
+    if (/^\d*>>?$|^\d*<$/.test(w)) {
+      j++;
+      continue;
+    }
+    if (w === "--") {
+      j++;
+      break;
+    }
+    if (w === "-S" || w === "--split-string") {
+      j++; // the split string is the next word
+      continue;
+    }
+    if (/^--split-string=/.test(w) || /^-S./.test(w)) continue;
+    if (ENV_ARG_FLAG.test(w)) {
+      j++; // -u NAME, -C DIR, --unset NAME, --chdir DIR
+      continue;
+    }
+    if (ENV_FLAG.test(w) || /^[A-Za-z_]\w*=/.test(w)) continue;
+    break; // an operand is the command env runs
+  }
+  if (j >= list.length) return true; // env alone (or with only options/assignments)
+  return envDumpList(list.slice(j), depth + 1);
+}
+
+function envDumpList(list, depth = 0) {
+  if (depth > MAX_ENV_DEPTH) return true;
+  const at = envDumpStart(list);
+  if (at < 0) return false;
+  const name = baseName(list[at]);
+  if (name === "printenv") return printenvDumps(list, at);
+  if (name === "watch") return watchDumps(list, at, depth);
+  return envDumps(list, at, depth);
 }
 
 /** True when the segment is a grep keeping only lines by a literal prefix. */
@@ -1055,11 +1276,9 @@ export function envDump(command) {
   for (let i = 0; i < segs.length; i++) {
     const seg = segs[i];
     const list = unquoteWords(seg.text);
-    const at = envDumpIndex(list);
-    if (at < 0) continue;
-    const opts = list.slice(at + 1);
+    if (!envDumpList(list)) continue;
     // `-0`/`--null` makes one NUL-separated blob a line-wise grep cannot narrow.
-    const blob = opts.some((w) => w === "--null" || /^-[A-Za-z]*0/.test(w));
+    const blob = list.some((w) => w === "--null" || /^-[A-Za-z]*0/.test(w));
     const next = segs[i + 1];
     const narrowed =
       !blob && piped(seg) && next !== undefined && narrowGrep(unquoteWords(next.text));
@@ -1080,9 +1299,128 @@ const SECRET_VAR =
 const SECRET_EXPANSION = new RegExp(
   `\\$(?:${SECRET_VAR}(?![A-Za-z0-9_])|\\{${SECRET_VAR}(?![A-Za-z0-9_])(?!:?\\+))`,
 );
+const SECRET_VAR_NAME = new RegExp(`^(?:${SECRET_VAR})$`);
 const PRINTS_ONLY = /^(?:echo|printf|print)$/;
 const READS_PASSWORD = /\s--(?:password-stdin|with-token|token-stdin)\b|\blogin\b[^\n]*\s-p\s*-(?=\s|$)/;
 const FILE_REDIRECT = /(?:^|[^<>&\d])\d*>>?\s*(?!&|\/dev\/(?:std(?:out|err)|tty|fd\/)|\s)\S/;
+
+// --- bounded same-command taint --------------------------------------------
+// A variable assigned from a secret-named variable or a credential-printing
+// substitution keeps that taint through chained assignments and indirect
+// references (`X=$GITHUB_TOKEN; echo "$X"`, `ref=T; echo "${!ref}"`).
+// Literal name assignments (`ref=T`) are remembered so `${!ref}` resolves one
+// level; lists are bounded and each segment is read once.
+const TAINT_LIMIT = 64;
+const SIMPLE_NAME_RE = /^[A-Za-z_]\w*$/;
+const TAINT_REF_RE = /\$(?:\{!([A-Za-z_]\w*)|\{([A-Za-z_]\w*)|([A-Za-z_]\w*))/g;
+
+/** Leading `NAME=RHS` assignments of one segment (declaration builtins included). */
+function segmentAssignments(text) {
+  const out = [];
+  let i = 0;
+  const skipSpace = () => {
+    while (i < text.length && /\s/.test(text[i])) i++;
+  };
+  skipSpace();
+  const decl = /^(?:export|declare|local|typeset|readonly)\b/.exec(text.slice(i));
+  if (decl) {
+    i += decl[0].length;
+    for (;;) {
+      skipSpace();
+      if (text[i] !== "-") break;
+      while (i < text.length && !/\s/.test(text[i])) i++;
+    }
+  }
+  while (i < text.length) {
+    skipSpace();
+    const match = /^([A-Za-z_]\w*)=/.exec(text.slice(i));
+    if (!match) break;
+    const name = match[1];
+    i += match[0].length;
+    const start = i;
+    let quote = "";
+    while (i < text.length) {
+      const c = text[i];
+      if (quote) {
+        if (c === quote) quote = "";
+        else if (quote === '"' && c === "\\" && i + 1 < text.length) i++;
+        i++;
+      } else if (c === "'" || c === '"') {
+        quote = c;
+        i++;
+      } else if (c === "\\" && i + 1 < text.length) i += 2;
+      else if (/[\s;&|<>]/.test(c)) break;
+      else i++;
+    }
+    out.push({ name, rhs: text.slice(start, i) });
+  }
+  return out;
+}
+
+/** The taint value of a variable used in `text`, direct or through `${!name}`. */
+function taintReferences(text, tainted, literals, secretNames) {
+  for (const match of text.matchAll(TAINT_REF_RE)) {
+    const name = match[1] ?? match[2] ?? match[3];
+    if (name === undefined) continue;
+    if (match[1] !== undefined) {
+      const target = literals.get(name);
+      if (target !== undefined) {
+        if (tainted.has(target)) return tainted.get(target);
+        if (secretNames && SECRET_VAR_NAME.test(target)) return true;
+      }
+      continue;
+    }
+    // `${VAR:+alt}`/`${VAR+alt}` only tests presence: prints no value.
+    if (match[2] !== undefined) {
+      const after = match.index + match[0].length;
+      if (text[after] === "+" || (text[after] === ":" && text[after + 1] === "+")) continue;
+    }
+    if (tainted.has(name)) return tainted.get(name);
+  }
+  return undefined;
+}
+
+/** Assign one segment's leading variables, propagating or clearing taint. */
+function applyTaintAssignments(text, tainted, literals, secretNames) {
+  for (const { name, rhs } of segmentAssignments(text)) {
+    const value = (secretNames && SECRET_EXPANSION.test(rhs)) || taintReferences(rhs, tainted, literals, secretNames);
+    if (value) {
+      if (tainted.size < TAINT_LIMIT || tainted.has(name)) tainted.set(name, value);
+    } else tainted.delete(name);
+    if (SIMPLE_NAME_RE.test(rhs)) {
+      if (literals.size < TAINT_LIMIT || literals.has(name)) literals.set(name, rhs);
+    } else literals.delete(name);
+  }
+}
+
+function secretTaintPrint(command) {
+  if (!command.includes("=")) return false;
+  if (
+    !SECRET_EXPANSION.test(command) &&
+    !command.includes("${!") &&
+    !/[A-Z][A-Z0-9_]*(?:API_?KEY|TOKEN|SECRET|PASSWORD|PASSWD|PAT|CREDENTIALS?)\b/.test(command)
+  ) {
+    return false;
+  }
+  const tainted = new Map();
+  const literals = new Map();
+  const segs = segments(command);
+  for (let i = 0; i < segs.length; i++) {
+    const seg = segs[i];
+    if (seg.text.includes("=")) applyTaintAssignments(seg.text, tainted, literals, true);
+    if (tainted.size === 0 && literals.size === 0) continue;
+    const list = words(seg.text);
+    const ci = commandIndex(list);
+    if (ci < 0) continue;
+    const name = baseName(list[ci]);
+    if (!PRINTS_ONLY.test(name) && name !== "eval") continue;
+    if (FILE_REDIRECT.test(seg.text)) continue;
+    const next = segs[i + 1];
+    if (piped(seg) && next !== undefined && READS_PASSWORD.test(next.text)) continue;
+    if (taintReferences(seg.text, tainted, literals, true)) return true;
+  }
+  return false;
+}
 
 // Text filters that print what they read: a credential handed to one as a
 // here-string or in a here-document that expands it is shown (`sed p <<<
@@ -1118,6 +1456,7 @@ function secretFedToFilter(command) {
 
 /** True when the command prints a variable named like a credential. */
 export function secretVarPrint(command) {
+  if (secretTaintPrint(command)) return true;
   if (!SECRET_EXPANSION.test(command)) return false;
   if (secretFedToFilter(command)) return true;
   const segs = segments(command);
@@ -1182,8 +1521,25 @@ function afterLeadingOptions(list) {
 /** The program of a command that prints a stored credential to the session, or undefined. */
 export function credentialPrint(command) {
   const segs = segments(command);
+  const tainted = new Map();
+  const literals = new Map();
   for (let i = 0; i < segs.length; i++) {
     const seg = segs[i];
+    if (seg.text.includes("=")) applyTaintAssignments(seg.text, tainted, literals, false);
+    if (tainted.size > 0) {
+      const list = words(seg.text);
+      const ci = commandIndex(list);
+      const name = ci < 0 ? "" : baseName(list[ci]);
+      const prints =
+        PRINTS_ONLY.test(name) || name === "eval" || (seg.text.includes("<<<") && ECHOING_FILTER.test(name));
+      if (prints && !FILE_REDIRECT.test(seg.text)) {
+        const next = segs[i + 1];
+        if (!(piped(seg) && next !== undefined && READS_PASSWORD.test(next.text))) {
+          const printer = taintReferences(seg.text, tainted, literals, false);
+          if (printer) return printer;
+        }
+      }
+    }
     const list = words(seg.text);
     const ci = commandIndex(list);
     if (ci < 0) continue;
@@ -1200,7 +1556,14 @@ export function credentialPrint(command) {
       const oi = commandIndex(outerList);
       // (A here-string hands it to a reader: `cat <<< "$(gh auth token)"`.)
       const shown = outer.text.includes("<<<") || (oi >= 0 && PRINTS_ONLY.test(baseName(outerList[oi])));
-      if (!shown) continue;
+      if (!shown) {
+        const assignment = /(?:^|\s)([A-Za-z_]\w*)=[^\s]*$/.exec(outer.text.trimEnd());
+        if (assignment && tainted.size < 32) {
+          tainted.set(assignment[1], name);
+          literals.delete(assignment[1]);
+        }
+        continue;
+      }
     }
     return name;
   }
@@ -1238,6 +1601,32 @@ const CONFIG_FILE_OPT = new Set(["-f", "--file", "--blob"]);
 const CONFIG_WRITE_OPT = new Set(["--add", "--replace-all", "--unset", "--unset-all"]);
 const CONFIG_STRUCTURAL_OPT = new Set(["-e", "--edit", "--rename-section", "--remove-section"]);
 const CONFIG_READ_OPT = /^(?:--get(?:-all|-regexp|-urlmatch|-color|-colorbool)?|-l|--list)$/;
+const CONFIG_LONG_OPTIONS = [
+  "global", "system", "local", "worktree", "file", "blob", "type", "default", "comment", "value",
+  "bool", "int", "bool-or-int", "path", "expiry-date", "no-type", "null", "name-only", "includes",
+  "no-includes", "show-origin", "show-scope", "get", "get-all", "get-regexp", "get-urlmatch",
+  "get-color", "get-colorbool", "add", "replace-all", "unset", "unset-all", "rename-section",
+  "remove-section", "edit", "list", "fixed-value", "no-fixed-value",
+];
+
+/** Resolve an unambiguous `--long` abbreviation as git's parse-options does. */
+const resolveLongOption = (name, options) => {
+  if (options.includes(name)) return name;
+  let match;
+  for (const option of options) {
+    if (!option.startsWith(name)) continue;
+    if (match !== undefined) return undefined; // ambiguous
+    match = option;
+  }
+  return match;
+};
+const configLongOption = (word) => {
+  const eq = word.indexOf("=");
+  const raw = eq < 0 ? word : word.slice(0, eq);
+  if (!raw.startsWith("--")) return raw;
+  const resolved = resolveLongOption(raw.slice(2), CONFIG_LONG_OPTIONS);
+  return resolved === undefined ? raw : `--${resolved}`;
+};
 const CONFIG_SUBCOMMANDS = {
   get: "read",
   list: "read",
@@ -1300,9 +1689,20 @@ function inlineConfigVerdict(spec, option, configEnv) {
 }
 
 /** Why one `git ... config ...` word list is a forbidden write, or undefined. */
-function gitConfigVerdict(words) {
-  let i = words.findIndex((w) => w === "git" || w.endsWith("/git"));
+function gitConfigVerdict(words, depth = 0) {
+  if (depth > 3) return undefined;
+  let i = commandIndex(words);
   if (i < 0) return undefined;
+  if (DEFERRED_RUNNERS.has(baseName(words[i]))) {
+    const inner = expandRunnerTail(words.slice(i + 1));
+    for (let k = 0; k < inner.length; k++) {
+      if (!isGitWord(inner[k])) continue;
+      const hit = gitConfigVerdict(inner.slice(k), depth + 1);
+      if (hit) return hit;
+    }
+    return undefined;
+  }
+  if (baseName(words[i]) !== "git") return undefined;
   for (i++; i < words.length && words[i].startsWith("-"); i++) {
     const word = words[i];
     if (word === "-c") {
@@ -1337,14 +1737,15 @@ function gitConfigVerdict(words) {
   const rest = words.slice(i + 1);
   for (let k = 0; k < rest.length; k++) {
     const w = rest[k];
-    const flag = w.replace(/=.*/, "");
+    const flag = configLongOption(w);
     if (CONFIG_STRUCTURAL_OPT.has(flag)) kind = "structural";
     else if (CONFIG_WRITE_OPT.has(flag)) kind = kind === "structural" ? kind : "write";
     else if (CONFIG_FILE_OPT.has(flag)) {
       file = true;
       if (!w.includes("=")) k++;
-    } else if (CONFIG_OPT_WITH_ARG.has(w)) k++;
-    else if (CONFIG_READ_OPT.test(flag)) explicitRead = true;
+    } else if (CONFIG_OPT_WITH_ARG.has(flag)) {
+      if (!w.includes("=")) k++;
+    } else if (CONFIG_READ_OPT.test(flag)) explicitRead = true;
     else if (!w.startsWith("-")) positional.push(w);
   }
   if (positional.length > 0 && CONFIG_SUBCOMMANDS[positional[0]]) {
@@ -1383,50 +1784,205 @@ export function gitConfigWrite(command) {
 // read-only `.git`, so it is refused too for `setting.git_readonly=false`.
 // Only `git` in command position counts (`echo git clean -f` is prose), past
 // the wrappers and shell keywords words.mjs already skips (`if`, `while`, `!`).
-const PUSH_REWRITE_FLAG =
-  /^(?:--force(?:-with-lease(?:=.*)?|-if-includes)?|--mirror|--delete|--prune|-[A-Za-z]*[fd][A-Za-z]*)$/;
+// Destructive long options accept git's unambiguous abbreviations (`--forc`,
+// `--ha`, `--force-w`, `--mirr`, ...): each subcommand has its option list,
+// matched like git's parse-options.
+const CLEAN_LONG = [
+  "quiet", "no-quiet", "dry-run", "no-dry-run", "force", "no-force",
+  "interactive", "no-interactive", "exclude",
+];
+const RESET_LONG = [
+  "quiet", "no-quiet", "no-refresh", "refresh", "mixed", "soft", "hard", "merge", "keep",
+  "recurse-submodules", "no-recurse-submodules", "patch", "no-patch", "auto-advance", "no-auto-advance",
+  "unified", "inter-hunk-context", "intent-to-add", "no-intent-to-add",
+  "pathspec-from-file", "no-pathspec-from-file", "pathspec-file-nul", "no-pathspec-file-nul",
+];
+const PUSH_LONG = [
+  "verbose", "no-verbose", "quiet", "no-quiet", "repo", "no-repo", "all", "no-all",
+  "branches", "no-branches", "mirror", "no-mirror", "delete", "no-delete", "tags", "no-tags",
+  "dry-run", "no-dry-run", "porcelain", "no-porcelain", "force", "no-force",
+  "force-with-lease", "no-force-with-lease", "force-if-includes", "no-force-if-includes",
+  "recurse-submodules", "no-recurse-submodules", "thin", "no-thin", "receive-pack", "no-receive-pack",
+  "exec", "no-exec", "set-upstream", "no-set-upstream", "progress", "no-progress",
+  "prune", "no-prune", "no-verify", "verify", "follow-tags", "no-follow-tags",
+  "signed", "no-signed", "atomic", "no-atomic", "push-option", "no-push-option", "ipv4", "ipv6",
+];
+const PUSH_VALUE_LONG = new Set(["repo", "receive-pack", "exec", "push-option", "recurse-submodules"]);
+
+function gitLongName(word, options) {
+  if (!word.startsWith("--") || word === "--") return undefined;
+  const eq = word.indexOf("=");
+  const name = eq < 0 ? word.slice(2) : word.slice(2, eq);
+  if (name === "") return undefined;
+  if (options.includes(name)) return name;
+  let match;
+  for (const option of options) {
+    if (!option.startsWith(name)) continue;
+    if (match !== undefined) return undefined; // ambiguous abbreviation
+    match = option;
+  }
+  return match;
+}
+
 // Runners that execute their argument as a command line, so `git` need not be
 // in command position: `watch 'git clean -fdx'`, `tmux new -d '…'`,
 // `flock /tmp/l git clean -fdx`. `xargs`, `env`, `time` and `nohup` are
 // wrappers already (words.mjs), and `ssh` runs on the remote, not here.
-const DEFERRED_RUNNERS = new Set(["watch", "tmux", "screen", "flock", "parallel"]);
+// DEFERRED_RUNNERS is the shared set (words.mjs).
+const isGitWord = (w) => w === "git" || w.endsWith("/git");
+// Re-split a runner's command line (quoted strings keep their config specs).
+const expandRunnerTail = (tokens) => {
+  const out = [];
+  for (const w of tokens) {
+    if (/\s/.test(w) && !/^[A-Za-z0-9_.-]+=/.test(w)) out.push(...gitArgWords(w));
+    else out.push(w);
+  }
+  return out;
+};
 
-/** Index of `git` in a word list: the command word, or a runner's argument. */
+/** Index of `git` in a word list: the command word, or a find's -exec. */
 function gitIndex(list) {
   const i = commandIndex(list);
   if (i < 0) return -1;
   if (baseName(list[i]) === "git") return i;
-  const isGit = (w) => w === "git" || w.endsWith("/git");
-  if (DEFERRED_RUNNERS.has(baseName(list[i]))) return list.findIndex((w, k) => k > i && isGit(w));
+  if (DEFERRED_RUNNERS.has(baseName(list[i]))) return list.findIndex((w, k) => k > i && isGitWord(w));
   // `find … -exec git clean -fdx {} +` runs git on every match.
   const exec = list.findIndex((w, k) => k > i && FIND_EXEC.test(w));
-  return exec !== -1 && isGit(list[exec + 1] ?? "") ? exec + 1 : -1;
+  return exec !== -1 && isGitWord(list[exec + 1] ?? "") ? exec + 1 : -1;
+}
+
+// `git clean` deletes untracked files only while `-f`/`--force` stands and
+// `-n`/`--dry-run` does not. Exported so destructive.mjs parses the same
+// `--no-force` / `--no-dry-run` cancellation as the backstop (Q15).
+export function gitCleanVerdict(rest) {
+  let force = false;
+  let dryRun = false;
+  for (let k = 0; k < rest.length; k++) {
+    const w = rest[k];
+    if (w === "--") break;
+    if (w.startsWith("--")) {
+      const name = gitLongName(w, CLEAN_LONG);
+      if (name === "force") force = true;
+      else if (name === "no-force") force = false;
+      else if (name === "dry-run") dryRun = true;
+      else if (name === "no-dry-run") dryRun = false;
+      else if (name === "exclude" && !w.includes("=")) k++; // pattern value, even if it starts with '-'
+      continue;
+    }
+    if (!w.startsWith("-") || w === "-") continue;
+    const cluster = w.slice(1);
+    for (let j = 0; j < cluster.length; j++) {
+      const ch = cluster[j];
+      if (ch === "n") dryRun = true;
+      else if (ch === "f") force = true;
+      else if (ch === "e") {
+        if (j + 1 === cluster.length) k++; // -e PATTERN (the pattern may be -n)
+        break; // attached rest is the exclude pattern
+      }
+    }
+  }
+  return force && !dryRun ? "git clean -f (deletes untracked files on the host)" : undefined;
+}
+
+function resetVerdict(rest) {
+  for (const w of rest) {
+    if (w === "--") break;
+    if (!w.startsWith("--")) continue;
+    if (gitLongName(w, RESET_LONG) === "hard") return "git reset --hard (discards uncommitted changes)";
+  }
+  return undefined;
+}
+
+function pushVerdict(rest) {
+  let dryRun = false;
+  let rewrite = false;
+  for (let k = 0; k < rest.length; k++) {
+    const w = rest[k];
+    if (w === "--") break;
+    if (w.startsWith("--")) {
+      const name = gitLongName(w, PUSH_LONG);
+      if (name === "dry-run") dryRun = true;
+      else if (["force", "force-with-lease", "force-if-includes", "mirror", "delete", "prune"].includes(name)) {
+        rewrite = true;
+      }
+      if (!w.includes("=") && name !== undefined && PUSH_VALUE_LONG.has(name)) k++;
+      continue;
+    }
+    if (w.startsWith("-") && w !== "-") {
+      const cluster = w.slice(1);
+      for (let j = 0; j < cluster.length; j++) {
+        const ch = cluster[j];
+        if (ch === "n") dryRun = true;
+        else if (ch === "f" || ch === "d") rewrite = true;
+        else if (ch === "o") {
+          if (j + 1 === cluster.length) k++; // push-option value
+          break;
+        }
+      }
+      continue;
+    }
+    if (/^[+:]/.test(w)) rewrite = true; // forced refspec +branch or :branch
+  }
+  if (dryRun) return undefined;
+  return rewrite ? "a forced, mirroring or deleting git push (rewrites the remote)" : undefined;
 }
 
 /** Why one word list is a destructive git command, or undefined. */
-function gitDestructiveVerdict(words) {
+function gitDestructiveVerdict(words, depth = 0) {
+  if (depth > 3) return undefined;
+  const ci = commandIndex(words);
+  if (ci >= 0 && DEFERRED_RUNNERS.has(baseName(words[ci]))) {
+    const inner = expandRunnerTail(words.slice(ci + 1));
+    for (let k = 0; k < inner.length; k++) {
+      if (!isGitWord(inner[k])) continue;
+      const hit = gitDestructiveVerdict(inner.slice(k), depth + 1);
+      if (hit) return hit;
+    }
+    return undefined;
+  }
   let i = gitIndex(words);
   if (i < 0) return undefined;
+  const aliases = new Map();
+  const inline = [];
   for (i++; i < words.length && words[i].startsWith("-"); i++) {
-    if (GIT_OPT_WITH_ARG.has(words[i])) i++;
+    const w = words[i];
+    if (w === "-c") {
+      const spec = words[++i];
+      if (spec !== undefined) {
+        inline.push(spec);
+        const m = /^alias\.([A-Za-z0-9_.-]+)=(.*)$/i.exec(spec.replace(/^['"]+|['"]+$/g, ""));
+        if (m) aliases.set(m[1], m[2]);
+      }
+      continue;
+    }
+    if (w.startsWith("-c") && !w.startsWith("--")) {
+      const spec = w.slice(2);
+      inline.push(spec);
+      const m = /^alias\.([A-Za-z0-9_.-]+)=(.*)$/i.exec(spec.replace(/^['"]+|['"]+$/g, ""));
+      if (m) aliases.set(m[1], m[2]);
+      continue;
+    }
+    if (GIT_OPT_WITH_ARG.has(w)) i++;
   }
   const sub = words[i];
   const rest = words.slice(i + 1);
-  const short = (letter) => rest.some((w) => new RegExp(`^-[A-Za-z]*${letter}`).test(w));
-  if (sub === "clean") {
-    const force = rest.includes("--force") || short("f");
-    const dryRun = rest.includes("--dry-run") || short("n");
-    return force && !dryRun ? "git clean -f (deletes untracked files on the host)" : undefined;
-  }
-  if (sub === "reset" && rest.includes("--hard")) {
-    return "git reset --hard (discards uncommitted changes)";
-  }
-  if (sub === "push") {
-    if (rest.includes("--dry-run") || rest.includes("-n")) return undefined;
-    if (rest.some((w) => PUSH_REWRITE_FLAG.test(w) || /^[+:]/.test(w))) {
-      return "a forced, mirroring or deleting git push (rewrites the remote)";
+  if (sub === undefined) return undefined;
+  if (aliases.has(sub)) {
+    const value = aliases.get(sub);
+    if (typeof value === "string" && !value.startsWith("!")) {
+      const expanded = gitArgWords(value);
+      if (expanded.length > 0) {
+        return gitDestructiveVerdict(
+          ["git", ...inline.flatMap((spec) => ["-c", spec]), ...expanded, ...rest],
+          depth + 1,
+        );
+      }
     }
+    return undefined;
   }
+  if (sub === "clean") return gitCleanVerdict(rest);
+  if (sub === "reset") return resetVerdict(rest);
+  if (sub === "push") return pushVerdict(rest);
   return undefined;
 }
 
@@ -1436,12 +1992,7 @@ function gitDestructiveVerdict(words) {
  */
 export function gitDestructive(command) {
   for (const segment of splitCommands(command)) {
-    const words = segment
-      .trim()
-      .split(/\s+/)
-      .filter(Boolean)
-      .map((w) => w.replace(/^['"]+|['"]+$/g, ""));
-    const verdict = gitDestructiveVerdict(words);
+    const verdict = gitDestructiveVerdict(gitArgWords(segment));
     if (verdict) return verdict;
   }
   return undefined;
@@ -1518,6 +2069,7 @@ function inGitMessageCommand(command, offset, outside) {
 // for GitHub, no file of this machine. `--body-file` names one and is judged.
 const GH_TEXT_COMMANDS = new Set(["pr", "issue", "release", "discussion"]);
 const GH_TEXT_RE = /(\s(?:-[tbn]|--title|--body|--notes)(?:=|\s+))('[^']*'|"[^"$`\\]*")/g;
+const GIT_GREP_RE = /([ \t](?:--grep(?:-reflog)?(?:=|[ \t]+)|-[SG](?:[ \t]+|=)?))('[^'\n]*'|"(?:[^"$`\\\n]|\\[^\n])*"|[^\s;&|<>'"()`$\\]+)/g;
 
 /** True when the command before `offset` is `gh <pr|issue|release|discussion> ...`. */
 function inGhTextCommand(command, offset, outside) {
@@ -1532,6 +2084,33 @@ function inGhTextCommand(command, offset, outside) {
   return GH_TEXT_COMMANDS.has(list[i]);
 }
 
+/** True when the command before `offset` is `git log/rev-list --grep …`. */
+function inGitLogCommand(command, offset, outside) {
+  let start = offset;
+  while (start > 0 && !(outside[start - 1] === 1 && COMMAND_SEPARATOR.test(command[start - 1]))) start--;
+  const list = command.slice(start, offset).trim().split(/\s+/).filter(Boolean);
+  let i = commandIndex(list);
+  if (i < 0 || baseName(list[i]) !== "git") return false;
+  for (i++; i < list.length && list[i].startsWith("-"); i++) {
+    if (GIT_OPT_WITH_ARG.has(list[i])) i++;
+  }
+  if (list.slice(i + 1).includes("--")) return false;
+  return ["log", "rev-list", "show", "whatchanged"].includes(list[i]);
+}
+
+/** Empty the `--grep`/-S/-G pattern of a git log command: a commit-message search. */
+function blankGitGrep(input) {
+  if (!/(?:--grep(?:-reflog)?|(?:^|[ \t])-[SG])(?:=|[ \t]|$)/.test(input)) return input;
+  const outside = unquotedMap(input);
+  if (!outside) return input;
+  return input.replace(GIT_GREP_RE, (match, flag, _value, offset) => {
+    const flagAt = offset + 1;
+    if (outside[flagAt] !== 1) return match;
+    if (!inGitLogCommand(input, flagAt, outside)) return match;
+    return `${flag}_`;
+  });
+}
+
 /** The command with plain-text git commit/tag messages and gh titles/bodies emptied. */
 // A command the line itself redefines (`git(){ eval "$3"; }`, `alias
 // git='bash -c'`, `hash -p /bin/sh cat`, `enable -f`): its arguments may be
@@ -1542,7 +2121,8 @@ export const REDEFINES_COMMAND =
 export function blankGitMessages(input) {
   const git = /\s(?:-[A-Za-z]*m|--message)/.test(input);
   const gh = /(?:^|[\s;&|(/])gh\s/.test(input) && /\s(?:-[tbn]|--title|--body|--notes)[=\s]/.test(input);
-  if (!git && !gh) return input;
+  const grep = /(?:--grep(?:-reflog)?|(?:^|[ \t])-[SG])(?:=|[ \t]|$)/.test(input);
+  if (!git && !gh && !grep) return input;
   if (REDEFINES_COMMAND.test(input)) return input;
   let candidates = 0;
   // A here-document message first: what precedes it is read like any command.
@@ -1564,10 +2144,12 @@ export function blankGitMessages(input) {
     if (!inCommand(source, offset, map)) return match;
     return `${flag}${text[0]}${text[0]}`;
   };
-  const out = git ? command.replace(GIT_MESSAGE_RE, blank(command, outside, inGitMessageCommand)) : command;
-  if (!gh) return out;
-  const map = out === command ? outside : unquotedMap(out);
-  return map ? out.replace(GH_TEXT_RE, blank(out, map, inGhTextCommand)) : out;
+  let out = git ? command.replace(GIT_MESSAGE_RE, blank(command, outside, inGitMessageCommand)) : command;
+  if (gh) {
+    const map = out === command ? outside : unquotedMap(out);
+    if (map) out = out.replace(GH_TEXT_RE, blank(out, map, inGhTextCommand));
+  }
+  return grep ? blankGitGrep(out) : out;
 }
 
 // --- text a command only carries -----------------------------------------------
@@ -1657,10 +2239,208 @@ const GREP_VALUE_OPTION =
   /^(?:-[A-Za-z]*[efgtTmABCdDM]|--(?:file|label|include|exclude[\w-]*|glob|iglob|type[\w-]*|max-count|after-context|before-context|context|devices|directories|colou?r|regexp|binary-files|max-depth|pre|pre-glob|sort|sortr|encoding|engine|threads|path-separator|replace|max-columns|max-filesize|ignore-file|field-[\w-]+))$/;
 // `printf -v NAME` stores its text in a variable, read later as a word.
 const ECHO_COMMAND = /(?:echo|printf(?![ \t]+(?:--[ \t]+)?-v))(?=[ \t])/y;
+const ECHO_QUOTED_TEXT = /'[^'\n]*'|"(?:[^"$`\\!\n]|\\[^\n])*"/.source;
 const ECHO_TOKEN = new RegExp(
-  `[ \\t]+|(\\d*>&\\d+)|(\\d*>>?)|(${QUOTED_TEXT})|([^\\s;&|<>'"()\`$\\\\]+)`,
+  `[ \\t]+|(\\d*>&\\d+)|(\\d*>>?)|(${ECHO_QUOTED_TEXT})|([^\\s;&|<>'"()\`$\\\\]+)`,
   "y",
 );
+
+// `--` stops option parsing: a `-e`/`--regexp` after it is a file operand.
+const grepOptionEnd = (segment) => {
+  const match = /[ \t]--(?=[ \t]|$)/.exec(segment);
+  return match ? match.index : segment.length;
+};
+const looksSecretWord = (word) => {
+  const plain = word.replace(/^['"]+|['"]+$/g, "").trim();
+  return (
+    isDotenv(plain) ||
+    SECRET_PATH_RE.test(plain) ||
+    DENY_SECRET_PATH.some((re) => re.test(plain)) ||
+    DENY_READ.test(plain) ||
+    secretFileKind(plain) !== undefined
+  );
+};
+// True when a positional argument (the pattern) precedes offset `upto` of a
+// grep-family segment. Option values are skipped.
+function grepPositionalBefore(segment, upto) {
+  const tokens = lexCommand(segment.slice(0, upto))[0] ?? [];
+  let k = baseName(tokens[0] ?? "") === "git" && tokens[1] === "grep" ? 2 : 1;
+  for (; k < tokens.length; k++) {
+    const w = tokens[k];
+    if (w === "--") return false;
+    if (w.startsWith("-") && w !== "-") {
+      if (!w.includes("=") && GREP_VALUE_OPTION.test(w)) k++;
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
+
+// --- GNU sed reads and execution -----------------------------------------------
+// GNU sed reads files with `r`/`R` (and runs commands with `e`, `s///e`).
+// Quoted scripts are one word; shellVariants' dequoted form splits a script
+// with spaces across words, so `r .env` / `1e id` / `s/…/… e` are joined back
+// while their command or delimiters are incomplete.
+const SED_R_PENDING = /^(?:[0-9$,~!]+|\/(?:[^\/\\]|\\.)*\/)?[rR]$/;
+const SED_E_PENDING = /^(?:[0-9$,~!]+|\/(?:[^\/\\]|\\.)*\/)?e$/;
+const SED_S_COMMAND = /(?:^|[;{}\n])\s*(?:[0-9$~!,\s]+|\/(?:[^\/\\]|\\.)*\/)?s([^\w\s\\])/;
+const SED_PUA = /[\uE100-\uE17F]/g;
+const decodeSedWord = (word) => word.replace(SED_PUA, (c) => String.fromCharCode(c.charCodeAt(0) - 0xe100));
+
+function sedDelimiterCount(text, delim) {
+  let count = 0;
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === "\\") {
+      i++;
+      continue;
+    }
+    if (text[i] === delim) count++;
+  }
+  return count;
+}
+
+function extendSedScript(value, tokens, index) {
+  let script = value;
+  let extra = 0;
+  const append = (start, delim) => {
+    while (index + extra + 1 < tokens.length) {
+      const next = tokens[index + extra + 1];
+      if (extra > 0 && (next.startsWith("-") || /^[;&|()]$/.test(next))) break;
+      script += ` ${next}`;
+      extra++;
+      if (delim !== undefined && sedDelimiterCount(script.slice(start), delim) >= 3) break;
+    }
+  };
+  if (SED_R_PENDING.test(script.trim()) || SED_E_PENDING.test(script.trim())) {
+    append();
+    return { script, extra };
+  }
+  const s = SED_S_COMMAND.exec(script);
+  if (s) {
+    const delim = s[1];
+    const start = s.index + s[0].length - 1;
+    if (sedDelimiterCount(script.slice(start), delim) < 3) append(start, delim);
+  }
+  return { script, extra };
+}
+
+function sedScriptsFromTokens(tokens) {
+  const scripts = [];
+  let i = 0;
+  let hasExpr = false;
+  let hasFile = false;
+  let gotScript = false;
+  let endOptions = false;
+  while (i < tokens.length) {
+    const w = tokens[i];
+    if (!endOptions && w === "--") {
+      endOptions = true;
+      i++;
+      continue;
+    }
+    if (!endOptions && w.startsWith("--")) {
+      if (w === "--expression" || w.startsWith("--expression=")) {
+        hasExpr = true;
+        gotScript = true;
+        const attached = w.startsWith("--expression=");
+        const val = attached ? w.slice("--expression=".length) : tokens[i + 1];
+        const at = attached ? i : i + 1;
+        if (val !== undefined) {
+          const { script, extra } = extendSedScript(val, tokens, at);
+          scripts.push(script);
+          i = at + extra;
+        }
+        i++;
+        continue;
+      }
+      if (w === "--file" || w.startsWith("--file=")) {
+        hasFile = true;
+        gotScript = true;
+        if (w === "--file") i++;
+        i++;
+        continue;
+      }
+      if (w === "--line-length") {
+        i += 2;
+        continue;
+      }
+      i++;
+      continue;
+    }
+    if (!endOptions && w.startsWith("-") && w.length > 1 && w !== "-") {
+      for (let j = 1; j < w.length; j++) {
+        const ch = w[j];
+        if (ch === "e") {
+          hasExpr = true;
+          gotScript = true;
+          const rest = w.slice(j + 1);
+          const attached = rest !== "";
+          const val = attached ? rest : tokens[i + 1];
+          const at = attached ? i : i + 1;
+          if (val !== undefined) {
+            const { script, extra } = extendSedScript(val, tokens, at);
+            scripts.push(script);
+            i = at + extra;
+          }
+          break;
+        }
+        if (ch === "f") {
+          hasFile = true;
+          gotScript = true;
+          if (w.slice(j + 1) === "") i++;
+          break;
+        }
+        if (ch === "l") {
+          if (w.slice(j + 1) === "" && /^\d+$/.test(tokens[i + 1] ?? "")) i++;
+          break;
+        }
+        if (ch === "i") break;
+      }
+      i++;
+      continue;
+    }
+    if (!gotScript && !hasExpr && !hasFile) {
+      gotScript = true;
+      const { script, extra } = extendSedScript(w, tokens, i);
+      scripts.push(script);
+      i += extra;
+    }
+    i++;
+  }
+  return scripts;
+}
+
+/**
+ * GNU sed verdict for a command: runs a shell (`e`, `s///e`) or reads a secret
+ * file (`r`/`R`). Handles quoted and dequoted script arguments.
+ */
+export function sedVerdict(command) {
+  if (typeof command !== "string" || !/\bsed\b/.test(command)) return undefined;
+  const scripts = [];
+  for (const raw of lexCommand(command)) {
+    if (raw.length === 0) continue;
+    const tokens = raw.map(decodeSedWord);
+    let ci = commandIndex(tokens);
+    if (ci >= 0 && baseName(tokens[ci]) === "busybox" && baseName(tokens[ci + 1] ?? "") === "sed") ci++;
+    if (ci < 0 || baseName(tokens[ci]) !== "sed") continue;
+    scripts.push(...sedScriptsFromTokens(tokens.slice(ci + 1)));
+  }
+  if (scripts.some((script) => sedScriptExec(script))) {
+    return {
+      rule: "backstop/sed-exec",
+      reason: "GNU sed executes a command or pattern space (e/s///e) which can run arbitrary commands",
+    };
+  }
+  for (const script of scripts) {
+    for (const file of sedScriptReads(script)) {
+      if (looksSecretWord(file)) {
+        return { rule: "backstop/secret-path", reason: `sed reads a secret file: ${file}` };
+      }
+    }
+  }
+  return undefined;
+}
 
 /** The command with the words it only carries as text emptied (see above). */
 export function blankDataWords(command, isFile, keepSegment = () => false) {
@@ -1697,17 +2477,22 @@ export function blankDataWords(command, isFile, keepSegment = () => false) {
     if (keepSegment(segment)) continue;
     // A pattern given by an option anywhere (`grep .env -e .`, `jq -n .env
     // -f`) makes the first word a file: nothing is blanked then.
-    const patternElsewhere = feedsXargs || PATTERN_ELSEWHERE.test(segment);
+    // Options stop at `--`.
+    const optionEnd = grepOptionEnd(segment);
+    const patternElsewhere = feedsXargs || PATTERN_ELSEWHERE.test(segment.slice(0, optionEnd));
     // Then the patterns are the values of `-e`/`--regexp` (every positional
-    // word is a file, still judged).
+    // word is a file, still judged). A `-e` after the positional pattern is a
+    // file operand under POSIX parsing: a secret-looking value is not blanked.
     if (patternElsewhere && !feedsXargs && GREP_PROGRAM.test(segment)) {
       for (const m of segment.matchAll(GREP_E_VALUE)) {
+        if (m.index >= optionEnd) continue;
         const to = at + m.index + m[0].length;
         // `grep -f -e .env`, `--label -e .env`, `rg -g -e .env`: that `-e` is
         // another option's value and `.env` a file.
         const before = segment.slice(0, m.index).trimEnd();
         const previous = before.slice(before.search(/\S+$/));
         if (GREP_VALUE_OPTION.test(previous)) continue;
+        if (grepPositionalBefore(segment, m.index) && looksSecretWord(m[1])) continue;
         if (outside[at + m.index] === 1) edits.push([to - m[1].length, to, "_"]);
       }
     }
@@ -1788,35 +2573,118 @@ const GLOB_CHAR = /[*?[]/;
 
 const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&");
 
-/** Regex for one glob path component, or undefined if it is not a glob. */
-function globComponentRe(component) {
-  let re = "";
+const GLOB_STAR = 0;
+const GLOB_ANY = 1;
+const GLOB_LITERAL = 2;
+const GLOB_CLASS = 3;
+
+/** Parse one glob path component into bounded tokens (or a literal fallback). */
+function parseGlob(component) {
+  const tokens = [];
+  const lastClose = component.lastIndexOf("]");
   for (let i = 0; i < component.length; i++) {
     const c = component[i];
-    if (c === "*") re += ".*";
-    else if (c === "?") re += ".";
-    else if (c === "[") {
+    if (c === "*") {
+      if (tokens.length === 0 || tokens[tokens.length - 1].k !== GLOB_STAR) tokens.push({ k: GLOB_STAR });
+    } else if (c === "?") {
+      tokens.push({ k: GLOB_ANY });
+    } else if (c === "[") {
+      if (lastClose < i + 2) {
+        tokens.push({ k: GLOB_LITERAL, c: "[" });
+        continue;
+      }
       const end = component.indexOf("]", i + 2);
       if (end < 0) {
-        re += "\\[";
+        tokens.push({ k: GLOB_LITERAL, c: "[" });
         continue;
       }
       let body = component.slice(i + 1, end);
-      const negate = body[0] === "!" || body[0] === "^";
-      if (negate) body = body.slice(1);
-      re += `[${negate ? "^" : ""}${body.replace(/[\\\]^]/g, "\\$&")}]`;
+      const neg = body[0] === "!" || body[0] === "^";
+      if (neg) body = body.slice(1);
+      body = body.toLowerCase();
+      // A reversed range made new RegExp throw: fall back to a literal word
+      // (`par[:70]`, slices), which expands to no secret name.
+      for (let j = 0; j + 2 < body.length; j++) {
+        if (body[j + 1] === "-") {
+          if (body.charCodeAt(j) > body.charCodeAt(j + 2)) return { literal: component.toLowerCase() };
+          j += 2;
+        }
+      }
+      tokens.push({ k: GLOB_CLASS, neg, body });
       i = end;
-    } else re += escapeRe(c);
+    } else {
+      tokens.push({ k: GLOB_LITERAL, c: c.toLowerCase() });
+    }
   }
-  try {
-    return new RegExp(`^${re}$`, "i");
-  } catch {
-    // A bracket that is not a valid character class (`par[:70]`,
-    // `text[i-200:…]`, Python slices) expands to no secret name: match the
-    // text literally. Returning a regex that matched anything turned every
-    // slice into `.env`/`auth.json`.
-    return new RegExp(`^${escapeRe(component)}$`, "i");
+  return { tokens };
+}
+
+function globClassMatches(token, ch) {
+  const { neg, body } = token;
+  const code = ch.charCodeAt(0);
+  let hit = false;
+  for (let j = 0; j < body.length; j++) {
+    if (j + 2 < body.length && body[j + 1] === "-") {
+      if (code >= body.charCodeAt(j) && code <= body.charCodeAt(j + 2)) hit = true;
+      j += 2;
+    } else if (body[j] === ch) hit = true;
   }
+  return neg ? !hit : hit;
+}
+
+function globTokenMatches(token, ch) {
+  if (token.k === GLOB_ANY) return true;
+  if (token.k === GLOB_LITERAL) return token.c === ch;
+  if (token.k === GLOB_CLASS) return globClassMatches(token, ch);
+  return false;
+}
+
+/** Linear, bounded glob matcher for one path component (case-insensitive). */
+function globComponentMatcher(component) {
+  const parsed = parseGlob(component);
+  if (parsed.literal !== undefined) {
+    const literal = parsed.literal;
+    return (name) => name.toLowerCase() === literal;
+  }
+  const tokens = parsed.tokens;
+  let minLen = 0;
+  let hasStar = false;
+  for (const token of tokens) {
+    if (token.k === GLOB_STAR) hasStar = true;
+    else minLen++;
+  }
+  return (name) => {
+    const lower = name.toLowerCase();
+    if (lower.length < minLen) return false;
+    if (!hasStar && lower.length !== tokens.length) return false;
+    let ti = 0;
+    let ni = 0;
+    let star = -1;
+    let mark = 0;
+    while (ni < lower.length) {
+      const token = tokens[ti];
+      if (token && token.k === GLOB_STAR) {
+        star = ti;
+        mark = ni;
+        ti++;
+      } else if (token && globTokenMatches(token, lower[ni])) {
+        ti++;
+        ni++;
+      } else if (star !== -1) {
+        ti = star + 1;
+        mark++;
+        ni = mark;
+      } else return false;
+    }
+    while (tokens[ti] && tokens[ti].k === GLOB_STAR) ti++;
+    return ti === tokens.length;
+  };
+}
+
+/** Matcher object for one glob path component (API like a RegExp). */
+function globComponentRe(component) {
+  const match = globComponentMatcher(component);
+  return { test: (name) => match(name) };
 }
 
 // Literal characters of a glob component (bracket expressions removed).
@@ -1838,24 +2706,30 @@ const GLOB_KEY_SUFFIXES = [
   [".pem", ".pem"],
 ];
 
-// Glob tokens: a bracket expression, a wildcard or one literal character.
-const globTokens = (component) => component.match(/\[[^\]]+\]|[*?]|[^*?[]|\[/g) ?? [];
-
-// A concrete name built from the first `count` tokens, for a regex probe.
-const materialize = (tokens, count) =>
-  tokens
-    .slice(0, count)
-    .map((t) => (t === "*" ? "" : t === "?" ? "a" : t.length > 1 ? t[1] === "!" || t[1] === "^" ? "\0" : t[1] : t))
-    .join("");
-
-/** True when a glob component can match some name ending in `suffix`. */
-function globCanEndWith(component, re, suffix) {
-  const tokens = globTokens(component);
-  for (let count = 0; count <= tokens.length; count++) {
-    const stem = materialize(tokens, count) || (component.startsWith(".") ? "" : "x");
-    if (re.test(stem + suffix)) return true;
+/** True when some name ending in `suffix` matches the glob component. */
+function globCanEndWith(component, suffix) {
+  const parsed = parseGlob(component);
+  const lowSuffix = suffix.toLowerCase();
+  if (parsed.literal !== undefined) return parsed.literal.endsWith(lowSuffix);
+  const tokens = parsed.tokens;
+  const n = tokens.length;
+  const close = (active) => {
+    for (let i = 0; i < n; i++) if (active[i] && tokens[i].k === GLOB_STAR) active[i + 1] = 1;
+  };
+  // Any pattern prefix may have matched an arbitrary stem.
+  const active = new Uint8Array(n + 1).fill(1);
+  for (const ch of lowSuffix) {
+    const next = new Uint8Array(n + 1);
+    for (let i = 0; i < n; i++) {
+      if (!active[i]) continue;
+      const token = tokens[i];
+      if (token.k === GLOB_STAR) next[i] = 1;
+      else if (globTokenMatches(token, ch)) next[i + 1] = 1;
+    }
+    close(next);
+    active.set(next);
   }
-  return false;
+  return active[n] === 1;
 }
 
 // Agent-dir entries that hold credentials or host state (AGENT_DIR_RE refuses
@@ -1938,7 +2812,7 @@ export function globTargetsSecret(command, dotglob = DOTGLOB.test(command)) {
       // (`ls *.pem` lists names, `cat *.pem` is refused there).
       for (const [suffix, core] of GLOB_KEY_SUFFIXES) {
         if (component.toLowerCase().endsWith(suffix)) continue;
-        if (sharesBigram(runs, core) && globCanEndWith(component, re, suffix)) return `*${suffix}`;
+        if (sharesBigram(runs, core) && globCanEndWith(component, suffix)) return `*${suffix}`;
       }
     }
   }
@@ -2088,6 +2962,15 @@ function namedWrite(command, target, linked) {
 const PATH_END = "(?=\\/|[\\s'\"|;&)<>`]|$)";
 const DOT_SEGMENT = new RegExp(`\\/\\.${PATH_END}`, "g");
 const PARENT_SEGMENT = new RegExp(`\\/(?!\\.\\.${PATH_END})[^\\/\\s'"|;&<>()\`]+\\/\\.\\.${PATH_END}`, "g");
+// `~/../<home base name>` resolves back to the home itself (e.g. `/home` +
+// `/<user>`); any other `..` right after the home goes to its parent.
+const HOME_BASENAMES = AGENT_HOMES.map((home) => baseName(home)).filter((name) => name !== "");
+const HOME_PARENT_DIR = AGENT_HOME.replace(/\/[^/]*$/, "");
+const HOME_RETURN_SEGMENT = new RegExp(
+  `(^|[\\s'"=(])(~|\\$HOME)\\/\\.\\.\\/(?:${HOME_BASENAMES.map(escapeRe).join("|")})(?=\\/|[\\s'"|;&)<>\`]|$)`,
+  "g",
+);
+const HOME_UP_SEGMENT = /(^|[\s'"=(])(~|\$HOME)\/\.\.(?=\/|[\s'"|;&)<>`]|$)/g;
 const MAX_PATH_PASSES = 8;
 export function normalizePathWords(form) {
   let out = form
@@ -2097,7 +2980,12 @@ export function normalizePathWords(form) {
   // Each removed segment leaves its `/` (so `/.` stays the root), and the
   // doubled slashes that makes are collapsed again.
   for (let pass = 0; pass < MAX_PATH_PASSES; pass++) {
-    const next = out.replace(DOT_SEGMENT, "/").replace(PARENT_SEGMENT, "/").replace(/\/{2,}/g, "/");
+    let next = out.replace(DOT_SEGMENT, "/");
+    if (HOME_BASENAMES.length > 0) next = next.replace(HOME_RETURN_SEGMENT, "$1$2");
+    next = next
+      .replace(HOME_UP_SEGMENT, (_match, lead) => `${lead}${HOME_PARENT_DIR}`)
+      .replace(PARENT_SEGMENT, "/")
+      .replace(/\/{2,}/g, "/");
     if (next === out) break;
     out = next;
   }
@@ -2124,7 +3012,7 @@ const homeAncestors = () => {
 const DEV_FILE = `null|zero|full|u?random|stdin|stdout|stderr|tty|fd\\/\\d+|shm`;
 const HOME_DOTFILE = `[\\w.-]*rc|[\\w.-]+\\.(?:conf|toml|ya?ml|json|ini|cfg|lua|vim)|[\\w-]*(?:profile|login|logout|aliases)`;
 const ANCESTOR =
-  `[\\s'"=](?:${HOME_REF}\\/*|${homeAncestors().map((a) => `${a}\\/*|`).join("")}\\/+` +
+  `[\\s'"=](?:${HOME_REF}\\/*|${homeAncestors().map((a) => `${a}\\/*|`).join("")}\\/\\*[^\\s'"|;&<>]*|\\/+` +
   `|\\/(?:proc|sys|dev(?!\\/+(?:${DEV_FILE})(?:\\/|${WORD_END}))|run(?:\\/+(?:host|user))?)(?:\\/[^\\s'"|;&<>]*)?` +
   `|${HOME_REF}\\/+\\.(?!pi(?:\\/|${WORD_END}))(?!(?:${HOME_DOTFILE})${WORD_END})[\\w.-]+(?:\\/[^\\s'"|;&<>]*)?)${WORD_END}`;
 export const ANCESTOR_SWEEP = [
@@ -2163,7 +3051,7 @@ export const ANCESTOR_SWEEP = [
 // outside the project (policy.mjs, which knows the working directory).
 export const NPMRC_READ = /(^|\/)\.npmrc$/i;
 const DENY_READ_BASE =
-  /^\/proc\/(?:[^/]+\/)+environ$|\.pem$|\.key$|(^|\/)auth\.json$|(^|\/)mcp-auth\.json$|(^|\/)trust\.json$|(^|\/)id_(rsa|dsa|ecdsa|ed25519|ed25519_sk|ecdsa_sk|eddsa)$|(^|\/)\.ssh(?:\.(?:bak|backup|copy|disabled|old|orig|save|tmp))?(?:$|\/(?!(?:known_hosts2?|authorized_keys2?|allowed_signers|[^/]*\.pub)$))|(^|\/)\.mcp-auth(\/|$)|(^|\/)private-keys-v1\.d(\/|$)|(^|\/)\.gitconfig$|(^|\/)\.composio(\/|$)|(^|\/)\.(?:git-credentials|netrc|pypirc)(?:\.(?:bak|backup|copy|disabled|old|orig|save|tmp))?(?:\/|$)|(^|\/)\.(?:aws|kube|gcp)(?:\/|$)|(^|\/)\.docker\/config\.json(?:\.(?:bak|backup|copy|disabled|old|orig|save|tmp))?$|(^|\/)\.m2\/settings\.xml(?:\.(?:bak|backup|copy|disabled|old|orig|save|tmp))?$|(^|\/)\.gradle\/(?:gradle\.properties|init(?:\.d\/[^/]+)?\.gradle)(?:\.(?:bak|backup|copy|disabled|old|orig|save|tmp))?$|(^|\/)\.nuget\/(?:[^/]+\/)*nuget\.config(?:\.(?:bak|backup|copy|disabled|old|orig|save|tmp))?$|(^|\/)[\w.-]*(?:_key|-key|_priv)$|(^|\/)\.(?:config\/(?:gh|gcloud|google-chrome[^/]*|chromium|BraveSoftware|microsoft-edge[^/]*|vivaldi|opera|pi-guard|claude-guard|rpiv-web-tools)|local\/share\/(?:keyrings|containers)|local\/state\/(?:pi|claude)-guard|password-store|mozilla|librewolf|waterfox|thunderbird|keychain)(\/|$)|(^|\/)\.gnupg(?:$|\/(?!public-keys\.d(?:\/|$)))|(^|\/)\.var\/app\/[^/]+\/config\/(?:google-chrome[^/]*|chromium|BraveSoftware|microsoft-edge[^/]*|vivaldi|opera)(\/|$)|(^|\/)\.claude(?:\.json|\/\.credentials\.json)$|(^|\/)\.(?:(?:bash|zsh|python|psql|mysql|sqlite|node_repl)_history|pgpass|my\.cnf|vault-token)$|(^|\/)fish_history$|\.(?:p12|pfx|jks|keystore)$|^\/run\/host(\/|$)|^\/run\/user\/\d+(\/|$)|^\/run\/(?:dbus|systemd|pcscd|avahi-daemon|\.heim_org[\w.-]*)(\/|$)|^\/var\/log\/journal(\/|$)|^\/var\/lib\/systemd\/coredump(\/|$)/i;
+  /^\/proc\/(?:[^/]+\/)+environ$|\.pem$|\.key$|(^|\/)auth\.json$|(^|\/)mcp-auth\.json$|(^|\/)trust\.json$|(^|\/)id_(rsa|dsa|ecdsa|ed25519|ed25519_sk|ecdsa_sk|eddsa)(?:[._-](?:bak|backup|copy|disabled|old|orig|save|tmp|pem|key|txt))*(?:\/|$)|(^|\/)\.ssh(?:\.(?:bak|backup|copy|disabled|old|orig|save|tmp))?(?:$|\/(?!(?:known_hosts2?|authorized_keys2?|allowed_signers|[^/]*\.pub)$))|(^|\/)\.mcp-auth(\/|$)|(^|\/)private-keys-v1\.d(\/|$)|(^|\/)\.gitconfig$|(^|\/)\.composio(\/|$)|(^|\/)\.(?:git-credentials|netrc|pypirc)(?:\.(?:bak|backup|copy|disabled|old|orig|save|tmp))?(?:\/|$)|(^|\/)\.(?:aws|kube|gcp)(?:\/|$)|(^|\/)\.docker\/config\.json(?:\.(?:bak|backup|copy|disabled|old|orig|save|tmp))?$|(^|\/)\.m2\/settings\.xml(?:\.(?:bak|backup|copy|disabled|old|orig|save|tmp))?$|(^|\/)\.gradle\/(?:gradle\.properties|init(?:\.d\/[^/]+)?\.gradle)(?:\.(?:bak|backup|copy|disabled|old|orig|save|tmp))?$|(^|\/)\.nuget\/(?:[^/]+\/)*nuget\.config(?:\.(?:bak|backup|copy|disabled|old|orig|save|tmp))?$|(^|\/)[\w.-]*(?:_key|-key|_priv)$|(^|\/)\.(?:config\/(?:gh|gcloud|google-chrome[^/]*|chromium|BraveSoftware|microsoft-edge[^/]*|vivaldi|opera|pi-guard|claude-guard|rpiv-web-tools)|local\/share\/(?:keyrings|containers)|local\/state\/(?:pi|claude)-guard|password-store|mozilla|librewolf|waterfox|thunderbird|keychain)(\/|$)|(^|\/)\.gnupg(?:$|\/(?!public-keys\.d(?:\/|$)))|(^|\/)\.var\/app\/[^/]+\/config\/(?:google-chrome[^/]*|chromium|BraveSoftware|microsoft-edge[^/]*|vivaldi|opera)(\/|$)|(^|\/)\.claude(?:\.json|\/\.credentials\.json)$|(^|\/)\.(?:(?:bash|zsh|python|psql|mysql|sqlite|node_repl)_history|pgpass|my\.cnf|vault-token)$|(^|\/)fish_history$|\.(?:p12|pfx|jks|keystore)$|^\/run\/host(\/|$)|^\/run\/user\/\d+(\/|$)|^\/run\/(?:dbus|systemd|pcscd|avahi-daemon|\.heim_org[\w.-]*)(\/|$)|^\/var\/log\/journal(\/|$)|^\/var\/lib\/systemd\/coredump(\/|$)/i;
 // What the `ls` tool may not list: the stores and key files of the base list,
 // not the composed name rules below (a project's `src/credentials/`).
 export const DENY_LIST = DENY_READ_BASE;

@@ -14,6 +14,7 @@
 // Everything is validated again here (defense in depth) and unknown/unsafe
 // entries are dropped.
 
+import { realpathSync } from "node:fs";
 import { isDisablable, ruleMeta } from "./rules.mjs";
 import { normalizeLexical } from "./scope.mjs";
 import { SITE } from "./site.mjs";
@@ -151,11 +152,54 @@ const linesOf = (value) =>
         .filter(Boolean)
     : [];
 
-function cleanPath(value, home) {
+// Resolve symlinks (the deepest existing prefix, rest lexical) so a spelling
+// that lands at the home or above it through a link is refused too.
+export function realOrLexical(path) {
+  const normalized = normalizeLexical(path);
+  try {
+    return normalizeLexical(realpathSync(normalized));
+  } catch {
+    const parts = normalized.split("/").filter(Boolean);
+    for (let i = parts.length - 1; i >= 1; i--) {
+      const prefix = `/${parts.slice(0, i).join("/")}`;
+      try {
+        const resolved = normalizeLexical(realpathSync(prefix));
+        return normalizeLexical(`${resolved}/${parts.slice(i).join("/")}`);
+      } catch {
+        // keep walking up to an existing ancestor
+      }
+    }
+    return normalized;
+  }
+}
+
+export function homeRoots() {
+  const homes = new Set();
+  const names = [SITE.agentHome, ...(Array.isArray(SITE.agentHomeAliases) ? SITE.agentHomeAliases : [])];
+  for (const name of names) {
+    if (typeof name !== "string" || !name.startsWith("/") || name === "/") continue;
+    for (const variant of [normalizeLexical(name), realOrLexical(name)]) {
+      if (variant !== "/") homes.add(variant);
+    }
+  }
+  return [...homes];
+}
+
+export function cleanPath(value, homes) {
   if (typeof value !== "string" || !value.startsWith("/") || value === "/") return undefined;
   if (/[\x00-\x1f\x7f]/.test(value)) return undefined;
   const normalized = normalizeLexical(value);
-  if (normalized === "/" || normalized === home || home.startsWith(`${normalized}/`)) return undefined;
+  if (normalized === "/") return undefined;
+  const variants = [normalized];
+  const resolved = realOrLexical(normalized);
+  if (resolved !== normalized) variants.push(resolved);
+  for (const variant of variants) {
+    if (variant === "/") return undefined;
+    for (const home of homes) {
+      // Equal to a home spelling, or containing (an ancestor of) one.
+      if (variant === home || home.startsWith(`${variant}/`)) return undefined;
+    }
+  }
   return normalized;
 }
 
@@ -165,10 +209,10 @@ function cleanPath(value, home) {
  * @param {Record<string, string | undefined>} [env]
  */
 export function readGuardConfigEnv(env = process.env) {
-  const home = normalizeLexical(SITE.agentHome);
+  const homes = homeRoots();
   const paths = (name) =>
     linesOf(env[name])
-      .map((entry) => cleanPath(entry, home))
+      .map((entry) => cleanPath(entry, homes))
       .filter(Boolean);
   const disabledRules = linesOf(env.PI_DOCKERIZED_DISABLED_RULES).filter((id) => isDisablable(id));
   const ruleMessages = {};

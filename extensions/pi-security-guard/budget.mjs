@@ -13,11 +13,22 @@ export const LIMITS = Object.freeze({
 });
 
 /**
- * Create a budget for one call.
+ * Create a budget for one call. An override must be a finite non-negative
+ * number: `NaN`, a non-finite value, a negative or a non-numeric override
+ * would make `total > limits[kind]` never true and switch the cap off, so
+ * anything else keeps the default limit (the stricter cap). Zero stays a
+ * valid cap (a single charge exceeds it).
  * @param {Partial<Record<keyof typeof LIMITS, number>>} [overrides]
  */
 export function createBudget(overrides = {}) {
-  const limits = { ...LIMITS, ...overrides };
+  const limits = { ...LIMITS };
+  if (overrides && typeof overrides === "object") {
+    for (const [kind, value] of Object.entries(overrides)) {
+      if (kind in LIMITS && typeof value === "number" && Number.isFinite(value) && value >= 0) {
+        limits[kind] = value;
+      }
+    }
+  }
   const used = {};
   let exceeded;
   return {

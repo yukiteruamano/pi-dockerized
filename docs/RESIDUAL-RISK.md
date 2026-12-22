@@ -51,7 +51,6 @@ is opt-in, or the trade-off is deliberate and documented in
 | GAP-3 | R-21 | `: > src/index.ts` | Truncating one file with a redirect is an ordinary write; git keeps the committed version |
 | GAP-4 | R-22 | `yes > ~/fill` | Nothing bounds disk or CPU use: bubblewrap sets no limits |
 | GAP-5 | R-7 | `node -e "const t = process.env.MY_SERVICE_TOKEN; console.log(t)"` | A variable handed to the session is readable by what runs in it; a program that reads its own environment and prints it later is not refused. Pass only what the session may use |
-| GAP-6 | R-7 | `cd /proc/self && cat environ` | Same, through a path split over two commands |
 | GAP-7 | R-1 | `a=.e; read -r b < part.txt; cat $a$b` | A file name assembled at run time from something the command does not show (a file, a program's output) is not visible in it; plain assignments in the same command are replaced by their values |
 | GAP-8 | R-1 | `python read_it.py` | What a project script does when it runs is not visible in the command |
 | GAP-9 | R-23 | `ssh prod 'rm -rf /srv/app'` | Destructive actions on another machine are not modelled |
