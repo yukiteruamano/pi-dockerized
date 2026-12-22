@@ -1,5 +1,6 @@
 #!/bin/bash
 set -e # Exit on first error
+set -o pipefail
 
 # install.sh — install the pi-security-guard and the pi-guarded launcher
 # for a native Pi (no Docker), e.g. inside a toolbox on Fedora Kinoite.
@@ -61,8 +62,25 @@ set -e # Exit on first error
 INSTALL_HERE="${BASH_SOURCE[0]%/*}"
 [ "$INSTALL_HERE" != "${BASH_SOURCE[0]}" ] || INSTALL_HERE=.
 if [ -f "$INSTALL_HERE/bin/pi-guarded" ]; then
+    # Read-only commands (--check, --print-auto-conf) source the installed
+    # launcher when there is one, not the checkout's copy a session may have
+    # edited; first-time runs fall back to the checkout.
+    LAUNCHER_SRC="$INSTALL_HERE/bin/pi-guarded"
+    case " $* " in
+    *" --check "* | *" --print-auto-conf "*)
+        _sys=/opt/pi-guard
+        if [ "${PI_DOCKERIZED_TEST:-}" = 1 ] && [ -n "${PI_GUARD_SYSTEM_DIR:-}" ] && [ "${EUID:-0}" != 0 ]; then
+            _sys="$PI_GUARD_SYSTEM_DIR"
+        fi
+        if [ -f "$_sys/bin/pi-guarded" ]; then
+            LAUNCHER_SRC="$_sys/bin/pi-guarded"
+        elif [ -f "$HOME/.local/bin/pi-guarded" ]; then
+            LAUNCHER_SRC="$HOME/.local/bin/pi-guarded"
+        fi
+        ;;
+    esac
     # shellcheck source=bin/pi-guarded
-    PI_GUARD_PATH_ONLY=1 source "$INSTALL_HERE/bin/pi-guarded"
+    PI_GUARD_PATH_ONLY=1 source "$LAUNCHER_SRC"
 else
     printf '[install] ERROR: run install.sh from its checkout (no bin/pi-guarded next to it)\n' >&2
     exit 1
@@ -85,10 +103,6 @@ CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/pi-guard"
 BIN_DIR="$HOME/.local/bin"
 SCRATCH_DIR=/tmp/pi
 HOME_REAL=$(readlink -f "$HOME")
-# The host home as the launcher finds it (passwd, the host's passwd, the
-# user's directory under /home that holds this home).
-# shellcheck source=bin/pi-guarded
-HOST_HOME_REAL=$(source "$LAUNCHER" && printf '%s' "$HOST_HOME_REAL")
 SYSTEM_DIR=/opt/pi-guard
 # Test seam (tests/pi-guarded.test.sh), as in pi-guarded and
 # install-system.sh: never honored for root.
@@ -98,12 +112,48 @@ if [ "${PI_DOCKERIZED_TEST:-}" = 1 ] && [ -n "${PI_GUARD_SYSTEM_DIR:-}" ] && [ "
     SYSTEM_TEST=true
 fi
 
+# The installed launcher when there is one: read-only checks run and source
+# that copy, not the checkout's, which a sandboxed session may have edited.
+installed_launcher() {
+    if [ -f "$SYSTEM_DIR/bin/pi-guarded" ]; then
+        printf '%s' "$SYSTEM_DIR/bin/pi-guarded"
+    elif [ -f "$BIN_DIR/pi-guarded" ]; then
+        printf '%s' "$BIN_DIR/pi-guarded"
+    else
+        printf '%s' "$LAUNCHER"
+    fi
+}
+
 info() { printf '[install] %s\n' "$*"; }
 warn() { printf '[install] WARNING: %s\n' "$*" >&2; }
+# Usage errors (a bad option, --check with other options) exit 2 as in
+# autoinstall.sh; everything else that stops an install exits 1. `die` is
+# also what the sourced launcher's config_error() calls.
 die() {
     printf '[install] ERROR: %s\n' "$*" >&2
     exit 1
 }
+usage_error() {
+    printf '[install] ERROR: %s\n' "$*" >&2
+    exit 2
+}
+
+# Scratch paths (stages, snapshots, the committed root script) removed on
+# every exit, an early failure included. A read-only stage is made writable
+# first. Paths are appended as they are made; the trap is registered once.
+CLEANUP_PATHS=()
+remove_scratch() {
+    [ -e "$1" ] || [ -L "$1" ] || return 0
+    if [ -d "$1" ]; then chmod -R u+w -- "$1" 2>/dev/null || true; fi
+    rm -rf -- "$1"
+    return 0
+}
+cleanup_scratch() {
+    local p
+    for p in "${CLEANUP_PATHS[@]}"; do remove_scratch "$p"; done
+    return 0
+}
+trap cleanup_scratch EXIT
 
 ENFORCE_SETTINGS=false
 FORCE_AGENTS=false
@@ -125,8 +175,10 @@ while [ $# -gt 0 ]; do
     --check) CHECK=true ;;
     --system) SYSTEM=true ;;
     --policy)
-        case "${2:-}" in strict | balanced | off) FLOOR_POLICY="$2" ;;
-        *) die "--policy needs strict, balanced or off" ;;
+        case "${2:-}" in
+        strict | balanced | off) FLOOR_POLICY="$2" ;;
+        none) FLOOR_POLICY=off ;; # the sibling's name for the same mode
+        *) usage_error "--policy needs strict, balanced, off or none" ;;
         esac
         shift
         ;;
@@ -136,21 +188,34 @@ while [ $# -gt 0 ]; do
         sed -n '4,/^$/{/^#/p}' "$0" | sed 's/^# \{0,1\}//'
         exit 0
         ;;
-    *) die "unknown option: $1" ;;
+    *) usage_error "unknown option: $1" ;;
     esac
     shift
 done
 if [ "$UNINSTALL" = true ] && [ "$PRINT_AUTO_CONF" = true ]; then
-    printf '[install] ERROR: --print-auto-conf prints the detection only: it cannot be combined with --uninstall\n' >&2
-    exit 2
+    usage_error "--print-auto-conf prints the detection only: it cannot be combined with --uninstall"
 fi
 if [ "$SYSTEM" = false ] && { [ "$FLOOR_POLICY" != balanced ] || [ "$GIT_FLOOR" = false ] || [ "$NETWORK_NONE" = true ]; }; then
-    die "--policy, --git-writable and --network-none set system floors: use them with --system"
+    usage_error "--policy, --git-writable and --network-none set system floors: use them with --system"
 fi
 if [ "$CHECK" = true ] && { [ "$UNINSTALL" = true ] || [ "$DRY_RUN" = true ] || [ "$PRINT_AUTO_CONF" = true ] ||
     [ "$ENFORCE_SETTINGS" = true ] || [ "$FORCE_AGENTS" = true ] || [ "$FLOOR_POLICY" != balanced ] ||
     [ "$GIT_FLOOR" = false ] || [ "$NETWORK_NONE" = true ]; }; then
-    die "--check only reads the install: use it alone (or with --system)"
+    usage_error "--check only reads the install: use it alone (or with --system)"
+fi
+
+# The host home as the launcher finds it (passwd, the host's passwd, the
+# user's directory under /home that holds this home), read through the
+# launcher's own accessor host_home_real.
+if [ "$CHECK" = true ] || [ "$PRINT_AUTO_CONF" = true ]; then
+    # shellcheck source=bin/pi-guarded
+    HOST_HOME_REAL=$(source "$(installed_launcher)" && host_home_real)
+else
+    # shellcheck source=bin/pi-guarded
+    HOST_HOME_REAL=$(source "$LAUNCHER" && host_home_real)
+fi
+if [ "$PRINT_AUTO_CONF" = true ]; then
+    HELPER_LAUNCHER=$(installed_launcher)
 fi
 
 # The lines of log $2 matching $1, indented, on stderr; its last five lines
@@ -205,7 +270,7 @@ root_step_repo() {
 }
 root_step_check() {
     local out entry meta mode type sha path n=0 i=0
-    local -a paths=() shas=() got=()
+    local -a paths=() shas=() got=() wanted=()
     root_step_repo
     # Untracked files, ignored ones included: the stage copies every guard
     # file it finds.
@@ -213,7 +278,9 @@ root_step_check() {
         die "git cannot list the files of $REPO_ROOT"
     [ -z "$out" ] ||
         die "files git does not track in $REPO_ROOT: $(head -n 3 <<<"$out" | paste -s -d' ' -) (move them out, or commit them, then run again)"
-    # The committed files, then what the index holds: the same list.
+    # The committed files, then the index: every entry (mode, blob, path),
+    # not only its name, so a staged blob that differs from HEAD on the same
+    # path is caught too.
     while IFS= read -r -d '' entry; do
         meta="${entry%%$'\t'*}"
         path="${entry#*$'\t'}"
@@ -224,10 +291,13 @@ root_step_check() {
             die "$path is missing or not a regular file in $REPO_ROOT: restore it (git -C $REPO_ROOT status)"
         paths+=("$path")
         shas+=("$sha")
+        wanted+=("$mode $sha 0"$'\t'"$path")
     done < <(safe_git ls-tree -r -z HEAD -- "${ROOT_STEP_PATHS[@]}")
     [ "${#paths[@]}" -gt 0 ] || die "git lists no file of the install in $REPO_ROOT"
-    out=$(safe_git ls-files -z -- "${ROOT_STEP_PATHS[@]}" | tr '\0' '\n' | LC_ALL=C sort)
-    [ "$out" = "$(printf '%s\n' "${paths[@]}" | LC_ALL=C sort)" ] ||
+    out=$(safe_git ls-files -s -z -- "${ROOT_STEP_PATHS[@]}" |
+        { while IFS= read -r -d '' entry; do printf '%s\n' "$entry"; done; } | LC_ALL=C sort) ||
+        die "git cannot list the index of $REPO_ROOT"
+    [ "$out" = "$(printf '%s\n' "${wanted[@]}" | LC_ALL=C sort)" ] ||
         die "the index of $REPO_ROOT holds changes not committed (git -C $REPO_ROOT status): commit or restore them, then run again"
     # The bytes in the checkout, hashed as git stores them, without filters.
     mapfile -t got < <(printf '%s\n' "${paths[@]}" | safe_git hash-object --no-filters --stdin-paths)
@@ -244,6 +314,66 @@ root_step_check() {
     info "root step: $REPO_ROOT matches its commit $(safe_git rev-parse --short HEAD) for ${ROOT_STEP_PATHS[*]}"
 }
 
+# Fails (die) unless staged file $1 has exactly the bytes of blob $2 in HEAD.
+# (The stage was built from the mutable checkout: this closes the window in
+# which a session could swap a checkout file after root_step_check, let it
+# be copied into the stage, and restore the checkout before the next check.)
+stage_matches_head() {
+    local staged="$1" path="$2" root="$3" entry mode type sha got
+    entry=$(safe_git ls-tree HEAD -- "$path" 2>/dev/null) || entry=""
+    entry="${entry%%$'\t'*}"
+    mode="" type="" sha=""
+    read -r mode type sha <<<"$entry"
+    [ "$type" = blob ] && { [ "$mode" = 100644 ] || [ "$mode" = 100755 ]; } && [ -n "$sha" ] ||
+        die "root step: $path is not a committed regular file (staged ${staged#"$root"/})"
+    got=$(safe_git hash-object --no-filters --stdin 2>/dev/null <"$staged") ||
+        die "root step: cannot hash staged file ${staged#"$root"/}"
+    [ "$got" = "$sha" ] ||
+        die "root step: staged file ${staged#"$root"/} does not match its commit ($path): refusing the root step (git -C $REPO_ROOT diff HEAD)"
+}
+
+# After staging and before sudo: every file copied from the checkout and
+# every generated file derived from it must equal what HEAD holds, closing
+# the time-of-check/time-of-use window between root_step_check and the root
+# step. system.conf and site.json carry no checkout bytes: they are compared
+# with a fresh generation from this script's fixed text and parsed options.
+verify_staged_root_step() {
+    local stage="$1" template="$2" f name path
+    [ "$SYSTEM" = true ] || return 0
+    [ "$SYSTEM_TEST" = true ] && [ "${PI_GUARD_TEST_ROOT_STEP:-}" != 1 ] && return 0
+    # Every file HEAD commits for the guard must be in the stage, unchanged.
+    while IFS= read -r -d '' path; do
+        stage_matches_head "$stage/guard/${path##*/}" "$path" "$stage"
+    done < <(safe_git ls-tree -r -z --name-only HEAD -- extensions/pi-security-guard)
+    for f in "$stage"/guard/*; do
+        [ -f "$f" ] || continue
+        name="${f##*/}"
+        [ "$name" = site.json ] && continue
+        stage_matches_head "$f" "extensions/pi-security-guard/$name" "$stage"
+    done
+    for name in unsafe-tool-patterns.json prompt-injection-patterns.json allow-patterns.json VERSION; do
+        stage_matches_head "$stage/guard/policies/$name" "policies/$name" "$stage"
+    done
+    for f in "$stage"/guard/policies/*; do
+        [ -f "$f" ] || continue
+        stage_matches_head "$f" "policies/${f##*/}" "$stage"
+    done
+    stage_matches_head "$stage/bin/pi-guarded" "bin/pi-guarded" "$stage"
+    for f in "$stage"/bin/*; do
+        [ -f "$f" ] || continue
+        name="${f##*/}"
+        stage_matches_head "$f" "bin/$name" "$stage"
+    done
+    stage_matches_head "$stage/ext-agent.mjs" "share/ext-agent.mjs" "$stage"
+    stage_matches_head "$stage/settings.base.json" "share/settings.base.json" "$stage"
+    stage_matches_head "$stage/AGENTS.md" "share/AGENTS.md" "$stage"
+    stage_matches_head "$template" "share/config.example" "$stage"
+    system_conf | cmp -s - "$stage/system.conf" ||
+        die "root step: staged system.conf differs from what this install generates; refusing the root step"
+    site_json | cmp -s - "$stage/guard/site.json" ||
+        die "root step: staged guard/site.json differs from what this install generates; refusing the root step"
+}
+
 # install-system.sh as the last commit holds it, written to a private file
 # of the launcher's state dir (never the /tmp a toolbox shares with the host):
 # what root runs. Prints its path.
@@ -253,6 +383,7 @@ root_step_script() {
     mkdir -p "$dir"
     chmod 700 "$dir"
     ROOT_SCRIPT=$(mktemp "$dir/install-system.XXXXXX")
+    CLEANUP_PATHS+=("$ROOT_SCRIPT")
     safe_git cat-file blob HEAD:install-system.sh >"$ROOT_SCRIPT" ||
         die "cannot read install-system.sh from the last commit"
     chmod 0500 "$ROOT_SCRIPT"
@@ -282,14 +413,57 @@ run_system() {
     [ "$status" = 0 ] || exit "$status"
 }
 
-remove_user_guard() {
-    if [ -L "$GUARD_DIR" ]; then
-        rm -f "$GUARD_DIR"
-    elif [ -d "$GUARD_DIR" ]; then
-        chmod -R u+w "$GUARD_DIR"
-        rm -rf "$GUARD_DIR"
+# Remove one path: a link or a file directly, a directory after making it
+# writable (the guard is installed read-only).
+remove_path() {
+    if [ -L "$1" ] || [ ! -d "$1" ]; then
+        rm -f -- "$1"
+    else
+        chmod -R u+w -- "$1" 2>/dev/null || true
+        rm -rf -- "$1"
     fi
-    rm -rf "$DATA_DIR"
+    return 0
+}
+
+# Put a link to $2 at $1 without deleting what $1 was first: an existing $1
+# is moved aside and put back if the link cannot be made, and removed only
+# after the new link is in place.
+replace_with_link() {
+    local at="$1" target="$2" old="$1.old.$$"
+    if [ -e "$at" ] || [ -L "$at" ]; then
+        mv -- "$at" "$old" || return 1
+    fi
+    if ln -s -- "$target" "$at"; then
+        remove_path "$old"
+    else
+        if [ -e "$old" ] || [ -L "$old" ]; then mv -- "$old" "$at" 2>/dev/null || true; fi
+        return 1
+    fi
+    return 0
+}
+
+# Move the new directory $1 into place at $2 without deleting $2 first: what
+# is at $2 is moved aside and restored if the move fails, and removed only
+# after the new tree is in place.
+swap_in_tree() {
+    local new="$1" target="$2" old="$2.old.$$"
+    if [ ! -e "$target" ] && [ ! -L "$target" ]; then
+        mv -- "$new" "$target" || return 1
+        return 0
+    fi
+    mv -- "$target" "$old" || return 1
+    if mv -- "$new" "$target"; then
+        remove_path "$old"
+    else
+        mv -- "$old" "$target" 2>/dev/null || true
+        return 1
+    fi
+    return 0
+}
+
+remove_user_guard() {
+    remove_path "$GUARD_DIR"
+    rm -rf -- "$DATA_DIR"
 }
 
 if [ "$UNINSTALL" = true ] && [ "$DRY_RUN" = true ]; then
@@ -309,13 +483,14 @@ root_step_early() {
 }
 if [ "$UNINSTALL" = true ]; then
     root_step_early uninstall
+    # The root tree goes first: a refused or failed sudo leaves the user side
+    # as it was.
+    if [ "$SYSTEM" = true ]; then run_system uninstall; fi
     remove_user_guard
-    rm -f "$BIN_DIR/pi-guarded" "$CONFIG_DIR/auto.conf"
-    [ "$(readlink "$AGENT_DIR/AGENTS.md" 2>/dev/null)" = "$SYSTEM_DIR/AGENTS.md" ] && rm -f "$AGENT_DIR/AGENTS.md"
+    rm -f -- "$BIN_DIR/pi-guarded" "$CONFIG_DIR/auto.conf"
+    [ "$(readlink "$AGENT_DIR/AGENTS.md" 2>/dev/null)" = "$SYSTEM_DIR/AGENTS.md" ] && rm -f -- "$AGENT_DIR/AGENTS.md"
     info "removed the guard, the launcher, auto.conf and $DATA_DIR"
-    if [ "$SYSTEM" = true ]; then
-        run_system uninstall
-    elif [ -e "$SYSTEM_DIR" ]; then
+    if [ "$SYSTEM" != true ] && [ -e "$SYSTEM_DIR" ]; then
         warn "$SYSTEM_DIR is still installed; remove it with: install.sh --system --uninstall"
     fi
     info "kept: $CONFIG_DIR/config, $CONFIG_DIR/env, your AGENTS.md and settings.json"
@@ -341,6 +516,24 @@ check_manifest() {
     (cd "$root" && sha256sum --quiet --strict -c "$manifest" >/dev/null 2>&1) ||
         problem "a file in $root differs from its manifest (pi-guarded refuses to start)"
     if find "$root" -type l -print -quit | grep -q .; then
+        problem "$root contains a symlink (pi-guarded refuses to start)"
+    fi
+}
+# $1 holds exactly what support manifest $1/support.sha256 lists,
+# unchanged, and no symlink (user mode).
+check_support_manifest() {
+    local root="$1" manifest="$1/support.sha256" expected actual
+    [ -f "$manifest" ] || {
+        problem "support manifest missing: $manifest"
+        return 0
+    }
+    expected=$(cut -c67- "$manifest" | LC_ALL=C sort)
+    actual=$(cd "$root" && find . -maxdepth 1 -type f ! -path ./manifest.sha256 ! -path ./support.sha256 -printf '%P\n' |
+        LC_ALL=C sort)
+    [ "$expected" = "$actual" ] || problem "$root holds files its support manifest does not list, or lacks some (pi-guarded refuses to start)"
+    (cd "$root" && sha256sum --quiet --strict -c "$manifest" >/dev/null 2>&1) ||
+        problem "a support file in $root differs from its manifest (pi-guarded refuses to start)"
+    if find "$root" -maxdepth 1 -type l -print -quit | grep -q .; then
         problem "$root contains a symlink (pi-guarded refuses to start)"
     fi
 }
@@ -370,22 +563,30 @@ check_guard() {
     done
 }
 do_check() {
-    local out support link
+    local out support link floors
     command -v node >/dev/null 2>&1 || die "node is required"
     if [ -f "$SYSTEM_DIR/system.conf" ]; then
         info "checking the system install in $SYSTEM_DIR"
         # The launcher's own lock check: root-owned, writable by nobody else,
         # no writable directory above it.
         # shellcheck source=bin/pi-guarded
-        out=$( (source "$LAUNCHER" && lock_check) 2>&1) || problem "${out##*ERROR:[[:space:]]}"
+        out=$( (source "$(installed_launcher)" && lock_check) 2>&1) || problem "${out##*ERROR:[[:space:]]}"
         check_manifest "$SYSTEM_DIR" "$SYSTEM_DIR/manifest.sha256"
         check_guard "$SYSTEM_DIR/guard"
         check_same "$LAUNCHER" "$SYSTEM_DIR/bin/pi-guarded"
         check_same "$SHARE_DIR/AGENTS.md" "$SYSTEM_DIR/AGENTS.md"
         check_same "$SHARE_DIR/ext-agent.mjs" "$SYSTEM_DIR/ext-agent.mjs"
         check_same "$SHARE_DIR/settings.base.json" "$SYSTEM_DIR/settings.base.json"
-        if grep -Evq '^[[:space:]]*(#.*)?$|^setting\.(security_policy=(strict|balanced|off)|git_readonly=true|git_hardening=true|network=none)$' \
-            "$SYSTEM_DIR/system.conf"; then
+        # The launcher's own parser: whatever it reads as a floor is accepted
+        # here too (blanks, the `none` alias and `host` included); a line it
+        # refuses, or a false git floor install.sh never writes, is a changed
+        # system.conf.
+        # shellcheck source=bin/pi-guarded
+        if floors=$( (source "$(installed_launcher)" && system_conf_floors "$SYSTEM_DIR/system.conf") 2>/dev/null ); then
+            if grep -Eq '^setting\.(git_readonly|git_hardening)=false$' <<<"$floors"; then
+                problem "$SYSTEM_DIR/system.conf holds settings install.sh never writes (reinstall)"
+            fi
+        else
             problem "$SYSTEM_DIR/system.conf holds settings install.sh never writes (reinstall)"
         fi
         [ "$(readlink "$GUARD_DIR" 2>/dev/null)" = "$SYSTEM_DIR/guard" ] ||
@@ -406,6 +607,7 @@ do_check() {
         fi
         check_same "$SHARE_DIR/ext-agent.mjs" "$DATA_DIR/ext-agent.mjs"
         check_same "$SHARE_DIR/settings.base.json" "$DATA_DIR/settings.base.json"
+        check_support_manifest "$DATA_DIR"
         support="$DATA_DIR"
         link=""
     else
@@ -475,6 +677,17 @@ tool_home_ok() (
 under_home() { [[ "$1" == "$HOME_REAL/"* ]]; }
 # shellcheck disable=SC2088 # a literal ~ for the config file
 tilde() { if under_home "$1"; then printf '~/%s' "${1#"$HOME_REAL"/}"; else printf '%s' "$1"; fi; }
+# True when $1 holds no control character (C0 or DEL): a value printed into
+# auto.conf is one line, and a newline or CR would inject another setting.
+value_ok() {
+    local LC_ALL=C
+    case "$1" in
+    *[$'\001'-$'\037'$'\177']*) return 1 ;;
+    esac
+    return 0
+}
+# $1 with control characters replaced by '?', for comment lines of auto.conf.
+display_value() { printf '%s' "$1" | LC_ALL=C tr '\000-\037\177' '?'; }
 
 # --- detection -----------------------------------------------------------------
 # site.json: this home and the spellings that reach it through a symlink
@@ -550,6 +763,10 @@ detect_auto_conf() {
         d="${spec#*:}"
         [[ "$d" == /* ]] || continue
         d=$(readlink -m "$d")
+        if ! value_ok "$d"; then
+            skipped+=("$(display_value "$(tilde "$d")") for $tool (control characters in name)")
+            continue
+        fi
         under_home "$d" || continue
         if [ -d "$d" ]; then
             [ -z "$(ls -A "$d")" ] || [ -d "$d/bin" ] || [ -d "$d/pkg" ] || [ -d "$d/registry" ] ||
@@ -588,6 +805,10 @@ detect_auto_conf() {
         IFS=: read -r tool d marker <<<"$spec"
         [[ "$d" == /* ]] || continue
         d=$(readlink -m "$d")
+        if ! value_ok "$d"; then
+            skipped+=("$(display_value "$(tilde "$d")") for $tool (control characters in name)")
+            continue
+        fi
         under_home "$d" && [ -d "$d/$marker" ] || continue
         if is_protected "$d"; then
             skipped+=("$(tilde "$d") for $tool (protected location)")
@@ -601,7 +822,9 @@ detect_auto_conf() {
     # with setting.tool_homes=rw), its virtualenvs' bin/ read-only either way
     # when they are on PATH.
     d=$(readlink -m "${WORKON_HOME:-${XDG_DATA_HOME:-$HOME_REAL/.local/share}/virtualenvs}")
-    if under_home "$d" && [ -d "$d" ] && command -v pipenv >/dev/null 2>&1; then
+    if ! value_ok "$d"; then
+        skipped+=("$(display_value "$(tilde "$d")") for pipenv (control characters in name)")
+    elif under_home "$d" && [ -d "$d" ] && command -v pipenv >/dev/null 2>&1; then
         if tool_home_ok "$d"; then
             in_tool_home "$d" || tools+=("$d")
         else
@@ -616,6 +839,10 @@ detect_auto_conf() {
     for d in "${entries[@]}"; do
         [ -n "$d" ] && [ -d "$d" ] || continue
         real=$(readlink -f "$d")
+        if ! value_ok "$real"; then
+            skipped+=("$(display_value "$real") (control characters in name)")
+            continue
+        fi
         [ -n "${seen_path[$real]:-}" ] && continue
         seen_path[$real]=1
         if [ "$real" = "$AGENT_REAL" ] || [[ "$real" == "$AGENT_REAL/"* ]]; then
@@ -633,11 +860,19 @@ detect_auto_conf() {
             for link in "$real"/*; do
                 [ -L "$link" ] || continue
                 target=$(readlink -f "$link") || continue
+                if ! value_ok "$target"; then
+                    skipped+=("$(display_value "$target") for $(display_value "${link##*/}") (control characters in name)")
+                    continue
+                fi
                 [ -e "$target" ] && under_home "$target" || continue
                 [[ "$target" == "$real"/* ]] && continue
                 [[ "$target" == "$AGENT_REAL"/* ]] && continue
                 in_tool_home "$target" && continue
                 root=$(install_root "$target")
+                if ! value_ok "$root"; then
+                    skipped+=("$(display_value "$root") for $(display_value "${link##*/}") (control characters in name)")
+                    continue
+                fi
                 [ -n "${seen_ro[$root]:-}" ] && continue
                 seen_ro[$root]=1
                 if is_protected "$root"; then
@@ -689,7 +924,11 @@ detect_auto_conf() {
         entry="${entry##*/}"
         [ -n "${agent_fixed[$entry]:-}" ] && continue
         [ -L "$AGENT_DIR/$entry" ] && continue
-        rw_agent+=("$entry")
+        if value_ok "$entry"; then
+            rw_agent+=("$entry")
+        else
+            skipped+=("$(display_value "$AGENT_DIR/$entry") (control characters in name)")
+        fi
     done
 
     # What the installed Pi packages need in the sandbox (pi-guarded --check
@@ -759,6 +998,7 @@ detect_auto_conf() {
     # covered already.
     local kept=""
     while IFS= read -r -d '' d; do
+        [ -n "$d" ] || continue
         [ -n "$kept" ] && [[ "$d" == "$kept/"* ]] && continue
         kept="$d"
         printf 'mount.ro=%s\n' "$(tilde "$d")"
@@ -774,6 +1014,7 @@ detect_auto_conf() {
     for name in "${names[@]}"; do
         [ -n "${seen_name[$name]:-}" ] && continue
         seen_name[$name]=1
+        value_ok "$name" || continue
         if ! env_name_ok "$name"; then
             printf '# %s refused: it controls the sandbox or the runtime\n' "$name"
         elif [ -n "${!name+x}" ]; then
@@ -785,17 +1026,23 @@ detect_auto_conf() {
     done
     printf '\n# State Pi Packages keep in the agent dir (writable): their directories,\n'
     printf '# and what the installed ones will write (memory, agent-memory, ...).\n'
-    for entry in "${rw_agent[@]}"; do printf 'agent.rw=%s\n' "$entry"; done
+    for entry in "${rw_agent[@]}"; do
+        value_ok "$entry" && printf 'agent.rw=%s\n' "$entry"
+    done
     if [ "$((${#cfg_rw[@]} + ${#cfg_ro[@]}))" -gt 0 ]; then
         printf '\n# Settings of the installed Pi packages: one directory of ~/.config each\n'
         printf '# (the rest of ~/.config stays hidden). config.ro=NAME in config makes\n'
         printf '# one read-only again.\n'
-        for entry in "${cfg_rw[@]}"; do printf 'config.rw=%s\n' "$entry"; done
-        for entry in "${cfg_ro[@]}"; do printf 'config.ro=%s\n' "$entry"; done
+        for entry in "${cfg_rw[@]}"; do
+            value_ok "$entry" && printf 'config.rw=%s\n' "$entry"
+        done
+        for entry in "${cfg_ro[@]}"; do
+            value_ok "$entry" && printf 'config.ro=%s\n' "$entry"
+        done
     fi
     if [ "${#skipped[@]}" -gt 0 ]; then
         printf '\n# Not mounted:\n'
-        for d in "${skipped[@]}"; do printf '#   %s\n' "$d"; done
+        for d in "${skipped[@]}"; do printf '#   %s\n' "$(display_value "$d")"; done
     fi
     return 0
 }
@@ -921,8 +1168,9 @@ if [ "$SYSTEM" = true ]; then
     # side file is read from the checkout again.
     config_template=$(mktemp "$CACHE_DIR/config.XXXXXX")
     install -m 0600 "$SHARE_DIR/config.example" "$config_template"
+    CLEANUP_PATHS+=("$config_template")
     stage=$(mktemp -d "$CACHE_DIR/stage.XXXXXX")
-    trap 'rm -rf "$stage" "$stage.sha256" "$config_template"' EXIT
+    CLEANUP_PATHS+=("$stage" "$stage.sha256")
     build_guard "$stage/guard"
     mkdir "$stage/bin"
     install -m 0755 "$LAUNCHER" "$stage/bin/pi-guarded"
@@ -935,6 +1183,7 @@ if [ "$SYSTEM" = true ]; then
     (cd "$stage" && find . -type f -printf '%P\n' | LC_ALL=C sort | xargs -d '\n' sha256sum) >"$stage.sha256"
     mv "$stage.sha256" "$stage/stage.sha256"
     chmod -R a+rX "$stage"
+    verify_staged_root_step "$stage" "$config_template"
     run_system install "$stage"
     if [ "$SYSTEM_TEST" != true ] || [ "${PI_GUARD_TEST_ROOT_STEP:-}" = 1 ]; then
         # Re-check the checkout after the sudo step: post-root work reads only
@@ -953,21 +1202,24 @@ if [ "$SYSTEM" = true ]; then
     CONFIG_TEMPLATE="$config_template"
 
     # --- 2s. the user side: links only (a user-mode install is replaced) ------
-    remove_user_guard
-    ln -s "$SYSTEM_DIR/guard" "$GUARD_DIR"
-    link_to "$BIN_DIR/pi-guarded" "$SYSTEM_DIR/bin/pi-guarded" force
+    # The old user side is moved aside and put back if a link cannot be made:
+    # it is removed only after the system links are in place.
+    replace_with_link "$GUARD_DIR" "$SYSTEM_DIR/guard" ||
+        die "cannot link $GUARD_DIR to $SYSTEM_DIR/guard"
+    replace_with_link "$BIN_DIR/pi-guarded" "$SYSTEM_DIR/bin/pi-guarded" ||
+        die "cannot link $BIN_DIR/pi-guarded to $SYSTEM_DIR/bin/pi-guarded"
+    rm -rf -- "$DATA_DIR"
     info "linked: $GUARD_DIR and $BIN_DIR/pi-guarded -> $SYSTEM_DIR"
 else
     # --- 1. the guard (staged, checked, then swapped in) ---------------------------
     [ -e "$SYSTEM_DIR/system.conf" ] &&
         warn "$SYSTEM_DIR exists: pi-guarded keeps using it; this user install only serves a plain pi"
     stage=$(mktemp -d "$AGENT_DIR/extensions/.pi-security-guard.XXXXXX")
-    trap 'chmod -R u+w "$stage" 2>/dev/null; rm -rf "$stage"' EXIT
+    CLEANUP_PATHS+=("$stage")
     build_guard "$stage"
     chmod -R a-w "$stage"
-    remove_user_guard
-    mv "$stage" "$GUARD_DIR"
-    trap - EXIT
+    swap_in_tree "$stage" "$GUARD_DIR" || die "cannot install the guard in $GUARD_DIR"
+    rm -rf -- "$DATA_DIR"
     mkdir -p "$DATA_DIR"
     (cd "$GUARD_DIR" && find . -type f -printf '%P\n' | LC_ALL=C sort | xargs -d '\n' sha256sum) \
         >"$DATA_DIR/manifest.sha256"
@@ -977,6 +1229,8 @@ else
     # --- 2. support files and the launcher -----------------------------------------
     install -m 0644 "$SHARE_DIR/ext-agent.mjs" "$DATA_DIR/ext-agent.mjs"
     install -m 0644 "$SHARE_DIR/settings.base.json" "$DATA_DIR/settings.base.json"
+    (cd "$DATA_DIR" && sha256sum ext-agent.mjs settings.base.json) >"$DATA_DIR/support.sha256"
+    chmod 0644 "$DATA_DIR/support.sha256"
     rm -f "$BIN_DIR/pi-guarded"
     install -m 0755 "$LAUNCHER" "$BIN_DIR/pi-guarded"
     info "launcher installed: $BIN_DIR/pi-guarded"
@@ -1000,8 +1254,7 @@ if [ ! -f "$CONFIG_DIR/config" ]; then
     info "config written: $CONFIG_DIR/config"
 fi
 if [ "$SYSTEM" = true ]; then
-    rm -f "$config_template"
-    trap - EXIT
+    rm -f -- "$config_template"
 fi
 if [ ! -f "$CONFIG_DIR/env" ]; then
     (
@@ -1010,6 +1263,15 @@ if [ ! -f "$CONFIG_DIR/env" ]; then
     )
 fi
 
+# A first backup of $1 kept as $1.bak: an existing backup (an older version)
+# is never overwritten, so the original text stays recoverable.
+backup_file() {
+    if [ -e "$1" ] && [ ! -e "$1.bak" ] && [ ! -L "$1.bak" ]; then
+        cp -p -- "$1" "$1.bak"
+    fi
+    return 0
+}
+
 # --- 4. AGENTS.md (a plain pi reads this one; pi-guarded binds its own) --------
 if [ "$SYSTEM" = true ]; then
     if [ "$(readlink "$AGENT_DIR/AGENTS.md" 2>/dev/null)" = "$SYSTEM_DIR/AGENTS.md" ]; then
@@ -1017,14 +1279,14 @@ if [ "$SYSTEM" = true ]; then
     elif [ ! -e "$AGENT_DIR/AGENTS.md" ] || [ "$FORCE_AGENTS" = true ] ||
         agents_md | cmp -s - "$AGENT_DIR/AGENTS.md"; then
         [ -f "$AGENT_DIR/AGENTS.md" ] && [ ! -L "$AGENT_DIR/AGENTS.md" ] &&
-            cp "$AGENT_DIR/AGENTS.md" "$AGENT_DIR/AGENTS.md.bak"
+            backup_file "$AGENT_DIR/AGENTS.md"
         link_to "$AGENT_DIR/AGENTS.md" "$SYSTEM_DIR/AGENTS.md" force
         info "linked: $AGENT_DIR/AGENTS.md -> $SYSTEM_DIR/AGENTS.md"
     else
         warn "$AGENT_DIR/AGENTS.md is yours and was kept for a plain pi (pi-guarded uses $SYSTEM_DIR/AGENTS.md); --force-agents links it"
     fi
 elif [ ! -e "$AGENT_DIR/AGENTS.md" ] || [ "$FORCE_AGENTS" = true ]; then
-    [ -e "$AGENT_DIR/AGENTS.md" ] && cp "$AGENT_DIR/AGENTS.md" "$AGENT_DIR/AGENTS.md.bak"
+    backup_file "$AGENT_DIR/AGENTS.md"
     rm -f "$AGENT_DIR/AGENTS.md"
     agents_md >"$AGENT_DIR/AGENTS.md"
     info "sandbox rules written: $AGENT_DIR/AGENTS.md"
@@ -1042,9 +1304,9 @@ create)
     ;;
 fix)
     if [ "$ENFORCE_SETTINGS" = true ]; then
-        cp -p "$settings" "$settings.bak"
+        backup_file "$settings"
         "${ext_agent[@]}" enforce "$AGENT_DIR" >/dev/null
-        info "settings.json now holds the security keys (backup: $settings.bak)"
+        info "settings.json now holds the security keys (first backup kept: $settings.bak)"
     else
         "${ext_agent[@]}" check "$settings" || true
         warn "pi-guarded refuses to start with these settings; rerun with --enforce-settings"

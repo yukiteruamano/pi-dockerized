@@ -11,8 +11,24 @@ set -e # Exit on first error
 AUTO_HERE="${BASH_SOURCE[0]%/*}"
 [ "$AUTO_HERE" != "${BASH_SOURCE[0]}" ] || AUTO_HERE=.
 if [ -f "$AUTO_HERE/bin/pi-guarded" ]; then
+    # Read-only commands (--diff, --check) source the installed launcher when
+    # there is one, not the checkout's copy a session may have edited.
+    AUTO_LAUNCHER="$AUTO_HERE/bin/pi-guarded"
+    case " $* " in
+    *" --diff "* | *" --check "*)
+        AUTO_SYS=/opt/pi-guard
+        if [ "${PI_DOCKERIZED_TEST:-}" = 1 ] && [ -n "${PI_GUARD_SYSTEM_DIR:-}" ] && [ "${EUID:-0}" != 0 ]; then
+            AUTO_SYS="$PI_GUARD_SYSTEM_DIR"
+        fi
+        if [ -f "$AUTO_SYS/bin/pi-guarded" ]; then
+            AUTO_LAUNCHER="$AUTO_SYS/bin/pi-guarded"
+        elif [ -f "$HOME/.local/bin/pi-guarded" ]; then
+            AUTO_LAUNCHER="$HOME/.local/bin/pi-guarded"
+        fi
+        ;;
+    esac
     # shellcheck source=bin/pi-guarded
-    PI_GUARD_PATH_ONLY=1 source "$AUTO_HERE/bin/pi-guarded"
+    PI_GUARD_PATH_ONLY=1 source "$AUTO_LAUNCHER"
 else
     printf '[autoinstall] ERROR: run autoinstall.sh from its checkout (no bin/pi-guarded next to it)\n' >&2
     exit 3
@@ -30,6 +46,7 @@ GUARD_DIR="$AGENT_DIR/extensions/pi-security-guard"
 DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/pi-guard"
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/pi-guard"
 BIN_DIR="$HOME/.local/bin"
+HOME_REAL=$(readlink -f "$HOME")
 SYSTEM_DIR=/opt/pi-guard
 # Test seam, as in install.sh and the launcher: never honored for root.
 SYSTEM_TEST=false
@@ -168,8 +185,10 @@ while [ $# -gt 0 ]; do
         else
             FLOOR_POLICY="${1#--policy=}"
         fi
-        case "$FLOOR_POLICY" in strict | balanced | off) ;;
-        *) usage_error "--policy needs strict, balanced or off" ;;
+        case "$FLOOR_POLICY" in
+        strict | balanced | off) ;;
+        none) FLOOR_POLICY=off ;; # the sibling's name for the same mode
+        *) usage_error "--policy needs strict, balanced, off or none" ;;
         esac
         ;;
     --git-writable) GIT_WRITABLE=true ;;
@@ -207,9 +226,13 @@ if [ "$COLOR" = true ] && [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
 fi
 
 # --- helpers -------------------------------------------------------------------
-# $1 with the home written as ~, for display.
+# $1 with the home written as ~, for display. The launcher and the installer
+# print canonical paths (HOME_REAL) while this script's own paths start at
+# $HOME: both spellings abbreviate to ~.
 tilde() {
     case "$1" in
+    "$HOME_REAL") printf '%s' '~' ;;
+    "$HOME_REAL"/*) printf '%s/%s' '~' "${1#"$HOME_REAL"/}" ;;
     "$HOME") printf '%s' '~' ;;
     "$HOME"/*) printf '%s/%s' '~' "${1#"$HOME"/}" ;;
     *) printf '%s' "$1" ;;
@@ -227,6 +250,47 @@ trim() {
     local s="$1"
     s="${s#"${s%%[![:space:]]*}"}"
     printf '%s' "${s%"${s##*[![:space:]]}"}"
+}
+# Installed copies for read-only reports (--diff): run or source these, not
+# checkout files a sandboxed session may have edited. Falls back to the
+# checkout only when nothing is installed (a first --diff).
+installed_launcher() {
+    if [ -f "$SYSTEM_DIR/bin/pi-guarded" ]; then
+        printf '%s' "$SYSTEM_DIR/bin/pi-guarded"
+    elif [ -f "$BIN_DIR/pi-guarded" ]; then
+        printf '%s' "$BIN_DIR/pi-guarded"
+    else
+        printf '%s' "$LAUNCHER"
+    fi
+}
+installed_guard() {
+    if [ -f "$SYSTEM_DIR/guard/policy.mjs" ]; then
+        printf '%s' "$SYSTEM_DIR/guard"
+    elif [ -f "$GUARD_DIR/policy.mjs" ] && [ ! -L "$GUARD_DIR" ]; then
+        printf '%s' "$GUARD_DIR"
+    else
+        printf '%s' "$REPO_GUARD"
+    fi
+}
+installed_support() {
+    if [ -f "$SYSTEM_DIR/ext-agent.mjs" ] && [ -f "$SYSTEM_DIR/settings.base.json" ]; then
+        printf '%s' "$SYSTEM_DIR"
+    elif [ -f "$DATA_DIR/ext-agent.mjs" ] && [ -f "$DATA_DIR/settings.base.json" ]; then
+        printf '%s' "$DATA_DIR"
+    else
+        printf '%s' "$SHARE_DIR"
+    fi
+}
+# The guard version the checkout declares, read from policy.mjs (never run).
+checkout_guard_version() {
+    local v=""
+    if [ -f "$REPO_GUARD/policy.mjs" ]; then
+        v=$(grep -m1 -oE 'export[[:space:]]+const[[:space:]]+GUARD_VERSION[[:space:]]*=[[:space:]]*[0-9]+' \
+            "$REPO_GUARD/policy.mjs" 2>/dev/null || true)
+        v="${v##*=}"
+        v="${v//[[:space:]]/}"
+    fi
+    printf '%s' "$v"
 }
 # Questions need someone to answer them. Test seam (tests/pi-guarded.test.sh
 # feeds the answers on stdin): only with PI_DOCKERIZED_TEST=1.
@@ -290,29 +354,39 @@ ask_choice() {
 
 # What ext-agent.mjs says of settings.json: ok | create | fix | unknown.
 settings_state() {
-    local settings="$AGENT_DIR/settings.json"
+    local settings="$AGENT_DIR/settings.json" support
     if ! command -v node >/dev/null 2>&1; then
         echo unknown
     elif [ ! -f "$settings" ]; then
         echo create
-    elif node "$SHARE_DIR/ext-agent.mjs" --base "$SHARE_DIR/settings.base.json" check "$settings" >/dev/null 2>&1; then
-        echo ok
     else
-        echo fix
+        support=$(installed_support)
+        if node "$support/ext-agent.mjs" --base "$support/settings.base.json" check "$settings" >/dev/null 2>&1; then
+            echo ok
+        else
+            echo fix
+        fi
     fi
 }
 
-# The floors of the installed system.conf, as "policy git_readonly network".
+# The floors of the installed system.conf, as "policy git_readonly network":
+# read with the launcher's own parser, so blanks, `none` and `host` mean the
+# same here as in the launcher and in install.sh --check.
 installed_floors() {
-    local file="$SYSTEM_DIR/system.conf" line policy=balanced git=false network=host
+    local file="$SYSTEM_DIR/system.conf" launcher lines line key value
+    local policy=balanced git=false network=host
     [ -f "$file" ] || return 1
+    launcher=$(installed_launcher)
+    lines=$(bash -c 'source "$1" && system_conf_floors "$2"' _ "$launcher" "$file") || return 1
     while IFS= read -r line; do
-        case "$line" in
-        setting.security_policy=*) policy="${line#*=}" ;;
-        setting.git_readonly=true) git=true ;;
-        setting.network=none) network=none ;;
+        key="${line%%=*}"
+        value="${line#*=}"
+        case "$key" in
+        setting.security_policy) policy="$value" ;;
+        setting.git_readonly) if [ "$value" = true ]; then git=true; fi ;;
+        setting.network) network="$value" ;;
         esac
-    done <"$file"
+    done <<<"$lines"
     printf '%s %s %s' "$policy" "$git" "$network"
 }
 
@@ -402,7 +476,8 @@ TODO=0 # what is missing, refused or outdated: the report's exit status
 
 # The launcher is the source of the defaults and of the accepted keys.
 load_defaults() {
-    local line key
+    local line key launcher
+    launcher=$(installed_launcher)
     while IFS= read -r line; do
         case "$line" in
         list:*)
@@ -420,9 +495,9 @@ load_defaults() {
         KNOWN[$key]=1
     done < <(
         # shellcheck source=bin/pi-guarded
-        source "$LAUNCHER" && setting_defaults && printf 'list:%s\n' "${CONFIG_LIST_KEYS[@]}"
+        source "$launcher" && setting_defaults && printf 'list:%s\n' "${CONFIG_LIST_KEYS[@]}"
     )
-    [ "${#SETTING_KEYS[@]}" -gt 0 ] || die "cannot read the defaults of $LAUNCHER"
+    [ "${#SETTING_KEYS[@]}" -gt 0 ] || die "cannot read the defaults of $launcher"
 }
 
 # The keys a config file sets (last value and its line, number of lines) and
@@ -484,28 +559,16 @@ same_value() {
     [ "$a" = "$b" ]
 }
 
-# What the launcher refuses in a config file, every line of it and not only
-# the first: its parser's "LINE: message" lines, then the env.pass, agent.rw
-# and agent.tmp entries it refuses later (config_list_problems; no line
-# number). Mount and hide targets are judged when the launcher runs
-# (pi-guarded --check).
+# What the launcher refuses in a config file (its own config_file_problems:
+# the parser's "LINE: message" lines without the file name, then the env.pass,
+# agent.rw and agent.tmp entries refused after parsing): every line in one
+# call, not only the first. The launcher's report-and-read-on reader is used
+# as is, never a copy shadowing its die().
 config_problems() {
-    local file="$1"
+    local file="$1" launcher
+    launcher=$(installed_launcher)
     [ -f "$file" ] || return 0
-    (
-        # shellcheck source=bin/pi-guarded
-        source "$LAUNCHER"
-        # Report and read on, where the launcher stops.
-        die() { printf '%s\n' "${2#"$file":}" >&3; }
-        load_config_file "$file" 3>&1 >/dev/null 2>&1
-        # Only this file's entries: the launcher's defaults are not its lines.
-        ENV_PASS=("${ENV_PASS[@]:$DEFAULT_PASS_COUNT}")
-        AGENT_RW_DEFAULT=()
-        config_list_problems env
-        config_list_problems agent
-        config_list_problems paths
-        config_list_problems rules
-    ) || true
+    bash -c 'source "$1" && config_file_problems "$2"' _ "$launcher" "$file"
 }
 
 section() { # section <title> <note>
@@ -546,8 +609,9 @@ report_config() {
     # setting.cache defaults by policy: the one this configuration runs with.
     policy=$(configured_policy)
     DEFAULTS[setting.cache]=$(
+        launcher=$(installed_launcher)
         # shellcheck source=bin/pi-guarded
-        source "$LAUNCHER" && cache_default "$policy"
+        source "$launcher" && cache_default "$policy"
     )
     mapfile -t problems < <(config_problems "$file")
     for line in "${problems[@]}"; do refused_at[${line%%:*}]=1; done
@@ -716,8 +780,9 @@ report_env() {
     v=""
     if [ "${#names[@]}" -gt 0 ]; then
         mapfile -t refused < <(
+            launcher=$(installed_launcher)
             # shellcheck source=bin/pi-guarded
-            source "$LAUNCHER"
+            source "$launcher"
             for name in "${names[@]}"; do
                 if env_key_forbidden "$name"; then printf '%s\n' "$name"; fi
             done
@@ -746,8 +811,9 @@ report_env() {
 }
 
 report_allow() {
-    local file="$CONFIG_DIR/allow.json" out kind text rules=0
+    local file="$CONFIG_DIR/allow.json" out kind text rules=0 guard
     local -a skipped=()
+    guard=$(installed_guard)
     section "allow.json" "$(tilde "$file") — yours, optional: extra allow rules"
     printf '\n'
     if [ ! -f "$file" ]; then
@@ -781,7 +847,7 @@ report_allow() {
         const kept = compile(rules, (rule) => skipped.push(String(rule?.id ?? "(no id)")));
         console.log(`rules\t${kept.length}`);
         for (const id of skipped) console.log(`skipped\t${id}`);
-    ' "$REPO_GUARD/policy.mjs" "$file" 2>&1) || out="invalid"$'\t'"cannot be checked ($(tail -n 1 <<<"$out"))"
+    ' "$guard/policy.mjs" "$file" 2>&1) || out="invalid"$'\t'"cannot be checked ($(tail -n 1 <<<"$out"))"
     while IFS=$'\t' read -r kind text; do
         case "$kind" in
         rules) rules="$text" ;;
@@ -806,8 +872,29 @@ report_allow() {
     return 0
 }
 
+# True when root $1 holds exactly what manifest $2 lists, with those bytes,
+# and no symlink: what the launcher's preflight checks. $3=top limits the
+# file and link check to the files right below $root (user support files).
+manifest_matches() {
+    local root="$1" manifest="$2" top="${3:-}" expected actual
+    [ -f "$manifest" ] && [ -r "$manifest" ] || return 1
+    expected=$(cut -c67- "$manifest" | LC_ALL=C sort)
+    if [ "$top" = top ]; then
+        actual=$(cd "$root" && find . -maxdepth 1 -type f ! -path ./manifest.sha256 ! -path ./support.sha256 -printf '%P\n' | LC_ALL=C sort)
+    else
+        actual=$(cd "$root" && find . -type f ! -path ./manifest.sha256 -printf '%P\n' | LC_ALL=C sort)
+    fi
+    [ "$expected" = "$actual" ] || return 1
+    if [ "$top" = top ]; then
+        if find "$root" -maxdepth 1 -type l -print -quit 2>/dev/null | grep -q .; then return 1; fi
+    else
+        if find "$root" -type l -print -quit 2>/dev/null | grep -q .; then return 1; fi
+    fi
+    (cd "$root" && sha256sum --quiet --strict -c "$manifest" >/dev/null 2>&1)
+}
+
 report_install() {
-    local mode guard="" support="" installed="" repo="" f name differ=0 state floors
+    local mode guard="" support="" installed="" repo="" f name differ=0 state floors agents_expected agents_target
     local -a parts=()
     mode=$(installed_mode)
     section "installation" "what is installed, against this checkout ($(tilde "$REPO_ROOT"))"
@@ -832,7 +919,7 @@ report_install() {
     esac
     if command -v node >/dev/null 2>&1; then
         installed=$(node "$guard/selftest.mjs" --version 2>/dev/null || true)
-        repo=$(node "$REPO_GUARD/selftest.mjs" --version 2>/dev/null || true)
+        repo=$(checkout_guard_version)
     fi
     for f in "$REPO_GUARD"/*.ts "$REPO_GUARD"/*.mjs "$REPO_GUARD"/*.json; do
         cmp -s "$f" "$guard/${f##*/}" || differ=$((differ + 1))
@@ -854,6 +941,44 @@ report_install() {
     else
         good "guard ${installed:-(version unknown: node not found)}, the same files as this checkout"
         parts+=("guard ${installed:-?}")
+    fi
+    # The manifests the launcher's preflight checks: a missing or differing
+    # manifest stops pi-guarded, so --diff reports it as much as the files.
+    if [ "$mode" = system ]; then
+        if [ ! -f "$SYSTEM_DIR/manifest.sha256" ]; then
+            printf '   %sMISSING%s       manifest.sha256 is missing: reinstall (pi-guarded refuses to start)\n' "$RED" "$RESET"
+            TODO=$((TODO + 1))
+            parts+=("manifest missing")
+        elif manifest_matches "$SYSTEM_DIR" "$SYSTEM_DIR/manifest.sha256"; then
+            good "manifest.sha256 matches the installed files"
+        else
+            printf '   %sFIX%s           the installed files differ from their manifest.sha256: reinstall\n' "$YELLOW" "$RESET"
+            TODO=$((TODO + 1))
+            parts+=("manifest differs")
+        fi
+    else
+        if [ ! -f "$DATA_DIR/manifest.sha256" ]; then
+            printf '   %sMISSING%s       guard manifest.sha256 is missing: reinstall (pi-guarded refuses to start)\n' "$RED" "$RESET"
+            TODO=$((TODO + 1))
+            parts+=("manifest missing")
+        elif manifest_matches "$GUARD_DIR" "$DATA_DIR/manifest.sha256"; then
+            good "guard manifest.sha256 matches the installed guard"
+        else
+            printf '   %sFIX%s           the guard differs from its manifest.sha256: reinstall\n' "$YELLOW" "$RESET"
+            TODO=$((TODO + 1))
+            parts+=("manifest differs")
+        fi
+        if [ ! -f "$DATA_DIR/support.sha256" ]; then
+            printf '   %sMISSING%s       support manifest support.sha256 is missing: reinstall (pi-guarded refuses to start)\n' "$RED" "$RESET"
+            TODO=$((TODO + 1))
+            parts+=("support manifest missing")
+        elif manifest_matches "$DATA_DIR" "$DATA_DIR/support.sha256" top; then
+            good "support.sha256 matches the support files"
+        else
+            printf '   %sFIX%s           the support files differ from support.sha256: reinstall\n' "$YELLOW" "$RESET"
+            TODO=$((TODO + 1))
+            parts+=("support manifest differs")
+        fi
     fi
     if [ ! -e "$BIN_DIR/pi-guarded" ]; then
         printf '   %sMISSING%s       no launcher at %s: reinstall\n' "$RED" "$RESET" "$(tilde "$BIN_DIR/pi-guarded")"
@@ -881,7 +1006,38 @@ report_install() {
         ;;
     *) note "settings.json not checked (node not found)" ;;
     esac
-    if [ -L "$AGENT_DIR/AGENTS.md" ] || cmp -s "$SHARE_DIR/AGENTS.md" "$AGENT_DIR/AGENTS.md"; then
+    if [ "$mode" = system ]; then
+        if [ ! -f "$SYSTEM_DIR/AGENTS.md" ]; then
+            printf '   %sMISSING%s       %s is missing: reinstall\n' "$RED" "$RESET" "$(tilde "$SYSTEM_DIR/AGENTS.md")"
+            TODO=$((TODO + 1))
+            parts+=("system AGENTS.md missing")
+        elif ! cmp -s "$SHARE_DIR/AGENTS.md" "$SYSTEM_DIR/AGENTS.md"; then
+            printf '   %sOUTDATED%s      %s differs from this checkout: reinstall\n' "$YELLOW" "$RESET" "$(tilde "$SYSTEM_DIR/AGENTS.md")"
+            TODO=$((TODO + 1))
+            parts+=("system AGENTS.md differs")
+        fi
+    fi
+    agents_expected="$SHARE_DIR/AGENTS.md"
+    if [ "$mode" = system ] && [ -f "$SYSTEM_DIR/AGENTS.md" ]; then
+        agents_expected="$SYSTEM_DIR/AGENTS.md"
+    fi
+    if [ -L "$AGENT_DIR/AGENTS.md" ]; then
+        agents_target=$(readlink -m -- "$AGENT_DIR/AGENTS.md")
+        if [ ! -f "$AGENT_DIR/AGENTS.md" ]; then
+            printf '   %sMISSING%s       AGENTS.md links to %s, which does not exist or is not a file: reinstall\n' \
+                "$RED" "$RESET" "$(tilde "$agents_target")"
+            TODO=$((TODO + 1))
+            parts+=("AGENTS.md link broken")
+        elif cmp -s "$agents_expected" "$AGENT_DIR/AGENTS.md" &&
+            { [ "$mode" != system ] || cmp -s "$SHARE_DIR/AGENTS.md" "$SYSTEM_DIR/AGENTS.md"; }; then
+            good "AGENTS.md holds the sandbox rules"
+        else
+            printf '   %sOUTDATED%s      AGENTS.md links to %s and does not hold the sandbox rules: reinstall\n' \
+                "$YELLOW" "$RESET" "$(tilde "$agents_target")"
+            TODO=$((TODO + 1))
+            parts+=("AGENTS.md differs")
+        fi
+    elif cmp -s "$agents_expected" "$AGENT_DIR/AGENTS.md"; then
         good "AGENTS.md holds the sandbox rules"
     elif [ -e "$AGENT_DIR/AGENTS.md" ]; then
         note "AGENTS.md is your own text (kept; --force-agents replaces it with the sandbox rules)"
@@ -903,7 +1059,7 @@ report() {
     local entry repo_guard="?" install_cmd="./autoinstall.sh"
     load_defaults
     scan_config "$TEMPLATE" T
-    command -v node >/dev/null 2>&1 && repo_guard=$(node "$REPO_GUARD/selftest.mjs" --version 2>/dev/null || echo "?")
+    command -v node >/dev/null 2>&1 && repo_guard=$(checkout_guard_version) && [ -n "$repo_guard" ] || repo_guard="?"
     printf '%spi-guard configuration report%s   %s(nothing is written)%s\n' "$BOLD" "$RESET" "$DIM" "$RESET"
     printf '   your files   %s\n' "$(tilde "$CONFIG_DIR")"
     printf '   defaults     %s, guard %s\n' "$(tilde "$TEMPLATE")" "$repo_guard"
@@ -979,7 +1135,11 @@ guided() {
 [ -x "$INSTALLER" ] || [ -f "$INSTALLER" ] || die "install.sh not found next to autoinstall.sh ($INSTALLER)"
 
 if [ "$ACTION" = diff ]; then
-    [ "$DRY_RUN" = false ] || usage_error "--diff writes nothing already: drop --dry-run"
+    if [ "$DRY_RUN" = true ] || [ "$ENFORCE_SETTINGS" = true ] || [ "$FORCE_AGENTS" = true ] ||
+        [ -n "$FLOOR_POLICY" ] || [ "$GIT_WRITABLE" = true ] || [ "$NETWORK_NONE" = true ]; then
+        usage_error "--diff takes only --system"
+    fi
+    [ "$MODE" = user ] && usage_error "--diff finds the installed mode itself; drop --user"
     report
     exit $?
 fi

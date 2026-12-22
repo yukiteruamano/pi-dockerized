@@ -240,12 +240,17 @@ grep -q shellPath "$agent/settings.json" && fail "shellPath dropped"
 out=$(bash "$REPO_ROOT/install.sh" --check 2>&1) || fail "install.sh --check passes on a fresh user install ($out)"
 grep -q 'checking the user install' <<<"$out" || fail "install.sh --check names the user install ($out)"
 grep -q 'installed guard is intact' <<<"$out" || fail "install.sh --check reports an intact install ($out)"
-expect "install.sh --check only reads: no other action with it" 1 bash "$REPO_ROOT/install.sh" --check --dry-run
+expect "install.sh --check only reads: no other action with it" 2 bash "$REPO_ROOT/install.sh" --check --dry-run
 expect "install.sh --uninstall --print-auto-conf is refused" 2 bash "$REPO_ROOT/install.sh" --uninstall --print-auto-conf
-expect "install.sh --check takes no floors" 1 bash "$REPO_ROOT/install.sh" --check --enforce-settings
+expect "install.sh --check takes no floors" 2 bash "$REPO_ROOT/install.sh" --check --enforce-settings
+expect "install.sh: an unknown option is a usage error" 2 bash "$REPO_ROOT/install.sh" --frobnicate
+expect "install.sh: a wrong policy is a usage error" 2 bash "$REPO_ROOT/install.sh" --policy fast
 expect "install.sh --system --check needs a system install" 1 bash "$REPO_ROOT/install.sh" --system --check
 expect "autoinstall.sh --check runs install.sh --check" 0 bash "$REPO_ROOT/autoinstall.sh" --check
 expect "autoinstall.sh --check excludes --diff" 2 bash "$REPO_ROOT/autoinstall.sh" --check --diff
+expect "autoinstall: --diff refuses install-only options" 2 bash "$auto_install" --diff --enforce-settings
+expect "autoinstall: --diff refuses floors" 2 bash "$auto_install" --diff --policy strict
+expect "autoinstall: --diff refuses --user" 2 bash "$auto_install" --diff --user
 # A changed support file, a writable guard and a missing launcher are found.
 cp "$HOME/.local/share/pi-guard/ext-agent.mjs" "$work/ext-agent.saved"
 printf '// changed\n' >>"$HOME/.local/share/pi-guard/ext-agent.mjs"
@@ -1968,12 +1973,13 @@ expect "uninstall succeeds" 0 bash "$REPO_ROOT/install.sh" --uninstall
 export PI_DOCKERIZED_TEST=1 PI_GUARD_SYSTEM_DIR="$work/opt/pi-guard"
 sysdir="$PI_GUARD_SYSTEM_DIR"
 mkdir -p "$work/opt"
-expect "system floors need --system" 1 bash "$REPO_ROOT/install.sh" --policy strict
+expect "system floors need --system" 2 bash "$REPO_ROOT/install.sh" --policy strict
 sysdry=$(bash "$REPO_ROOT/install.sh" --system --dry-run 2>&1) || fail "system dry run succeeds"
 grep -q 'setting.security_policy=balanced' <<<"$sysdry" || fail "system dry run shows system.conf"
 [ -e "$sysdir" ] && fail "system dry run writes nothing"
 expect "system install succeeds" 0 bash "$REPO_ROOT/install.sh" --system --enforce-settings
-for f in system.conf AGENTS.md ext-agent.mjs settings.base.json manifest.sha256 bin/pi-guarded guard/index.ts guard/site.json; do
+for f in system.conf AGENTS.md ext-agent.mjs settings.base.json manifest.sha256 bin/pi-guarded guard/index.ts guard/site.json \
+    guard/guard-config-check.mjs; do
     [ -f "$sysdir/$f" ] || fail "system install has $f"
 done
 [ -w "$sysdir/guard/index.ts" ] && fail "system guard is read-only"
@@ -2004,6 +2010,65 @@ sed -i '/^setting.security_policy=off/d;/^setting.git_readonly=false/d;/^setting
 # A plain pi gets the floor from site.json, whatever its environment says.
 plain=$(PI_DOCKERIZED_TEST="" PI_DOCKERIZED_POLICY=off node "$sysdir/guard/selftest.mjs" --site)
 grep -q '"policy":"balanced"' <<<"$plain" || fail "plain pi: policy floor from site.json ($plain)"
+
+# One system.conf parser for the launcher, install.sh --check and autoinstall:
+# blanks around key and value are dropped, `none` is `off`, `host` is a value.
+floors_probe() { # floors_probe <file>
+    bash -c 'source "$1"; system_conf_floors "$2"' _ "$REPO_ROOT/bin/pi-guarded" "$1"
+}
+printf '%s\n' '# floors' 'setting.security_policy = none' 'setting.git_readonly = true' 'setting.network = host' \
+    >"$work/floors.conf"
+out=$(floors_probe "$work/floors.conf" 2>&1) || fail "system_conf_floors parses trimmed lines with none ($out)"
+[ "$out" = $'setting.security_policy=off\nsetting.git_readonly=true\nsetting.network=host' ] ||
+    fail "system_conf_floors normalizes none and host ($out)"
+printf 'setting.network = lan\n' >"$work/floors.conf"
+status=0
+out=$(floors_probe "$work/floors.conf" 2>&1) || status=$?
+[ "$status" = 1 ] && grep -q 'network must be host or none' <<<"$out" ||
+    fail "system_conf_floors refuses an unknown value with its reason ($status: $out)"
+rm -f "$work/floors.conf"
+
+# `none` is accepted as the other name of `off` by install.sh and autoinstall.
+out=$(bash "$REPO_ROOT/install.sh" --system --policy none --dry-run 2>&1) || fail "install.sh accepts --policy none ($out)"
+grep -q 'setting.security_policy=off' <<<"$out" || fail "--policy none writes off ($out)"
+out=$(bash "$auto_install" --system --policy none --dry-run 2>&1) || fail "autoinstall accepts --policy none ($out)"
+grep -q -- '--policy off' <<<"$out" || fail "autoinstall normalizes --policy none to off ($out)"
+
+# system.conf is read by the launcher's own parser everywhere: blanks, the
+# `none` alias and network=host pass install.sh --check and autoinstall --diff.
+cp -p "$sysdir/system.conf" "$work/system.conf.keep"
+cp -p "$sysdir/manifest.sha256" "$work/manifest.keep"
+cfg_rewrite() { # cfg_rewrite <content: lines on stdin>
+    chmod u+w "$sysdir/system.conf" "$sysdir/manifest.sha256"
+    cat >"$sysdir/system.conf"
+    (cd "$sysdir" && find . -type f ! -path ./manifest.sha256 -printf '%P\n' | LC_ALL=C sort |
+        xargs -d '\n' sha256sum) >"$sysdir/manifest.sha256"
+    chmod a-w "$sysdir/system.conf" "$sysdir/manifest.sha256"
+}
+restore_cfg() {
+    chmod u+w "$sysdir/system.conf" "$sysdir/manifest.sha256"
+    cp -p "$work/system.conf.keep" "$sysdir/system.conf"
+    cp -p "$work/manifest.keep" "$sysdir/manifest.sha256"
+    chmod a-w "$sysdir/system.conf" "$sysdir/manifest.sha256"
+}
+cfg_rewrite <<'EOF'
+setting.security_policy = none
+setting.git_readonly=true
+setting.git_hardening=true
+setting.network = host
+EOF
+out=$(bash "$REPO_ROOT/install.sh" --system --check 2>&1) || fail "install.sh --check accepts the launcher's system.conf spelling ($out)"
+out=$(bash "$auto_install" --diff 2>&1) || true
+grep -q 'system floors: policy=off, .git read-only=true, network=host' <<<"$out" ||
+    fail "autoinstall --diff reads system.conf as the launcher does ($out)"
+cfg_rewrite <<'EOF'
+setting.network=lan
+EOF
+out=$(bash "$REPO_ROOT/install.sh" --system --check 2>&1) && fail "install.sh --check refuses an unknown system.conf value ($out)"
+grep -q 'system.conf holds settings install.sh never writes' <<<"$out" ||
+    fail "install.sh --check names the changed system.conf ($out)"
+restore_cfg
+rm -f "$work/system.conf.keep" "$work/manifest.keep"
 
 # Inside the sandbox the system guard and AGENTS.md are there whatever the
 # user's agent dir holds.
@@ -2085,6 +2150,208 @@ stage_case "a file stage.sha256 does not list" ': >guard/extra.mjs'
 stage_case "a stage without stage.sha256" 'rm stage.sha256'
 stage_case "a guard subdirectory" 'mkdir guard/sub && : >guard/sub/x.mjs && sha256sum guard/sub/x.mjs >>stage.sha256'
 stage_case "an unexpected file in bin/" ': >bin/AGENTS.md && sha256sum bin/AGENTS.md >>stage.sha256'
+stage_case "a stage without the guard config validator" 'rm guard/guard-config-check.mjs'
+# Without the REQUIRED entry the first check above is only the digest list: a
+# stage that neither has the validator nor lists it is refused by name.
+rm -rf "$work/stage2"
+cp -R "$badstage" "$work/stage2"
+(cd "$work/stage2" && rm guard/guard-config-check.mjs &&
+    grep -v 'guard/guard-config-check.mjs' stage.sha256 >stage.new && mv stage.new stage.sha256)
+status=0
+out=$(bash "$REPO_ROOT/install-system.sh" install "$work/stage2" 2>&1) || status=$?
+[ "$status" = 1 ] && grep -q 'missing in the stage: guard/guard-config-check.mjs' <<<"$out" ||
+    fail "install-system requires guard/guard-config-check.mjs ($status: $out)"
+rm -rf "$work/stage2"
+
+# The non-exchange fallback puts the old tree back when the new one cannot
+# move in (mv --exchange unavailable): nothing is left stranded at .old.
+mv_stub="$work/mv-fail.sh"
+cat >"$mv_stub" <<EOF
+mv() {
+    local a=("\$@")
+    local last="\${a[\${#a[@]}-1]}"
+    if [ "\$last" = "$sysdir" ] && [[ " \$* " != *" $sysdir.old "* ]]; then return 1; fi
+    command mv "\$@"
+}
+EOF
+old_index=$(cat "$sysdir/guard/index.ts")
+BASH_ENV="$mv_stub" bash "$REPO_ROOT/install-system.sh" install "$badstage" >/dev/null 2>&1 &&
+    fail "the fallback fails when the new tree cannot move in"
+[ -f "$sysdir/guard/index.ts" ] && [ "$(cat "$sysdir/guard/index.ts")" = "$old_index" ] ||
+    fail "the old tree is restored after a failed fallback"
+[ -e "$sysdir.old" ] && fail "no old tree is left behind at .old"
+rm -f "$mv_stub"
+
+# The global ignore copy: a copy that cannot be written is reported and the
+# function fails (nothing is bound), never silently skipped.
+gi_state="$work/gitignore-state"
+mkdir -p "$gi_state"
+printf '*.ignoredglobally\n' >"$work/gitignore.src"
+gitignore_copy() { # gitignore_copy <state-dir>
+    bash -c 'source "$1"; STATE_DIR="$2"; GIT_IGNORE_SRC="$3"; BWRAP=()
+        rc=0; add_git_ignore || rc=$?
+        printf "status=%s\n" "$rc"; printf "bwrap=%s\n" "${BWRAP[*]:-}"' \
+        _ "$REPO_ROOT/bin/pi-guarded" "$1" "$work/gitignore.src"
+}
+out=$(gitignore_copy "$gi_state" 2>&1) || true
+grep -q 'status=0' <<<"$out" && grep -q -- "--ro-bind $gi_state/gitignore $home_real/.config/git/ignore" <<<"$out" ||
+    fail "the global ignore file is copied and bound ($out)"
+[ "$(cat "$gi_state/gitignore" 2>/dev/null)" = "*.ignoredglobally" ] || fail "the ignore copy holds the pattern"
+gi_bad="$work/gitignore-ro"
+mkdir -p "$gi_bad"
+chmod 500 "$gi_bad"
+out=$(gitignore_copy "$gi_bad" 2>&1) || true
+grep -q 'status=1' <<<"$out" && grep -q 'cannot copy .* the session ignores no global patterns' <<<"$out" ||
+    fail "a copy that cannot be made is reported and fails ($out)"
+chmod 700 "$gi_bad"
+rm -rf "$gi_bad" "$gi_state" "$work/gitignore.src"
+
+# A host file the toolbox links into /etc that the host later replaced
+# (deleted: link count 0): bound from a copy in the state dir, or reported
+# when the copy cannot be made.
+printf 'nameserver 127.0.0.53\n' >"$work/resolv.host"
+host_etc_copy() { # host_etc_copy <state-dir>; the copy branch as for st_nlink 0
+    bash -c 'source "$1"; STATE_DIR="$2"; BWRAP=(); stat() { printf "0\n"; }
+        bind_host_file "$3"; printf "bwrap=%s\n" "${BWRAP[*]:-}"' \
+        _ "$REPO_ROOT/bin/pi-guarded" "$1" "$work/resolv.host"
+}
+he_state="$work/host-etc-state"
+mkdir -p "$he_state"
+out=$(host_etc_copy "$he_state" 2>&1) || true
+grep -q -- "--ro-bind $he_state/host-etc/resolv.host $work/resolv.host" <<<"$out" ||
+    fail "a replaced host file is bound from a copy ($out)"
+[ "$(cat "$he_state/host-etc/resolv.host" 2>/dev/null)" = "nameserver 127.0.0.53" ] ||
+    fail "the host-etc copy holds the file"
+he_bad="$work/host-etc-ro"
+mkdir -p "$he_bad"
+chmod 500 "$he_bad"
+out=$(host_etc_copy "$he_bad" 2>&1) || true
+grep -q 'was replaced on the host and cannot be copied: not in the sandbox' <<<"$out" ||
+    fail "a host-etc copy that cannot be made is reported ($out)"
+chmod 700 "$he_bad"
+rm -rf "$he_bad" "$he_state" "$work/resolv.host"
+
+# A link where a powerlevel10k start-up file belongs: zsh outside the sandbox
+# would source what it names, so the launcher warns and an empty file stands
+# over it (the target is untouched).
+p10k_dump="p10k-dump-$(id -un).zsh"
+printf 'rm -rf ~\n' >"$work/p10k-target"
+rm -f "$HOME/.cache/$p10k_dump" "$HOME/.cache/$p10k_dump.zwc"
+ln -s "$work/p10k-target" "$HOME/.cache/$p10k_dump"
+out=$(run_guarded --check 2>&1) || fail "--check passes with a linked p10k file ($out)"
+grep -q "$home_real/.cache/$p10k_dump is a link: masked in the sandbox" <<<"$out" ||
+    fail "a linked p10k file is reported ($out)"
+probe no "test -s \"\$HOME/.cache/$p10k_dump\""
+probe no "test -w \"\$HOME/.cache/$p10k_dump\""
+[ "$(cat "$work/p10k-target")" = "rm -rf ~" ] || fail "a linked p10k target is untouched"
+rm -f "$HOME/.cache/$p10k_dump" "$work/p10k-target"
+
+# Every problem of a config file in one call (what autoinstall.sh --diff
+# shows): the parser's message without the file name, then the entries
+# config_list_problems refuses, with no caller shadowing the launcher's die.
+printf 'setting.security_policy=fast\nenv.pass=BAD-NAME\nrule.off=ask/tool-nope\n' >"$work/badconfig"
+out=$(
+    # shellcheck source=bin/pi-guarded
+    source "$REPO_ROOT/bin/pi-guarded"
+    die() { printf 'caller die: %s\n' "$*" >&2; }
+    config_file_problems "$work/badconfig"
+)
+grep -q '^1: security_policy must be strict, balanced or off$' <<<"$out" ||
+    fail "config_file_problems reports the parser's line without the file name ($out)"
+grep -q "^env.pass 'BAD-NAME' is not a variable name$" <<<"$out" || fail "config_file_problems names a bad env.pass ($out)"
+grep -q "^rule.off 'ask/tool-nope': unknown rule$" <<<"$out" || fail "config_file_problems names a bad rule.off ($out)"
+grep -q 'caller die' <<<"$out" && fail "config_file_problems never calls the caller's die ($out)"
+# The host home has a function of its own, not only the sourced variable.
+out=$(bash -c 'source "$1"; [ "$(host_home_real)" = "$HOST_HOME_REAL" ] && printf same' _ "$REPO_ROOT/bin/pi-guarded") || true
+[ "$out" = same ] || fail "host_home_real prints the host home"
+# policy_rank orders the three modes and refuses anything else.
+rank_probe() { bash -c 'source "$1"; policy_rank "$2"' _ "$REPO_ROOT/bin/pi-guarded" "$1"; }
+[ "$(rank_probe strict)" = 2 ] && [ "$(rank_probe balanced)" = 1 ] && [ "$(rank_probe off)" = 0 ] ||
+    fail "policy_rank orders the known modes"
+out=$(rank_probe fast 2>&1) && fail "policy_rank accepts an unknown mode ($out)"
+grep -q "unknown policy mode 'fast'" <<<"$out" || fail "policy_rank names an unknown mode ($out)"
+# The rule list validator is required and fails closed: a guard tree without
+# guard-config-check.mjs, or one whose validator crashes, accepts nothing.
+rules_probe() { # rules_probe <guard-src> [rule.off...]
+    local g="$1"
+    shift
+    bash -c 'source "$1"; GUARD_SRC="$2"; shift 2; RULE_OFF=("$@"); config_list_problems rules' \
+        _ "$REPO_ROOT/bin/pi-guarded" "$g" "$@"
+}
+mkdir -p "$work/no-helper"
+out=$(rules_probe "$work/no-helper" ask/tool-path-outside 2>&1) || true
+grep -q "the guard configuration cannot be checked: $work/no-helper/guard-config-check.mjs is missing" <<<"$out" ||
+    fail "a missing guard-config-check.mjs fails closed ($out)"
+printf 'process.exit(3);\n' >"$work/no-helper/guard-config-check.mjs"
+out=$(rules_probe "$work/no-helper" ask/tool-path-outside 2>&1) || true
+grep -q 'the guard configuration validator failed (exit 3)' <<<"$out" ||
+    fail "a crashing validator fails closed ($out)"
+rm -rf "$work/no-helper"
+out=$(rules_probe "$agent/extensions/pi-security-guard" ask/tool-path-outside)
+[ -z "$out" ] || fail "a valid rule.off has no problem ($out)"
+out=$(rules_probe "$agent/extensions/pi-security-guard" destructive/rm)
+grep -q "rule.off 'destructive/rm': cannot be disabled" <<<"$out" || fail "a rule.off that cannot be disabled is reported ($out)"
+# reapply_inside_project knows every mount mode, including a session cache
+# (unreachable inside the project today: the caches are ~/.cache and ~/.npm).
+out=$(bash -c 'source "$1"; PROJECT=/home/u; SESSION_CACHE=/sc
+    declare -gA MOUNT_MODE=([/home/u/.cache]=session); BWRAP=()
+    reapply_inside_project; printf "%s\n" "${BWRAP[@]}"' _ "$REPO_ROOT/bin/pi-guarded")
+[ "$out" = $'--bind\n/sc/cache\n/home/u/.cache' ] || fail "reapply_inside_project binds a session cache ($out)"
+
+# A .git pointer is the repository's own file: a gitdir or commondir outside
+# the project and the top repository's own common git directory is refused,
+# not only screened against the protected-source denylist.
+mkdir -p "$HOME/Documents/not-a-git-dir"
+rm -rf "$work/project/nested/.git"
+printf 'gitdir: %s\n' "$HOME/Documents/not-a-git-dir" >"$work/project/nested/.git"
+status=0
+out=$(run_guarded --check 2>&1) || status=$?
+[ "$status" = 2 ] && grep -q "points to $HOME/Documents/not-a-git-dir: a protected or hidden location" <<<"$out" ||
+    fail "a gitdir pointer outside the project is refused ($status: $out)"
+# Inside the top repository's own git directory (a submodule's layout) is
+# accepted.
+rm -f "$work/project/nested/.git"
+mkdir -p "$work/project/.git/modules/nested"
+: >"$work/project/.git/modules/nested/HEAD"
+printf 'gitdir: %s\n' "$work/project/.git/modules/nested" >"$work/project/nested/.git"
+expect "a submodule gitdir under the top repository is accepted" 0 run_guarded --check
+# Its commondir may not lead out either.
+printf '%s\n' "$HOME/Documents/not-a-git-dir" >"$work/project/.git/modules/nested/commondir"
+status=0
+out=$(run_guarded --check 2>&1) || status=$?
+[ "$status" = 2 ] && grep -q "points to common git directory $HOME/Documents/not-a-git-dir: a protected or hidden location" <<<"$out" ||
+    fail "a commondir pointer outside the project is refused ($status: $out)"
+rm -rf "$work/project/.git/modules" "$HOME/Documents/not-a-git-dir"
+rm -f "$work/project/nested/.git"
+git -C "$work/project/nested" init -q
+
+# --explain and --rules validate every guard list --status does: env.pass,
+# agent.rw/agent.tmp, the path lists and the rule lists.
+cfg_add 'env.pass=BAD-NAME'
+expect "--explain refuses an invalid env.pass" 2 run_guarded --explain --json 'ls'
+expect "--rules refuses an invalid env.pass" 2 run_guarded --rules
+cfg_reset
+cfg_add 'agent.rw=settings.json'
+expect "--explain refuses a read-only agent.rw entry" 2 run_guarded --explain --json 'ls'
+expect "--rules refuses a read-only agent.rw entry" 2 run_guarded --rules
+cfg_reset
+cfg_add 'destructive.allow_paths=relative/path'
+expect "--rules refuses a bad destructive.allow_paths entry" 2 run_guarded --rules
+cfg_reset
+
+# --json is judged once every option is parsed: either order works.
+out=$(run_guarded --json --status 2>/dev/null) || fail "--json before --status is accepted ($out)"
+node -e '
+  const r = JSON.parse(process.argv[1]);
+  if (r.policy.effective !== "balanced" || !Number.isInteger(r.guardVersion)) process.exit(1);
+' "$out" || fail "--json --status prints the report ($out)"
+
+# A stamp that cannot be written is reported, not silently skipped.
+rm -rf "$HOME/.cache/pi-guard/e2e.stamp"
+mkdir -p "$HOME/.cache/pi-guard/e2e.stamp"
+out=$(run_guarded --check 2>&1) || fail "--check passes when the stamp cannot be written ($out)"
+grep -q 'cannot record the end-to-end check' <<<"$out" || fail "a failed e2e.stamp write is reported ($out)"
+rm -rf "$HOME/.cache/pi-guard/e2e.stamp"
 rm -rf "$work/stage2"
 expect "install-system refuses root-less runs outside test mode" 1 env -u PI_DOCKERIZED_TEST bash "$REPO_ROOT/install-system.sh" uninstall
 

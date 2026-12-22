@@ -23,13 +23,15 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import {
+  ABSENT_KEYS,
   PACKAGE_DENIED_KEYS,
   SECURITY_KEYS,
   enforced,
   missingPackages,
+  npmPackageName,
   packageProblem,
   violations,
 } from "../share/ext-agent.mjs";
@@ -66,12 +68,15 @@ const fresh = (name) => {
 };
 
 // --- The reference settings really are the sandbox keys ------------------------------------
-// (sessionDir stays unpinned: Pi's default under the agent dir is the one
-// pi-guarded binds read-write.)
-check(
-  "base defines every security key but sessionDir",
-  SECURITY_KEYS.every((key) => key === "sessionDir" || key in base) && !("sessionDir" in base),
-);
+// Every security key is pinned to the reference file; sessionDir is a key
+// that must not be set at all (Pi's default under the agent dir is the one
+// pi-guarded binds read-write), so it lives in ABSENT_KEYS, not SECURITY_KEYS.
+check("base defines every security key", SECURITY_KEYS.every((key) => key in base));
+check("sessionDir is an absent key, not a pinned one", ABSENT_KEYS.includes("sessionDir") && !SECURITY_KEYS.includes("sessionDir"));
+check("a set sessionDir is a violation", violations({ ...base, sessionDir: "/tmp/x" }, base).length === 1);
+check("a sessionDir violation names the key", /sessionDir may not be set/.test(violations({ ...base, sessionDir: "/tmp/x" }, base)[0]));
+check("host mode refuses a set sessionDir too", violations({ ...base, sessionDir: "/tmp/x" }, base, { host: true }).length === 1);
+check("enforced drops sessionDir", !("sessionDir" in enforced({ ...base, sessionDir: "/tmp/x" }, base)));
 check("base asks before trusting a project", base.defaultProjectTrust === "ask");
 check("the baked settings declare no packages (they are host-managed)", !("packages" in base));
 
@@ -123,6 +128,19 @@ for (const bad of [
 }
 check("a local package is a violation", violations({ ...base, packages: ["npm:x", "./evil"] }, base).length === 1);
 check("a non-list packages is a violation", violations({ ...base, packages: "npm:x" }, base).length === 1);
+
+// The npm name is validated before it is joined into npm/node_modules: a name
+// with `..`, a leading `/` or extra segments would climb out of it.
+for (const ok of ["npm:pkg", "npm:pkg@1.2.3", "npm:@scope/pkg", "npm:@scope/pkg@2.0.0", "npm:pi-lens@^1"]) {
+  check(`${ok} has an npm package name`, npmPackageName(ok)?.name !== undefined);
+}
+for (const bad of ["npm:../../..", "npm:../x", "npm:/etc/x", "npm:a/b/c", "npm:@scope/../x", "npm:.", "npm:@scope", "git:x", 42]) {
+  check(`${JSON.stringify(bad)} has no npm package name`, npmPackageName(bad) === undefined);
+}
+check("the parsed npm name keeps the version", npmPackageName("npm:@s/p@1.0.0")?.version === "1.0.0");
+for (const bad of ["npm:../../..", "npm:../x", "npm:/etc/x"]) {
+  check(`package ${bad} is refused`, packageProblem(bad) !== "");
+}
 const pruned = enforced({ ...base, packages: ["npm:x", "./evil", { source: "/abs" }] }, base);
 check("enforced drops refused package entries only", JSON.stringify(pruned.packages) === '["npm:x"]');
 
@@ -269,6 +287,11 @@ check("no leftover files in the seeded directory", !existsSync(join(root, "seed"
     JSON.stringify(found),
   );
   check("missing without packages is empty", missingPackages({}, dir).length === 0);
+  check(
+    "missing skips npm names that walk out of node_modules",
+    missingPackages({ packages: ["npm:../absent", "npm:../../etc/passwd", "npm:/abs"] }, dir).length === 0,
+    JSON.stringify(missingPackages({ packages: ["npm:../absent"] }, dir)),
+  );
   writeFileSync(join(dir, "settings.json"), JSON.stringify(settings));
   const out = run(["missing", dir]);
   check("missing prints one source per line", out.status === 0 && out.stdout.trim().split("\n").length === 3, out.stdout);
@@ -316,6 +339,33 @@ check("no leftover files in the seeded directory", !existsSync(join(root, "seed"
     readdirSync(root).every((name) => !name.includes(".tmp-")),
     readdirSync(root).join(","),
   );
+}
+
+// --- a dangling link stays a link: seed writes where it points --------------------------
+{
+  const dir = fresh("dangling");
+  const real = join(dir, "real.json");
+  symlinkSync("real.json", join(dir, "settings.json"));
+  const out = run(["seed", dir]);
+  check("seed succeeds through a dangling link", out.status === 0, out.stderr);
+  check("seed keeps the link a link", lstatSync(join(dir, "settings.json")).isSymbolicLink());
+  check("seed creates the link target", existsSync(real) && JSON.stringify(JSON.parse(readFileSync(real, "utf8"))) === JSON.stringify(base));
+  check("seed through a dangling link leaves no temporary file", readdirSync(dir).every((name) => !name.includes(".tmp-")), readdirSync(dir).join(","));
+}
+
+// --- an entry path that cannot be resolved fails closed ----------------------------------
+{
+  const scriptUrl = pathToFileURL(script).href;
+  const out = spawnSync(
+    process.execPath,
+    [
+      "--input-type=module",
+      "-e",
+      `process.argv[1] = "/nonexistent-dir/ext-agent.mjs";\nawait import(${JSON.stringify(scriptUrl)});`,
+    ],
+    { encoding: "utf8" },
+  );
+  check("an unresolvable entry path exits non-zero", out.status === 1 && /cannot resolve/.test(out.stderr), `${out.status} ${out.stderr}`);
 }
 
 rmSync(root, { recursive: true, force: true });

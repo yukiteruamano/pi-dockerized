@@ -235,6 +235,15 @@ die() {
     exit "$code"
 }
 
+# A bad config line: the launcher stops (exit 2). A reader that wants every
+# problem instead (config_file_problems) overrides this function, so no
+# caller has to shadow `die`.
+config_error() { die "$E_CONFIG" "$*"; }
+
+# The host home as host_home_detect found it, for installers that source this
+# file: read it through this function rather than echoing HOST_HOME_REAL.
+host_home_real() { printf '%s' "$HOST_HOME_REAL"; }
+
 # --- paths -------------------------------------------------------------------
 # shellcheck disable=SC2088 # a literal ~ from the config, expanded here
 expand_tilde() {
@@ -665,7 +674,7 @@ SESSION_CACHE_BASE="$STATE_DIR/session-cache"
 bool_setting() {
     case "$3" in
     true | false) printf '%s' "$3" ;;
-    *) die "$E_CONFIG" "$1: $2 must be true or false" ;;
+    *) config_error "$1: $2 must be true or false" ;;
     esac
 }
 
@@ -679,10 +688,10 @@ clean_path_setting() {
     for part in "${parts[@]}"; do
         [ -n "$part" ] || continue
         [[ "$(expand_tilde "$part")" == /* ]] ||
-            die "$E_CONFIG" "$where: setting.path entries must be absolute or start with ~/ ('$part')"
+            config_error "$where: setting.path entries must be absolute or start with ~/ ('$part')"
         out="${out:+$out:}$part"
     done
-    [ -n "$out" ] || die "$E_CONFIG" "$where: setting.path is empty"
+    [ -n "$out" ] || config_error "$where: setting.path is empty"
     printf '%s' "$out"
 }
 
@@ -711,27 +720,27 @@ load_config_file() {
         setting.security_policy)
             case "$value" in strict | balanced | off) SECURITY_POLICY="$value" ;;
             none) SECURITY_POLICY=off ;; # the sibling's name for the same mode
-            *) die "$E_CONFIG" "$where: security_policy must be strict, balanced or off" ;;
+            *) config_error "$where: security_policy must be strict, balanced or off" ;;
             esac
             ;;
         setting.dotenv)
             case "$value" in mask | env | visible) DOTENV="$value" ;;
-            *) die "$E_CONFIG" "$where: dotenv must be mask, env or visible" ;;
+            *) config_error "$where: dotenv must be mask, env or visible" ;;
             esac
             ;;
         setting.tool_homes)
             case "$value" in rw | ro) TOOL_HOMES_MODE="$value" ;;
-            *) die "$E_CONFIG" "$where: tool_homes must be rw or ro" ;;
+            *) config_error "$where: tool_homes must be rw or ro" ;;
             esac
             ;;
         setting.cache)
             case "$value" in session | persist) CACHE_MODE="$value" ;;
-            *) die "$E_CONFIG" "$where: cache must be session or persist" ;;
+            *) config_error "$where: cache must be session or persist" ;;
             esac
             ;;
         config.ro | config.rw)
             config_name_refused "$value" "${key#config.}" >/dev/null &&
-                die "$E_CONFIG" "$where: $key '$value': $(config_name_refused "$value" "${key#config.}")"
+                config_error "$where: $key '$value': $(config_name_refused "$value" "${key#config.}")"
             # The later line wins (config after auto.conf): config.ro takes
             # back a config.rw of the same name, and the other way round.
             local kept_name
@@ -754,7 +763,7 @@ load_config_file() {
         setting.gpg_agent) GPG_AGENT=$(bool_setting "$where" "$key" "$value") ;;
         setting.network)
             case "$value" in host | none) NETWORK="$value" ;;
-            *) die "$E_CONFIG" "$where: network must be host or none" ;;
+            *) config_error "$where: network must be host or none" ;;
             esac
             ;;
         setting.env_file) ENV_FILE=$(expand_tilde "$value") ;;
@@ -772,9 +781,72 @@ load_config_file() {
         rule.message) RULE_MESSAGES+=("$value") ;;
         wrapper.pass) WRAPPER_PASS+=("$value") ;;
         tool.command) TOOL_COMMAND+=("$value") ;;
-        *) die "$E_CONFIG" "$where: unknown key '$key'" ;;
+        *) config_error "$where: unknown key '$key'" ;;
         esac
     done <"$file"
+}
+
+# The canonical lines of a system.conf file $1: one `setting.<key>=<value>`
+# per accepted line, comments and blank lines skipped, blanks around key and
+# value dropped, "none" normalized to "off". One parser for the launcher,
+# install.sh --check and autoinstall.sh: what the launcher enforces is what
+# the installers read. A line that is not a floor prints its reason on stderr
+# (file and line number) and fails; nothing is printed then.
+# Usage: system_conf_floors <file>
+system_conf_floors() {
+    local file="$1" line key value lineno=0 out=""
+    while IFS= read -r line || [ -n "$line" ]; do
+        lineno=$((lineno + 1))
+        line="${line%$'\r'}"
+        key=$(trim "${line%%=*}")
+        value=""
+        [[ "$line" == *=* ]] && value=$(trim "${line#*=}")
+        case "$key" in
+        "" | "#"*) continue ;;
+        setting.security_policy)
+            case "$value" in
+            strict | balanced | off) out+="setting.security_policy=$value"$'\n' ;;
+            none) out+="setting.security_policy=off"$'\n' ;;
+            *)
+                printf '%s:%s: security_policy must be strict, balanced or off\n' "$file" "$lineno" >&2
+                return 1
+                ;;
+            esac
+            ;;
+        setting.git_readonly)
+            case "$value" in
+            true | false) out+="setting.git_readonly=$value"$'\n' ;;
+            *)
+                printf '%s:%s: git_readonly must be true or false\n' "$file" "$lineno" >&2
+                return 1
+                ;;
+            esac
+            ;;
+        setting.git_hardening)
+            case "$value" in
+            true | false) out+="setting.git_hardening=$value"$'\n' ;;
+            *)
+                printf '%s:%s: git_hardening must be true or false\n' "$file" "$lineno" >&2
+                return 1
+                ;;
+            esac
+            ;;
+        setting.network)
+            case "$value" in
+            host | none) out+="setting.network=$value"$'\n' ;;
+            *)
+                printf '%s:%s: network must be host or none\n' "$file" "$lineno" >&2
+                return 1
+                ;;
+            esac
+            ;;
+        *)
+            printf "%s:%s: '%s' cannot be set in system.conf\n" "$file" "$lineno" "$key" >&2
+            return 1
+            ;;
+        esac
+    done <"$file"
+    printf '%s' "$out"
 }
 
 # system.conf (system mode): floors, not values. security_policy is the
@@ -786,34 +858,29 @@ FLOOR_GIT_HARDENING=false
 FLOOR_NETWORK_NONE=false
 load_system_floors() {
     [ "$SYSTEM_MODE" = true ] || return 0
-    local file="$SYSTEM_DIR/system.conf" key value lineno=0 where
-    while IFS='=' read -r key value || [ -n "$key" ]; do
-        lineno=$((lineno + 1))
-        where="$file:$lineno"
-        key="${key//[[:space:]]/}"
-        value="${value//[[:space:]]/}"
+    local file="$SYSTEM_DIR/system.conf" lines line key value
+    lines=$(system_conf_floors "$file" 2>&1) || die "$E_GUARD" "$lines"
+    while IFS= read -r line; do
+        [ -n "$line" ] || continue
+        key="${line%%=*}"
+        value="${line#*=}"
         case "$key" in
-        "" | "#"*) continue ;;
-        setting.security_policy)
-            case "$value" in strict | balanced | off) FLOOR_POLICY="$value" ;;
-            none) FLOOR_POLICY=off ;;
-            *) die "$E_GUARD" "$where: security_policy must be strict, balanced or off" ;;
-            esac
-            ;;
-        setting.git_readonly) FLOOR_GIT_READONLY=$(bool_setting "$where" "$key" "$value") ;;
-        setting.git_hardening) FLOOR_GIT_HARDENING=$(bool_setting "$where" "$key" "$value") ;;
-        setting.network)
-            case "$value" in host) ;; none) FLOOR_NETWORK_NONE=true ;;
-            *) die "$E_GUARD" "$where: network must be host or none" ;;
-            esac
-            ;;
-        *) die "$E_GUARD" "$where: '$key' cannot be set in system.conf" ;;
+        setting.security_policy) FLOOR_POLICY="$value" ;;
+        setting.git_readonly) FLOOR_GIT_READONLY="$value" ;;
+        setting.git_hardening) FLOOR_GIT_HARDENING="$value" ;;
+        setting.network) if [ "$value" = none ]; then FLOOR_NETWORK_NONE=true; fi ;;
         esac
-    done <"$file"
+    done <<<"$lines"
+    return 0
 }
 
 policy_rank() {
-    case "$1" in strict) echo 2 ;; balanced) echo 1 ;; *) echo 0 ;; esac
+    case "$1" in
+    strict) echo 2 ;;
+    balanced) echo 1 ;;
+    off) echo 0 ;;
+    *) die "$E_CONFIG" "unknown policy mode '$1'" ;;
+    esac
 }
 
 apply_system_floors() {
@@ -1094,13 +1161,24 @@ config_list_problems() {
     if [ "$1" = rules ]; then
         [ "${#RULE_OFF[@]}" -gt 0 ] || [ "${#RULE_MESSAGES[@]}" -gt 0 ] ||
             [ "${#WRAPPER_PASS[@]}" -gt 0 ] || [ "${#TOOL_COMMAND[@]}" -gt 0 ] || return 0
-        local helper="$GUARD_SRC/guard-config-check.mjs" args=() item
-        [ -f "$helper" ] || return 0
+        local helper="$GUARD_SRC/guard-config-check.mjs" args=() item out="" code=0
+        if [ ! -f "$helper" ]; then
+            printf 'the guard configuration cannot be checked: %s is missing (reinstall the guard)\n' "$helper"
+            return 0
+        fi
         for item in "${RULE_OFF[@]}"; do args+=(--rule-off "$item"); done
         for item in "${RULE_MESSAGES[@]}"; do args+=(--rule-message "$item"); done
         for item in "${WRAPPER_PASS[@]}"; do args+=(--wrapper "$item"); done
         for item in "${TOOL_COMMAND[@]}"; do args+=(--tool "$item"); done
-        node_clean "$helper" "${args[@]}" 2>/dev/null || true
+        # Exit 0: accepted; 1 with one problem per line: refused. Non-zero
+        # with no line at all is the validator itself failing (missing node,
+        # a crash): fail closed rather than accept every entry.
+        out=$(node_clean "$helper" "${args[@]}" 2>/dev/null) || code=$?
+        if [ -n "$out" ]; then
+            printf '%s\n' "$out"
+        elif [ "$code" != 0 ]; then
+            printf 'the guard configuration validator failed (exit %s): rule.off, rule.message, wrapper.pass and tool.command were not checked\n' "$code"
+        fi
         return 0
     fi
     if [ "$1" = env ]; then
@@ -1128,6 +1206,57 @@ config_list_problems() {
         [ "$ok" = true ] || printf "agent.tmp '%s': only %s (data, not code)\n" "$name" "${AGENT_TMP_ALLOWED[*]}"
     done
     return 0
+}
+
+# One problem per line of config file $1: every line the parser refuses (the
+# file name dropped), then the entries config_list_problems refuses (no line:
+# they are judged after parsing). Runs in a subshell that reports and reads on
+# where load_config_file stops the launcher, so callers (autoinstall.sh --diff)
+# never shadow the launcher's die() themselves.
+config_file_problems() {
+    local file="$1"
+    [ -f "$file" ] || return 0
+    (
+        config_error() { printf '%s\n' "${1#"$file":}" >&3; }
+        load_config_file "$file" 3>&1 >/dev/null 2>&1
+        # Only this file's entries: the launcher's defaults are not its lines.
+        ENV_PASS=("${ENV_PASS[@]:$DEFAULT_PASS_COUNT}")
+        AGENT_RW_DEFAULT=()
+        config_list_problems env
+        config_list_problems agent
+        config_list_problems paths
+        config_list_problems rules
+    ) || true
+}
+
+# The value of one KEY=VALUE line (the text after `=`), dotenv style: one
+# pair of matching single or double quotes around the whole value is
+# dropped, a comment or trailing spaces after the closing quote are ignored,
+# and an unmatched quote or text that is no comment after the closing quote
+# is left as written rather than cut. Unquoted values lose a trailing
+# ` # comment` and trailing blanks; nothing is expanded.
+dotenv_value() {
+    local value="$1" quote rest inner after
+    case "${value:0:1}" in
+    '"' | "'")
+        quote="${value:0:1}"
+        rest="${value:1}"
+        if [[ "$rest" == *"$quote"* ]]; then
+            inner="${rest%%"$quote"*}"
+            after="${rest#*"$quote"}"
+            if [[ "$after" =~ ^[[:space:]]*(#.*)?$ ]]; then
+                printf '%s' "$inner"
+                return 0
+            fi
+        fi
+        printf '%s' "$value"
+        ;;
+    *)
+        value="${value%%[[:space:]]#*}"
+        value="${value%"${value##*[![:space:]]}"}"
+        printf '%s' "$value"
+        ;;
+    esac
 }
 
 # The env.pass names and the env file, checked before anything runs (so
@@ -1169,13 +1298,7 @@ check_env_config() {
                 keys+="${keys:+, }$name"
                 continue
             fi
-            if [[ ${#value} -ge 2 && (("$value" == \"*\") || ("$value" == \'*\')) ]]; then
-                value="${value:1:${#value}-2}"
-            else
-                # Unquoted: a comment may follow the value (`PORT=3000 # dev`).
-                value="${value%%[[:space:]]#*}"
-                value="${value%"${value##*[![:space:]]}"}"
-            fi
+            value=$(dotenv_value "$value")
             ENV_FILE_NAMES+=("$name")
             ENV_FILE_VALUES+=("$value")
         done <"$PROJECT/.env"
@@ -1198,11 +1321,8 @@ check_env_config() {
         [[ "$v" == *=* && "$name" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] ||
             die "$E_CONFIG" "$ENV_FILE:$lineno: not a KEY=VALUE line"
         env_key_forbidden "$name" && die "$E_CONFIG" "$ENV_FILE:$lineno: $name controls the sandbox or the runtime"
-        # One pair of matching quotes around the whole value is dropped
-        # (dotenv style); nothing is expanded.
-        if [[ ${#value} -ge 2 && (("$value" == \"*\") || ("$value" == \'*\')) ]]; then
-            value="${value:1:${#value}-2}"
-        fi
+        # Matching quotes, comments and unmatched quotes: dotenv_value.
+        value=$(dotenv_value "$value")
         ENV_FILE_NAMES+=("$name")
         ENV_FILE_VALUES+=("$value")
     done <"$ENV_FILE"
@@ -1212,6 +1332,7 @@ check_env_config() {
 # --- arguments -----------------------------------------------------------------
 MODE=run
 JSON_OUTPUT=false
+JSON_REQUESTED=false
 DRY_RUN=false
 PI_ARGS=()
 STATUS_ARGS=()
@@ -1239,16 +1360,11 @@ parse_args() {
             ;;
         --status) MODE=status ;;
         --doctor) MODE=doctor ;;
-        --json)
-            case "$MODE" in
-            status | doctor) JSON_OUTPUT=true ;;
-            *) die "$E_CONFIG" "--json goes with --status or --doctor" ;;
-            esac
-            ;;
+        --json) JSON_REQUESTED=true ;;
         --shell) MODE=shell ;;
         --dry-run) DRY_RUN=true ;;
         --policy)
-            [ -n "${2:-}" ] || die "$E_CONFIG" "--policy needs strict, balanced or off"
+            [ -n "${2:-}" ] || die "$E_CONFIG" "--policy needs strict, balanced, off or none"
             POLICY_OVERRIDE="$2"
             shift
             ;;
@@ -1261,6 +1377,14 @@ parse_args() {
         esac
         shift
     done
+    # --json is judged once every option is parsed, wherever it was written
+    # (`--json --status` works like `--status --json`).
+    if [ "$JSON_REQUESTED" = true ]; then
+        case "$MODE" in
+        status | doctor) JSON_OUTPUT=true ;;
+        *) die "$E_CONFIG" "--json goes with --status or --doctor" ;;
+        esac
+    fi
     PI_ARGS=("$@")
     case "$MODE" in
     status | doctor)
@@ -1273,7 +1397,12 @@ parse_args() {
     local arg
     for arg in "${PI_ARGS[@]}"; do
         case "$arg" in
-        --no-extensions | -ne | --agent-dir | --agent-dir=* | --session-dir | --session-dir=*)
+        --no-extensions | -ne | --agent-dir | --agent-dir=* | --session-dir | --session-dir=* | \
+            --extension | --extension=* | -e | -e=* | -e* | -ne*)
+            # Short-option spellings Pi uses for an extension: -e with its
+            # value attached (-efoo) and the -ne cluster (-nex). Other
+            # single-dash clusters are left to Pi's own parser (not pinned
+            # here).
             die "$E_CONFIG" "'$arg' would bypass the guard or the sandboxed state; not allowed here"
             ;;
         esac
@@ -1363,7 +1492,7 @@ preflight() {
     #    none added or removed (Pi loads what the guard imports, so a stray
     #    file is refused too), no symlink; in system mode also root-owned.
     [ "$SYSTEM_MODE" = true ] && lock_check
-    local expected actual
+    local expected actual support_manifest
     expected=$(cut -c67- "$MANIFEST" | LC_ALL=C sort)
     actual=$(cd "$MANIFEST_ROOT" && find . -type f ! -path ./manifest.sha256 -printf '%P\n' | LC_ALL=C sort)
     if [ "$expected" != "$actual" ] ||
@@ -1373,10 +1502,36 @@ preflight() {
     if find "$MANIFEST_ROOT" -type l -print -quit | grep -q .; then
         die "$E_GUARD" "the guard install contains a symlink; reinstall it"
     fi
+    # User mode: the support files live beside the manifest, not in the guard
+    # tree. They run at every launch, so cover them too.
+    if [ "$SYSTEM_MODE" = false ]; then
+        support_manifest="$SUPPORT_DIR/support.sha256"
+        [ -f "$support_manifest" ] ||
+            die "$E_GUARD" "the support manifest is missing: $support_manifest; reinstall it (install.sh)"
+        expected=$(cut -c67- "$support_manifest" | LC_ALL=C sort)
+        actual=$(cd "$SUPPORT_DIR" && find . -maxdepth 1 -type f ! -path ./manifest.sha256 ! -path ./support.sha256 -printf '%P\n' | LC_ALL=C sort)
+        if [ "$expected" != "$actual" ] ||
+            ! (cd "$SUPPORT_DIR" && sha256sum --quiet --strict -c "$support_manifest" >/dev/null 2>&1); then
+            die "$E_GUARD" "the installed support files differ from their manifest; reinstall them (install.sh)"
+        fi
+        if find "$SUPPORT_DIR" -maxdepth 1 -type l -print -quit | grep -q .; then
+            die "$E_GUARD" "the support install contains a symlink; reinstall it"
+        fi
+    fi
 
-    # 2. The guard's own boot check, in the mode this session uses.
-    if ! PI_DOCKERIZED_POLICY="$SECURITY_POLICY" PI_DOCKERIZED_TEST="" \
-        node_clean "$GUARD_SRC/selftest.mjs"; then
+    # 2. The guard's own boot check, in the environment the session uses
+    #    (policy, git hardening and the accepted guard configuration lists).
+    if ! (
+        export PI_DOCKERIZED_POLICY="$SECURITY_POLICY"
+        export PI_DOCKERIZED_TEST=""
+        if [ "$GIT_HARDENING" = true ]; then
+            export PI_DOCKERIZED_GIT_HARDENING=1
+        else
+            export PI_DOCKERIZED_GIT_HARDENING=0
+        fi
+        export_guard_config_env
+        node_clean "$GUARD_SRC/selftest.mjs"
+    ); then
         die "$E_GUARD" "the security guard failed its self-test"
     fi
     if [ "$MODE" = check ]; then
@@ -1815,34 +1970,140 @@ rw_bind() { BWRAP+=(--bind "$1" "$1"); }
 
 # Read-only .git entries (project, nested repositories, in-project gitdirs).
 GIT_RO_COUNT=0
-# A path of the project under one of its `hide=` directories (the project
-# itself is never one).
+# A path made absolute and lexically normalized without following a link:
+# what a `hide=` or `.git` pointer says, so a rule written against a link
+# also matches the link's name and its target separately.
+raw_path() {
+    local p="$1"
+    case "$p" in
+    /*) ;;
+    *) p="$PWD/$p" ;;
+    esac
+    realpath -m -s -- "$p"
+}
+
+# A path of the project (or under a hide) under one of its `hide=` entries
+# (the project itself is never one). Both the written path and the canonical
+# one are compared, against both forms of every hide entry: a hide=.git or a
+# hide of a symlink's target matches what the link names too.
 hidden_in_project() {
-    local p
+    local target="$1" raw canon p praw pcanon in_project=false
+    raw=$(raw_path "$target")
+    canon=$(canonical "$target")
+    within "$target" "$PROJECT" && in_project=true
     for p in "${HIDE[@]}"; do
-        p=$(canonical "$(expand_tilde "$p")")
-        [ -d "$p" ] && [ "$p" != "$PROJECT" ] && within "$p" "$PROJECT" && within "$1" "$p" && return 0
+        praw=$(raw_path "$(expand_tilde "$p")")
+        pcanon=$(canonical "$(expand_tilde "$p")")
+        # A `hide` of the project itself or of a directory holding it hides
+        # nothing of the project in the sandbox (the project binds on top
+        # of it): it must not hide project paths here either.
+        if [ "$in_project" = true ] && { within "$PROJECT" "$praw" || within "$PROJECT" "$pcanon"; }; then
+            continue
+        fi
+        if within "$raw" "$praw" || within "$raw" "$pcanon" ||
+            within "$canon" "$praw" || within "$canon" "$pcanon"; then
+            return 0
+        fi
     done
+    return 1
+}
+# True when a Git directory $1 may not be bound at all: a protected place,
+# or under a hidden root the sandbox always hides (`/tmp` excepted: projects
+# and scratch worktrees live there; tests and the scratch dir).
+git_source_refused() {
+    local src="$1" p
+    protected_source "$src" allow-hidden-desc && return 0
+    for p in /run /var/mnt /var/log/journal /var/lib/systemd/coredump /proc /sys /dev; do
+        within "$src" "$p" && return 0
+    done
+    return 1
+}
+# Reads $1/commondir, following a symlink there, and sets GIT_COMMON to the
+# canonical common git directory. Returns 1 when there is no commondir; dies
+# (E_CONFIG) when it exists but is not a readable regular file, is empty, or
+# names no directory. $2 names the pointer in messages.
+GIT_COMMON=""
+git_commondir() {
+    local gitdir="$1" entry="$2" cfile="$1/commondir" resolved line common
+    GIT_COMMON=""
+    if [ ! -e "$cfile" ] && [ ! -L "$cfile" ]; then return 1; fi
+    resolved=$(canonical "$cfile")
+    [ -f "$resolved" ] && [ -r "$resolved" ] ||
+        die "$E_CONFIG" "$entry: $gitdir/commondir is not a readable regular file"
+    line=""
+    IFS= read -r line <"$resolved" || true
+    line="${line%$'\r'}"
+    [ -n "$line" ] || die "$E_CONFIG" "$entry: $gitdir/commondir is empty"
+    [[ "$line" == /* ]] || line="$gitdir/$line"
+    common=$(canonical "$line")
+    [ -d "$common" ] ||
+        die "$E_CONFIG" "$entry: common git directory $common does not exist"
+    GIT_COMMON="$common"
+    return 0
+}
+# True when a Git directory $1 lies inside the project or inside the top
+# repository's own common git directory $2 (empty when the top repository's
+# .git is inside the project): where a repository's linked worktree and
+# submodule git directories live. A `.git` pointer is the repository's own
+# file, so any other host directory is refused, not merely checked against
+# the protected-source denylist.
+git_target_in_repo() {
+    local src="$1" top_common="${2:-}"
+    within "$src" "$PROJECT" && return 0
+    [ -n "$top_common" ] && within "$src" "$top_common" && return 0
     return 1
 }
 add_git_readonly() {
     [ "$GIT_READONLY" = true ] || return 0
-    local entry line target
-    local -a sources=()
+    local entry line target common src i covered b top_git="$PROJECT/.git" top_dir="" top_common=""
+    local -a sources=() external=() external_link=() gitdirs=() gitdir_entries=()
+    local -A bound_git=() externals=()
     while IFS= read -r -d '' entry; do
+        hidden_in_project "$entry" && continue
         if [ -L "$entry" ]; then
             target=$(canonical "$entry")
-            [ -e "$target" ] && within "$target" "$PROJECT" && sources+=("$target")
+            if [ "${entry##*/}" = .git ]; then
+                [ -e "$target" ] ||
+                    die "$E_CONFIG" "$entry links to $target, which does not exist: refusing a .git pointer that cannot be mounted read-only"
+                [ -d "$target" ] ||
+                    die "$E_CONFIG" "$entry links to $target, which is not a git directory: refusing a .git pointer that cannot be mounted read-only"
+                if within "$target" "$PROJECT"; then
+                    sources+=("$target")
+                else
+                    external+=("$target")
+                    external_link+=("$entry")
+                    externals[$target]=1
+                fi
+                gitdirs+=("$target")
+                gitdir_entries+=("$entry")
+            elif [ -e "$target" ] && within "$target" "$PROJECT"; then
+                sources+=("$target")
+            fi
             continue
         fi
         sources+=("$entry")
         if [ -f "$entry" ] && [ "${entry##*/}" = .git ]; then
+            line=""
             IFS= read -r line 2>/dev/null <"$entry" || true
+            line="${line%$'\r'}"
             [[ "$line" == "gitdir: "* ]] || continue
             target="${line#gitdir: }"
             [[ "$target" == /* ]] || target="$(dirname "$entry")/$target"
             target=$(canonical "$target")
-            [ -d "$target" ] && within "$target" "$PROJECT" && sources+=("$target")
+            [ -d "$target" ] ||
+                die "$E_CONFIG" "$entry names gitdir $target, which does not exist or is not a directory: refusing a .git pointer that cannot be mounted read-only"
+            if within "$target" "$PROJECT"; then
+                sources+=("$target")
+            else
+                external+=("$target")
+                external_link+=("$entry")
+                externals[$target]=1
+            fi
+            gitdirs+=("$target")
+            gitdir_entries+=("$entry")
+        elif [ -d "$entry" ] && [ "${entry##*/}" = .git ]; then
+            gitdirs+=("$entry")
+            gitdir_entries+=("$entry")
         fi
     done < <(find "$PROJECT" -mindepth 1 -maxdepth "$GIT_SCAN_DEPTH" -name node_modules -prune -o \
         -name .git -prune -print0 -o -name .gitmodules -print0 2>/dev/null)
@@ -1854,31 +2115,48 @@ add_git_readonly() {
         awk -v d="$GIT_SCAN_DEPTH" '$1 > d { print substr($0, index($0, " ") + 1); exit }') || deep=""
     [ -z "$deep" ] ||
         warn "git metadata deeper than $GIT_SCAN_DEPTH levels stays writable ($deep, maybe more; changes are reported at exit)"
-    [ "${#sources[@]}" -gt 0 ] || return 0
+    [ "${#sources[@]}" -gt 0 ] || [ "${#external[@]}" -gt 0 ] || return 0
     # The project's own metadata first and outside the cap: file names that
     # sort before ".git" (a cloned repo with 64 `!N/.gitmodules`) must not
     # push it past GIT_MOUNT_MAX. Then the other repositories' .git, then the
     # .gitmodules files.
-    local src top_git="$PROJECT/.git" top_dir=""
+    local src
     local -a nested_git=() modules=()
     if [ -L "$top_git" ]; then
         top_dir=$(canonical "$top_git")
     elif [ -f "$top_git" ]; then
         line=""
         IFS= read -r line 2>/dev/null <"$top_git" || true
+        line="${line%$'\r'}"
         if [[ "$line" == "gitdir: "* ]]; then
             target="${line#gitdir: }"
             [[ "$target" == /* ]] || target="$PROJECT/$target"
             top_dir=$(canonical "$target")
         fi
     fi
+    # The top repository's own common git directory: the only place outside
+    # the project a `.git` pointer may lead (a linked worktree's main
+    # repository, a submodule's modules/). An outside directory that is no
+    # git directory (no HEAD) is no common git directory to mount read-only.
+    if [ -n "$top_dir" ]; then
+        if git_commondir "$top_dir" "$top_git"; then
+            top_common="$GIT_COMMON"
+        else
+            top_common="$top_dir"
+        fi
+        if ! within "$top_common" "$PROJECT" && [ ! -f "$top_common/HEAD" ]; then
+            top_common=""
+        fi
+    fi
     while IFS= read -r -d '' src; do
+        [ -n "$src" ] || continue
         # Git metadata under a `hide` directory stays hidden, the project's
         # own included (hide=.git): binding it would bring the repository's
         # whole history back.
         hidden_in_project "$src" && continue
         if [ "$src" = "$top_git" ] || [ "$src" = "$PROJECT/.gitmodules" ] || [ "$src" = "$top_dir" ]; then
             ro_bind "$src"
+            bound_git[$src]=1
             GIT_RO_COUNT=$((GIT_RO_COUNT + 1))
         elif [ "${src##*/}" = .gitmodules ]; then
             modules+=("$src")
@@ -1886,7 +2164,6 @@ add_git_readonly() {
             nested_git+=("$src")
         fi
     done < <(printf '%s\0' "${sources[@]}" | LC_ALL=C sort -z -u)
-    add_worktree_common
     local bound=0
     for src in "${nested_git[@]}" "${modules[@]}"; do
         if [ "$bound" -ge "$GIT_MOUNT_MAX" ]; then
@@ -1894,34 +2171,54 @@ add_git_readonly() {
             break
         fi
         ro_bind "$src"
+        bound_git[$src]=1
         bound=$((bound + 1))
         GIT_RO_COUNT=$((GIT_RO_COUNT + 1))
     done
-}
-
-# A linked worktree's main repository (outside the project): read-only, and
-# only when its pointers have the shape git creates (detect_git_worktree).
-add_worktree_common() {
-    local line gitdir common back p
-    [ -f "$PROJECT/.git" ] && [ ! -L "$PROJECT/.git" ] || return 0
-    # hide=.git masks the gitfile: the main repository stays hidden too, or
-    # its whole history would come back through this bind.
-    for p in "${HIDE[@]}"; do
-        [ "$(canonical "$(expand_tilde "$p")")" = "$PROJECT/.git" ] && return 0
+    # Every discovered Git directory (the project's, nested ones, and those a
+    # `.git` symlink or gitfile points at in or out of the project): judge it
+    # and its commondir, bind the common directory read-only when it is not
+    # already covered, and (out-of-project) the gitdir itself, or refuse the
+    # launch. A writable gitdir would let the session add hooks or config the
+    # user's git runs outside the sandbox.
+    for i in "${!gitdirs[@]}"; do
+        entry="${gitdir_entries[$i]}"
+        target="${gitdirs[$i]}"
+        [ -d "$target" ] ||
+            die "$E_CONFIG" "$entry points to $target, which is not a git directory: refusing a .git pointer that cannot be mounted read-only"
+        git_source_refused "$target" &&
+            die "$E_CONFIG" "$entry points to $target: a protected or hidden location"
+        git_target_in_repo "$target" "$top_common" ||
+            die "$E_CONFIG" "$entry points to $target: a protected or hidden location"
+        hidden_in_project "$entry" && continue
+        hidden_in_project "$target" && continue
+        common=""
+        if git_commondir "$target" "$entry"; then
+            common="$GIT_COMMON"
+        fi
+        if [ -n "$common" ] && [ "$common" != "$target" ]; then
+            git_source_refused "$common" &&
+                die "$E_CONFIG" "$entry points to common git directory $common: a protected or hidden location"
+            git_target_in_repo "$common" "$top_common" ||
+                die "$E_CONFIG" "$entry points to common git directory $common: a protected or hidden location"
+            covered=0
+            if ! hidden_in_project "$common"; then
+                for b in "${!bound_git[@]}"; do
+                    within "$common" "$b" && { covered=1; break; }
+                done
+                if [ "$covered" -eq 0 ]; then
+                    ro_bind "$common"
+                    bound_git[$common]=1
+                    GIT_RO_COUNT=$((GIT_RO_COUNT + 1))
+                fi
+            fi
+        fi
+        if [ -n "${externals[$target]:-}" ] && [ -z "${bound_git[$target]:-}" ]; then
+            ro_bind "$target"
+            bound_git[$target]=1
+            GIT_RO_COUNT=$((GIT_RO_COUNT + 1))
+        fi
     done
-    IFS= read -r line 2>/dev/null <"$PROJECT/.git" || return 0
-    [[ "$line" == "gitdir: "* ]] || return 0
-    gitdir="${line#gitdir: }"
-    [[ "$gitdir" == /* ]] || gitdir="$PROJECT/$gitdir"
-    gitdir=$(canonical "$gitdir")
-    [ "$(basename "$(dirname "$gitdir")")" = worktrees ] || return 0
-    common=$(dirname "$(dirname "$gitdir")")
-    within "$common" "$PROJECT" && return 0
-    IFS= read -r back 2>/dev/null <"$gitdir/gitdir" || return 0
-    [ "$(canonical "$back")" = "$PROJECT/.git" ] || return 0
-    protected_source "$common" allow-hidden-desc && return 0
-    ro_bind "$common"
-    GIT_RO_COUNT=$((GIT_RO_COUNT + 1))
 }
 
 # Home content: toolchain homes, read-only mounts, read-write mounts, then
@@ -2192,7 +2489,7 @@ add_home_mounts() {
     # CACHE_HIDDEN and NPM_HIDDEN: also when missing, inside a read-write
     # ~/.cache or ~/.npm of the toolbox's (a missing one gets its mount point
     # made there; a read-only one has no place for it and keeps nothing).
-    local base user
+    local base user target
     for p in "${CACHE_HIDDEN[@]/#/.cache/}" "${NPM_HIDDEN[@]/#/.npm/}"; do
         base=$(canonical "$HOME_REAL/${p%%/*}")
         p="$base/${p#*/}"
@@ -2210,19 +2507,41 @@ add_home_mounts() {
         fi
     done
     # Shell start-up files kept in ~/.cache (CACHE_STARTUP_GLOB): read-only
-    # where they exist, this user's powerlevel10k files masked where not.
+    # where they exist, this user's powerlevel10k files masked where not. A
+    # link where one belongs is warned about and masked (an empty file stands
+    # over it): zsh outside the sandbox would source what it names.
     base=$(canonical "$HOME_REAL/.cache")
     if mode=$(mounted_mode "$base/x") && [ "$mode" = rw ]; then
         for p in "$base"/$CACHE_STARTUP_GLOB; do
-            [ -f "$p" ] && [ ! -L "$p" ] || continue
-            mode=$(mounted_mode "$p") && [ "$mode" = rw ] || continue
-            MOUNT_MODE[$p]=ro
+            if [ -L "$p" ]; then
+                mode=$(mounted_mode "$p") || continue
+                [ "$mode" = rw ] || continue
+                warn "$p is a link: masked in the sandbox (remove it)"
+                target=$(readlink -f -- "$p" 2>/dev/null) || target=""
+                if [ -n "$target" ] && [ "$target" != "$p" ] && [ -f "$target" ] && [ ! -L "$target" ]; then
+                    MOUNT_MODE[$target]=mask
+                fi
+            elif [ -f "$p" ]; then
+                mode=$(mounted_mode "$p") || continue
+                [ "$mode" = rw ] && MOUNT_MODE[$p]=ro
+            fi
         done
         user=$(id -un)
         for p in "$base/p10k-instant-prompt-$user.zsh" "$base/p10k-dump-$user.zsh"; do
             for f in "$p" "$p.zwc"; do
-                [ -e "$f" ] || [ -L "$f" ] && continue
-                mode=$(mounted_mode "$f") && [ "$mode" = rw ] && MOUNT_MODE[$f]=mask
+                if [ -L "$f" ]; then
+                    mode=$(mounted_mode "$f") || continue
+                    [ "$mode" = rw ] || continue
+                    warn "$f is a link: masked in the sandbox (remove it)"
+                    target=$(readlink -f -- "$f" 2>/dev/null) || target=""
+                    if [ -n "$target" ] && [ "$target" != "$f" ] && [ -f "$target" ] && [ ! -L "$target" ]; then
+                        MOUNT_MODE[$target]=mask
+                    fi
+                elif [ ! -e "$f" ]; then
+                    mode=$(mounted_mode "$f") || continue
+                    [ "$mode" = rw ] || continue
+                    MOUNT_MODE[$f]=mask
+                fi
             done
         done
     fi
@@ -2264,6 +2583,10 @@ reapply_inside_project() {
         hide) BWRAP+=(--tmpfs "$p") ;;
         empty) BWRAP+=(--tmpfs "$p" --remount-ro "$p") ;;
         mask) mask_bind "$p" ;;
+        # Unreachable while the session caches are ~/.cache and ~/.npm (the
+        # project is never the home they hang from), kept so no mount mode is
+        # ever silently dropped.
+        session) BWRAP+=(--bind "$SESSION_CACHE/${p##*/.}" "$p") ;;
         esac
     done < <(printf '%s\0' "${!inside[@]}" | LC_ALL=C sort -z)
 }
@@ -2402,6 +2725,7 @@ build_bwrap_args() {
             AGENT_LINKS+=("$path" "$target")
             if [ -e "$target" ]; then
                 BWRAP+=(--ro-bind "$target" "$path")
+                [ -d "$target" ] && collect_agent_dir_links "$target" "$path"
             else
                 BWRAP+=(--symlink "$(readlink "$path")" "$path")
             fi
@@ -2411,8 +2735,10 @@ build_bwrap_args() {
             rw_bind "$path"
         elif [ -n "${scratch[$entry]:-}" ] && [ -d "$path" ] && overlay_works "$path"; then
             BWRAP+=(--overlay-src "$path" --tmp-overlay "$path")
+            collect_agent_dir_links "$path"
         else
             ro_bind "$path"
+            [ -d "$path" ] && collect_agent_dir_links "$path"
         fi
     done
 
@@ -2420,14 +2746,18 @@ build_bwrap_args() {
     # user's extensions/ holds (its other extensions stay, read-only), and the
     # root-owned AGENTS.md is the session's.
     if [ "$SYSTEM_MODE" = true ]; then
+        [ -L "$AGENT_REAL/extensions" ] &&
+            AGENT_LINKS+=("$AGENT_REAL/extensions" "$(canonical "$AGENT_REAL/extensions")")
         BWRAP+=(--tmpfs "$AGENT_REAL/extensions")
         for path in "$AGENT_REAL"/extensions/* "$AGENT_REAL"/extensions/.[!.]*; do
             [ -e "$path" ] || [ -L "$path" ] || continue
             [ "$path" = "$AGENT_REAL/extensions/pi-security-guard" ] && continue
             if [ -L "$path" ]; then
+                AGENT_LINKS+=("$path" "$(canonical "$path")")
                 BWRAP+=(--symlink "$(readlink "$path")" "$path")
             else
                 ro_bind "$path"
+                [ -d "$path" ] && collect_agent_dir_links "$path"
             fi
         done
         BWRAP+=(--ro-bind "$GUARD_SRC" "$AGENT_REAL/extensions/pi-security-guard")
@@ -2470,7 +2800,7 @@ build_bwrap_args() {
     [ -n "$GITCONFIG_DATA" ] && BWRAP+=(--ro-bind-data 9 "$HOME_REAL/.gitconfig")
 
     add_home_mounts
-    add_git_ignore
+    add_git_ignore || true # already warned; the session runs without it
     # The host allow rules, read-only, where the guard is told to read them.
     if [ -f "$CONFIG_DIR/allow.json" ]; then
         ro_bind "$CONFIG_DIR/allow.json"
@@ -2546,6 +2876,17 @@ agent_link_refused() {
         return 0
     fi
     return 1
+}
+# Symlinks inside an agent-dir directory bound read-only (extensions/, npm/,
+# git/, skills/ ...): the target is judged like a linked top-level file
+# (check_agent_links). Left live, a session could rewrite a target in the
+# project or a writable mount and the next load of the entry would run it.
+collect_agent_dir_links() {
+    local dir="$1" mount="${2:-$1}" link rel
+    while IFS= read -r -d '' link; do
+        rel="${link#"$dir"/}"
+        AGENT_LINKS+=("${mount%/}/$rel" "$(canonical "$link")")
+    done < <(find "$dir" -mindepth 1 -type l -print0 2>/dev/null)
 }
 check_agent_links() {
     local i reason
@@ -2667,16 +3008,21 @@ synth_gitconfig() {
 GIT_IGNORE_SRC=""
 # A copy, not the file: nothing of ~/.config/git is mounted (its config holds
 # credential helpers), and the launcher's state dir is hidden in the sandbox.
+# A copy, not the file: nothing of ~/.config/git is mounted (its config holds
+# credential helpers), and the launcher's state dir is hidden in the sandbox.
+# A copy that cannot be made is reported and the function fails: the session
+# then gets no global ignore file instead of a silent, partial one.
 add_git_ignore() {
     [ -n "$GIT_IGNORE_SRC" ] || return 0
     local tmp=""
     if tmp=$(mktemp "$STATE_DIR/.tmp.XXXXXX" 2>/dev/null) && cat -- "$GIT_IGNORE_SRC" >"$tmp" 2>/dev/null &&
         chmod 644 "$tmp" && mv -f -- "$tmp" "$STATE_DIR/gitignore"; then
         BWRAP+=(--ro-bind "$STATE_DIR/gitignore" "$HOME_REAL/.config/git/ignore")
-    else
-        [ -n "$tmp" ] && rm -f -- "$tmp"
+        return 0
     fi
-    return 0
+    [ -n "$tmp" ] && rm -f -- "$tmp"
+    warn "cannot copy $GIT_IGNORE_SRC to $STATE_DIR/gitignore: the session ignores no global patterns"
+    return 1
 }
 
 # Commit and tag signing, when the agent it needs is forwarded: the switches,
@@ -3460,7 +3806,8 @@ e2e_run() {
         LAUNCH_ENV[PI_DOCKERIZED_AUDIT_FILE]="$SCRATCH_DIR/.e2e-audit.jsonl"
         exec_clean "$TIMEOUT_BIN" 120 "$BWRAP_BIN" --args 7 "${BWRAP[@]}" -- "$node_bin" \
             "$AGENT_REAL/extensions/pi-security-guard/e2e-check.mjs" \
-            --expect-version "$version" --audit "$AUDIT_DIR/$AUDIT_NAME" </dev/null 2>&1
+            --expect-version "$version" --audit "$AUDIT_DIR/$AUDIT_NAME" \
+            --probe-audit "$SCRATCH_DIR/.e2e-audit.jsonl" </dev/null 2>&1
     ) || status=$?
     case "$status" in 0 | 1 | 4) ;; *) status=3 ;; esac
     return "$status"
@@ -3490,9 +3837,14 @@ e2e_check() {
         ;;
     4) [ "$when" = always ] && info "end-to-end check skipped: Pi is not a managed install" ;;
     esac
-    # Passed (or not applicable): not repeated until something changes.
+    # Passed (or not applicable): not repeated until something changes. A
+    # stamp that cannot be written is reported (the check runs again next
+    # time), never dropped in silence.
     if mkdir -p "$STATE_DIR" 2>/dev/null && chmod 700 "$STATE_DIR"; then
-        printf '%s\n' "$key" >"$STATE_DIR/e2e.stamp" 2>/dev/null || true
+        printf '%s\n' "$key" >"$STATE_DIR/e2e.stamp" 2>/dev/null ||
+            warn "cannot record the end-to-end check in $STATE_DIR/e2e.stamp: it runs again at the next start"
+    else
+        warn "cannot record the end-to-end check: $STATE_DIR cannot be created: it runs again at the next start"
     fi
     return 0
 }
@@ -3557,7 +3909,7 @@ main() {
     if [ -n "$POLICY_OVERRIDE" ]; then
         case "$POLICY_OVERRIDE" in strict | balanced | off) SECURITY_POLICY="$POLICY_OVERRIDE" ;;
         none) SECURITY_POLICY=off ;;
-        *) die "$E_CONFIG" "--policy must be strict, balanced or off" ;;
+        *) die "$E_CONFIG" "--policy must be strict, balanced, off or none" ;;
         esac
     fi
     POLICY_REQUESTED="$SECURITY_POLICY"
@@ -3590,7 +3942,7 @@ main() {
         # effective policy and allow file through the same PI_DOCKERIZED_*
         # names a session uses, set here and never taken from the caller.
         local cli="explain-cli.mjs" cli_status=0 allow_file="" git_value=1 guard_problems
-        guard_problems=$(config_list_problems paths; config_list_problems rules)
+        guard_problems=$(config_list_problems env; config_list_problems agent; config_list_problems paths; config_list_problems rules)
         [ -z "$guard_problems" ] || die "$E_CONFIG" "${guard_problems%%$'\n'*}"
         [ "$MODE" = rules ] && cli="rules-cli.mjs"
         command -v node >/dev/null 2>&1 || die "$E_GUARD" "node not found"

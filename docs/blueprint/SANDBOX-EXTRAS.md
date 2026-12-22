@@ -89,7 +89,7 @@ and [PI-GUARDED.md](../PI-GUARDED.md#dotenv-files).
   `STATE_DIR/host-etc/` and the copy is bound. `/etc/localtime` becomes a
   symlink to the zone file instead.
 
-## 2. Read-only git — `add_git_readonly` (`:1644`), `add_worktree_common` (`:1720`) — `[CORE]`
+## 2. Read-only git — `add_git_readonly` — `[CORE]`
 
 - **What:** with `setting.git_readonly=true` (default; a floor in a system
   install), the project's Git metadata is bound read-only over the
@@ -106,11 +106,13 @@ and [PI-GUARDED.md](../PI-GUARDED.md#dotenv-files).
     start: it stays writable, and the post-session report covers it.
   - `hidden_in_project` (`:1636`): metadata under a `hide=` directory is
     not bound back, the project's own included (`hide=.git`).
-  - `add_worktree_common`: a linked worktree's common repository, outside
-    the project, read-only, only when the pointers have git's shape (the
-    gitdir is `…/worktrees/<name>` and its `gitdir` file points back) and
-    `protected_source` accepts it; never when `hide=` names the project's
-    `.git` (the gitfile is masked, and the main repository stays hidden).
+  - Out-of-project gitdirs: a `.git` symlink or gitfile pointing outside
+    the project (a linked worktree's `…/worktrees/<name>` and its
+    `commondir`, or a separate gitdir) is bound read-only when
+    `protected_source` accepts it; a missing, non-directory or protected
+    pointer stops the launch (exit 2) instead of staying writable. Never
+    when `hide=` names the project's `.git` (the gitfile is masked and the
+    main repository stays hidden).
 - **Why:** `.git/hooks`, `.git/config` (`core.fsmonitor`, `core.hooksPath`)
   and `.gitmodules` run code in the user's later `git` outside the sandbox
   (T-01). The guard also refuses writes to a `.git` component and unsafe

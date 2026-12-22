@@ -17,7 +17,7 @@ SYSTEM_DIR=/opt/pi-guard
 # Every file a stage may (and must) hold, relative to it. guard/ is checked
 # separately: its files are the guard's.
 REQUIRED=(system.conf AGENTS.md ext-agent.mjs settings.base.json bin/pi-guarded guard/index.ts guard/site.json
-    guard/selftest.mjs guard/e2e-check.mjs)
+    guard/selftest.mjs guard/e2e-check.mjs guard/guard-config-check.mjs)
 
 die() {
     printf '[install-system] ERROR: %s\n' "$*" >&2
@@ -120,8 +120,15 @@ install_tree() {
         if [ -e "$SYSTEM_DIR" ] || [ -L "$SYSTEM_DIR" ]; then
             remove_tree "$SYSTEM_DIR.old"
             mv -T "$SYSTEM_DIR" "$SYSTEM_DIR.old"
+            if ! mv -T "$new" "$SYSTEM_DIR"; then
+                # The new tree cannot move in: put the old one back, never
+                # leave $SYSTEM_DIR absent with it stranded at .old.
+                mv -T "$SYSTEM_DIR.old" "$SYSTEM_DIR" 2>/dev/null || true
+                die "cannot move the new tree into $SYSTEM_DIR"
+            fi
+        else
+            mv -T "$new" "$SYSTEM_DIR"
         fi
-        mv -T "$new" "$SYSTEM_DIR"
         trap - EXIT
         remove_tree "$SYSTEM_DIR.old"
     fi

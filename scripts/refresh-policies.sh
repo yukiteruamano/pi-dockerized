@@ -2,14 +2,19 @@
 set -e
 
 # Refresh the vendored policy pattern sets (policies/*.json) from the
-# upstream opencode-policy npm package: fetch a release, show exactly what changed, and only
-# with --apply copy the files, bump policies/VERSION and run the guard tests.
+# upstream opencode-policy npm package: fetch a release, show exactly what
+# changed, and only with --apply copy the files, bump policies/VERSION and run
+# the guard tests.
 #
-# Usage: scripts/refresh-policies.sh [--version X] [--from DIR|TARBALL] [--apply] [--no-verify]
+# Usage: scripts/refresh-policies.sh [--version X] [--from PATH] [--apply]
+#                                    [--no-verify]
 #   --version X   upstream release to fetch (default: latest)
 #   --from PATH   use an unpacked directory or .tgz instead of fetching
 #   --apply       write the changes (default: report only)
-#   --no-verify   skip the registry integrity check (not recommended)
+#   --verify      check the registry integrity of the fetched tarball (default)
+#   --no-verify   skip that check (not recommended: nothing is recorded for
+#                 the release)
+#   -h, --help    print this help
 #
 # The integrity of every applied release is recorded in policies/.upstream-integrity;
 # fetching that same version again must give the same bytes, whatever the
@@ -29,7 +34,8 @@ apply=false
 verify=true
 
 usage() {
-    sed -n '3,14p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+    # The header comment block (from line 3 to the first non-comment line).
+    awk 'NR < 3 { next } /^#/ { sub(/^# ?/, ""); print; next } NR > 3 { exit }' "${BASH_SOURCE[0]}"
 }
 
 while [ $# -gt 0 ]; do
@@ -61,6 +67,10 @@ done
 if ! [[ "$version" =~ ^(latest|[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?)$ ]]; then
     echo "error: invalid --version '$version' (use latest or x.y.z)" >&2
     exit 1
+fi
+
+if [ "$verify" != true ]; then
+    echo "warning: --no-verify: the release integrity is not checked or recorded" >&2
 fi
 
 work="$(mktemp -d)"
@@ -122,14 +132,43 @@ if [ -z "$source_path" ]; then
         fi
         integrity="$got"
     fi
-    tar -xzf "$tgz" -C "$work/src"
+    # The long `--file=` form keeps a tarball name starting with `-` an
+    # operand, never an option.
+    tar --extract --gzip --file="$tgz" --directory="$work/src"
 elif [ -d "$source_path" ]; then
     cp -R "$source_path"/. "$work/src/"
 elif [ -f "$source_path" ]; then
-    tar -xzf "$source_path" -C "$work/src"
+    tar --extract --gzip --file="$source_path" --directory="$work/src"
 else
     echo "error: --from path not found: $source_path" >&2
     exit 1
+fi
+
+# The release a --from tree names: its package.json (an npm tarball unpacks to
+# package/), so the pins move under --from exactly as they do with a fetch.
+source_version() {
+    local manifest
+    manifest="$(find "$work/src" -maxdepth 3 -name package.json -type f 2>/dev/null | head -n 1 || true)"
+    [ -n "$manifest" ] || return 0
+    node --input-type=module -e '
+        import { readFileSync } from "node:fs";
+        const pkg = JSON.parse(readFileSync(process.argv[1], "utf8"));
+        if (pkg.name !== "opencode-policy") process.exit(0);
+        const version = String(pkg.version ?? "");
+        if (!/^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$/.test(version)) process.exit(0);
+        process.stdout.write(version);
+    ' "$manifest"
+}
+
+if [ -n "$source_path" ]; then
+    if ! from_version="$(source_version)"; then
+        from_version=""
+    fi
+    if [ -n "$from_version" ]; then
+        resolved="$from_version"
+    else
+        echo "warning: --from tree names no opencode-policy version; the upstream pins stay as they are" >&2
+    fi
 fi
 
 # Locate each file wherever the package keeps it, and validate its shape. Every
@@ -204,16 +243,53 @@ if [ "$apply" != true ]; then
     exit 0
 fi
 
+# policies/VERSION is read from the checkout: validate it before it reaches
+# bash arithmetic, where a value such as a[$(cmd)] runs the subscript as a
+# command.
+current="$(cat "$POLICIES_DIR/VERSION")"
+case "$current" in
+'' | *[!0-9]*)
+    echo "error: policies/VERSION is not a number: '$current'" >&2
+    exit 1
+    ;;
+esac
+next=$((current + 1))
+
+# Snapshot what --apply writes, so a failing guard suite restores the vendored
+# set exactly as it was (the upstream pins included).
+backup="$work/backup"
+mkdir -p "$backup"
+for name in "${FILES[@]}" VERSION .upstream-version .upstream-integrity; do
+    if [ -f "$POLICIES_DIR/$name" ]; then
+        cp "$POLICIES_DIR/$name" "$backup/$name"
+    fi
+done
+restore_policies() {
+    local name
+    for name in "${FILES[@]}" VERSION .upstream-version .upstream-integrity; do
+        if [ -f "$backup/$name" ]; then
+            cp "$backup/$name" "$POLICIES_DIR/$name"
+        else
+            rm -f -- "$POLICIES_DIR/$name"
+        fi
+    done
+}
+
 for entry in "${to_copy[@]}"; do
     cp "${entry%:*}" "$POLICIES_DIR/${entry##*:}"
 done
-current="$(tr -d '[:space:]' <"$POLICIES_DIR/VERSION")"
-echo "$((current + 1))" >"$POLICIES_DIR/VERSION"
+echo "$next" >"$POLICIES_DIR/VERSION"
 record_upstream_pins
 echo
-echo "Applied. policies/VERSION: $current -> $((current + 1))"
+echo "Applied. policies/VERSION: $current -> $next"
 
-# Renamed or removed IDs would leave stale entries in balanced-excluded.json;
-# the test checks exactly that, along with the rest of the guard behavior.
-node "$REPO_ROOT/tests/security-guard.test.mjs"
-echo "Next: bump GUARD_VERSION in extensions/pi-security-guard/policy.mjs and update policies/README.md."
+# The guard suite runs after the write so it judges the new set: when it fails
+# the vendored files go back to what they were.
+if node "$REPO_ROOT/tests/security-guard.test.mjs"; then
+    echo "Next: bump GUARD_VERSION in extensions/pi-security-guard/policy.mjs and update policies/README.md."
+else
+    status=$?
+    restore_policies
+    echo "error: tests/security-guard.test.mjs failed; policies/ restored (VERSION $current)" >&2
+    exit "$status"
+fi

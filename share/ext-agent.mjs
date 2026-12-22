@@ -28,13 +28,15 @@ import {
   writeFileSync,
   existsSync,
   mkdirSync,
+  lstatSync,
+  readlinkSync,
   realpathSync,
   renameSync,
   rmSync,
   statSync,
   chmodSync,
 } from "node:fs";
-import { dirname, join } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 // The reference settings installed next to this script (share/, the data
@@ -44,15 +46,20 @@ const BASE_PATH =
     ? process.env.PI_DOCKERIZED_BASE_SETTINGS
     : join(dirname(fileURLToPath(import.meta.url)), "settings.base.json");
 
-// Settings whose value is part of the sandbox: project trust, where sessions
-// live, telemetry and the default tool set. Everything else (packages, theme,
-// model, ...) is the user's.
+// Settings whose value is part of the sandbox: project trust, telemetry and
+// the default tool set, pinned to the reference settings. Everything else
+// (packages, theme, model, ...) is the user's.
 export const SECURITY_KEYS = [
   "defaultProjectTrust",
-  "sessionDir",
   "enableInstallTelemetry",
   "defaultTools",
 ];
+
+// Keys that must not be set at all: Pi's own defaults are the ones pi-guarded
+// binds (the session dir under the agent dir, writable in the sandbox). A
+// value written by a package or a host file would move sessions elsewhere, so
+// they are violations when present and dropped by enforce.
+export const ABSENT_KEYS = ["sessionDir"];
 
 // Keys a host-written settings.json may carry besides the security keys: user
 // preferences only. Left out on purpose: packages, extensions, skills, prompts
@@ -134,11 +141,35 @@ const FILTER_KEYS = ["extensions", "skills", "prompts", "themes"];
 const unsafeFilter = (pattern) =>
   typeof pattern !== "string" || /(^|[\\/])\.\.([\\/]|$)/.test(pattern) || /^[!+-]?[\\/~]/.test(pattern);
 
+/**
+ * The bare package name and version of an `npm:` source, or undefined when the
+ * name is not one npm could serve: a bare name or `@scope/name`, with no `..`,
+ * no leading `/` and no other `/`. Any other name would climb out of
+ * npm/node_modules when joined into a path.
+ */
+export function npmPackageName(source) {
+  if (typeof source !== "string" || !source.startsWith("npm:")) return undefined;
+  const body = source.slice(4);
+  const scoped = body.startsWith("@");
+  const at = body.indexOf("@", scoped ? 1 : 0);
+  const name = at === -1 ? body : body.slice(0, at);
+  const version = at === -1 ? undefined : body.slice(at + 1);
+  const parts = (scoped ? name.slice(1) : name).split("/");
+  if (parts.length !== (scoped ? 2 : 1)) return undefined;
+  if (parts.some((part) => part === "" || part === "." || part === ".." || /[\\\s]/.test(part))) {
+    return undefined;
+  }
+  return { name, version };
+}
+
 /** Why one `packages` entry is refused, or "" when it is acceptable. */
 export function packageProblem(entry) {
   const source = typeof entry === "string" ? entry : entry?.source;
   if (typeof source !== "string" || !PACKAGE_SOURCE_RE.test(source)) {
     return `package source ${JSON.stringify(source)} is not npm:, git: or https:`;
+  }
+  if (source.startsWith("npm:") && !npmPackageName(source)) {
+    return `package source ${JSON.stringify(source)} is not an npm package name`;
   }
   if (typeof entry === "object") {
     for (const key of FILTER_KEYS) {
@@ -159,12 +190,22 @@ const packageProblems = (settings) =>
 
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 
-function readJson(path) {
+function readJsonText(path) {
+  let text;
   try {
-    return JSON.parse(readFileSync(path, "utf8"));
+    text = readFileSync(path, "utf8");
   } catch (error) {
     throw new Error(`cannot read ${path}: ${error.message}`);
   }
+  try {
+    return { text, data: JSON.parse(text) };
+  } catch (error) {
+    throw new Error(`cannot read ${path}: ${error.message}`);
+  }
+}
+
+function readJson(path) {
+  return readJsonText(path).data;
 }
 
 /**
@@ -180,16 +221,19 @@ export function violations(settings, base, { host = false } = {}) {
     (key) =>
       `${key} is ${JSON.stringify(settings[key])}, expected ${JSON.stringify(base[key])}`,
   );
+  const absent = ABSENT_KEYS.filter((key) => settings[key] !== undefined).map(
+    (key) => `${key} may not be set (${JSON.stringify(settings[key])})`,
+  );
   if (!host) {
     const denied = PACKAGE_DENIED_KEYS.filter((key) => key in settings).map(
       (key) => `${key} may not be set (it runs commands, loads code or routes traffic)`,
     );
-    return [...pinned, ...denied, ...packageProblems(settings)];
+    return [...pinned, ...absent, ...denied, ...packageProblems(settings)];
   }
   const foreign = Object.keys(settings)
-    .filter((key) => !SECURITY_KEYS.includes(key) && !PREFERENCE_KEYS.includes(key))
+    .filter((key) => !SECURITY_KEYS.includes(key) && !ABSENT_KEYS.includes(key) && !PREFERENCE_KEYS.includes(key))
     .map((key) => `${key} is not a host setting`);
-  return [...pinned, ...foreign];
+  return [...pinned, ...absent, ...foreign];
 }
 
 /**
@@ -199,6 +243,7 @@ export function violations(settings, base, { host = false } = {}) {
 export function enforced(settings, base) {
   const out = { ...settings };
   for (const key of SECURITY_KEYS) out[key] = base[key];
+  for (const key of ABSENT_KEYS) delete out[key];
   for (const key of PACKAGE_DENIED_KEYS) delete out[key];
   if ("packages" in out) {
     out.packages = Array.isArray(out.packages)
@@ -210,15 +255,28 @@ export function enforced(settings, base) {
 
 // Replace `file` in one step (a temporary file renamed over it), so neither a
 // crash nor a Pi reading it at the same time sees it half written. A link
-// (dotfiles) stays a link: its target is what gets replaced.
+// (dotfiles) stays a link: its target is what gets replaced, even when the
+// target does not exist yet (a dangling link).
 function writeAtomic(file, text) {
   let target = file;
-  let mode; // an existing file keeps its permissions, a new one follows the umask
   try {
     target = realpathSync(file);
+  } catch {
+    // A dangling link resolves to nothing yet: write where the link points, so
+    // the link stays a link instead of being replaced by a regular file.
+    let link;
+    try {
+      link = lstatSync(file).isSymbolicLink() ? readlinkSync(file, "utf8") : undefined;
+    } catch {
+      link = undefined; // not there yet: create it under its own name
+    }
+    if (link !== undefined) target = resolve(dirname(file), link);
+  }
+  let mode; // an existing file keeps its permissions, a new one follows the umask
+  try {
     mode = statSync(target).mode & 0o777;
   } catch {
-    // not there yet: create it under its own name
+    // a new target follows the umask
   }
   const tmp = `${target}.tmp-${process.pid}`;
   try {
@@ -240,10 +298,24 @@ function enforce(dir, { create, basePath = BASE_PATH }) {
     writeAtomic(file, JSON.stringify(base, null, 2) + "\n");
     return "seeded";
   }
-  const current = readJson(file);
-  if (violations(current, base).length === 0) return "ok";
-  writeAtomic(file, JSON.stringify(enforced(current, base), null, 2) + "\n");
-  return "repaired";
+  // Pi packages and the user write settings.json too: judge and replace one
+  // reading of the file, and when another writer got between the read and the
+  // rename, start over from what is there instead of dropping their keys.
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const { text, data } = readJsonText(file);
+    if (violations(data, base).length === 0) return "ok";
+    const next = JSON.stringify(enforced(data, base), null, 2) + "\n";
+    let now;
+    try {
+      now = readFileSync(file, "utf8");
+    } catch {
+      now = undefined;
+    }
+    if (now !== text) continue;
+    writeAtomic(file, next);
+    return "repaired";
+  }
+  throw new Error(`${file} keeps changing: nothing written`);
 }
 
 /**
@@ -255,10 +327,9 @@ export function missingPackages(settings, agentDir) {
   const missing = [];
   for (const entry of list) {
     const source = typeof entry === "string" ? entry : entry?.source;
-    if (typeof source !== "string" || !source.startsWith("npm:")) continue;
-    const match = source.slice(4).match(/^(@?[^@]+(?:\/[^@]+)?)(?:@(.+))?$/);
-    if (!match) continue;
-    const [, name, version] = match;
+    const parsed = npmPackageName(source);
+    if (!parsed) continue;
+    const { name, version } = parsed;
     let installed;
     try {
       installed = JSON.parse(
@@ -317,21 +388,26 @@ function main(argv) {
 // Run as a script, however it was named: through a link (a home under
 // /home -> /var/home), or from a path with spaces or non-ASCII characters,
 // which import.meta.url holds resolved and percent-encoded. A mismatch would
-// skip main() and exit 0, so `check` would pass any settings.
+// skip main() and exit 0, so `check` would pass any settings. An entry path
+// carrying this script's name that cannot be resolved is not an import
+// either: it throws, so the process exits non-zero instead of 0.
 function invokedDirectly() {
   if (!process.argv[1]) return false;
+  const self = fileURLToPath(import.meta.url);
+  if (process.argv[1] === self) return true;
   try {
-    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
-  } catch {
+    return realpathSync(process.argv[1]) === realpathSync(self);
+  } catch (error) {
+    if (basename(process.argv[1]) === basename(self)) {
+      throw new Error(`cannot resolve ${process.argv[1]}: ${error.message}`);
+    }
     return false;
   }
 }
 
-if (invokedDirectly()) {
-  try {
-    process.exit(main(process.argv.slice(2)));
-  } catch (error) {
-    console.error(`ext-agent: ${error.message}`);
-    process.exit(1);
-  }
+try {
+  if (invokedDirectly()) process.exit(main(process.argv.slice(2)));
+} catch (error) {
+  console.error(`ext-agent: ${error.message}`);
+  process.exit(1);
 }

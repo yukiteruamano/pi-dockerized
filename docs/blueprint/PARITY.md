@@ -55,7 +55,7 @@ Claude line numbers are from `bin/claude-guarded` at `2a72ae3` (the code of
 | `setup_ssh_agent`/`setup_gpg_agent` | 1346/1407 | PARITY-CHECK | 1063/1099 | = | **Fixed:** Pi runs the absolute `TIMEOUT_BIN` (`require_timeout`, L1342) |
 | `find_known_hosts`/`add_known_hosts_binds`/`add_agent_binds`/`user_socket` | 1339-1444 | CORE | 1061-1158 | = | |
 | `overlay_works` | 1623 | CORE | 1173 | ≈ | Test seam in both: Pi's `PI_GUARD_TEST_NO_OVERLAY` simulates a missing overlay (DIVERT.md §5) |
-| `add_git_readonly`/`add_worktree_common`/`hidden_in_project` | 1636-1749 | CORE | 1182-1275 | = | **Fixed:** Pi applies `hide` to the root `.git` too |
+| `add_git_readonly`/`hidden_in_project` | 1636-1749 | CORE | 1182-1275 | = | **Fixed:** Pi applies `hide` to the root `.git` too, and binds or refuses every out-of-project gitdir |
 | Agent dir (tmpfs + per-entry binds; system mode: guard and `AGENTS.md` from `/opt`) | 2174-2230 (inline) | AGENT-SPECIFIC | 1282 (`add_claude_dir`) | ≠ | Pi: `settings.json` always read-only; the guard is mounted inside the agent dir |
 | `hide=` inside the agent dir | 2238-2260 (inline) | PARITY-CHECK | — | A | Pi re-applies `hide` on top of the agent binds and refuses hiding the agent dir, `settings.json`, `AGENTS.md` or the guard (DIVERT.md §5) |
 | `add_passwd_bind` | 1467 | PARITY-CHECK | 1341 | ≈ | Pi tests the bind first (`bwrap --ro-bind / / --ro-bind passwd dest true`, L1496); claude does not |
