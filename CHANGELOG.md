@@ -5,13 +5,26 @@ Notable changes per release. The guard version is `GUARD_VERSION` in
 Releases up to 0.18.1 were `pi-dockerized`, a Docker wrapper around the same
 guard; their entries are kept below for history.
 
-## 0.2.4-solo-guard — guard 30
+## 0.2.1-solo-guard — guard 30
 
-Security-audit hardening (third round): the findings of the guard audit.
-Reinstall after pulling (`./autoinstall.sh --system` or `./install.sh --system`):
-the guard version changes to 30.
+Documentation release: the CHANGELOG, the architecture blueprints and the
+user docs are brought in line with the guard 30 tree (v0.2.0-solo-guard) —
+module sizes and line references refreshed, stale behaviour notes fixed
+(audit answers and blanket grants, `.git` pointer refusal, `parted` verbs,
+`--explain --tool`, audit rotation). Guard version unchanged (`30`).
 
-### Fixed
+## 0.2.0-solo-guard — guard 30
+
+Security-audit hardening and visibility work across guards 26–30, the first
+release since v0.1.1-solo-guard (guard 25). Reinstall after pulling
+(`./autoinstall.sh --system` or `./install.sh --system`): the guard version
+changes to 30.
+
+### Guard 30 — security-audit hardening (third round)
+
+The findings of the guard audit.
+
+#### Fixed
 
 - **Shared vocabulary:** one canonical list of shell names, interpreters,
   multi-call binaries, wrappers and deferred runners in `words.mjs` (`sudo`,
@@ -73,12 +86,9 @@ the guard version changes to 30.
   unknown policy; `rules-cli` wraps failures as exit 1 and reads rules
   through `ruleMeta()`; `explain-cli` accepts `--tool NAME`.
 
-## 0.2.3-solo-guard — guard 29
+### Guard 29 — security-audit hardening (second round)
 
-Security-audit hardening (second round). Reinstall after pulling (`./autoinstall.sh
---system` or `./install.sh --system`): the guard version changes to 29.
-
-### Fixed
+#### Fixed
 
 - **Backstops:** GNU sed `e`/`s///e` execution is refused (`backstop/sed-exec`)
   and its `r`/`R` and attached `w`/`W` files are judged; `grep`/`rg` stop option
@@ -126,12 +136,9 @@ Security-audit hardening (second round). Reinstall after pulling (`./autoinstall
   stripping is pair-aware; root staging is verified against `HEAD`; e2e receives
   `--probe-audit`.
 
-## 0.2.2-solo-guard — guard 28
+### Guard 28 — security-audit hardening
 
-Security-audit hardening. Reinstall after pulling (`./autoinstall.sh --system`
-or `./install.sh --system`): the guard version changes to 28.
-
-### Fixed
+#### Fixed
 
 - **Backstops:** `SECRET_PATH_RE` matches `<>@,` delimiters (`cat <auth.json`,
   `curl -F file=@trust.json`); host paths whose spelling is normalized away
@@ -177,12 +184,9 @@ or `./install.sh --system`): the guard version changes to 28.
   files are manifest-covered; `--check`/`--diff` prefer installed copies;
   preflight runs the self-test with the session's effective environment.
 
-## 0.2.1-solo-guard — guard 27
+### Guard 27 — security-audit hardening
 
-Security-audit hardening. Reinstall after pulling (`./autoinstall.sh --system`
-or `./install.sh --system`): the guard version changes to 27.
-
-### Fixed
+#### Fixed
 
 - **Quoted shell operands:** `argumentForm()` keeps quoted paths such as
   `"${HOME}"`, `"${PWD}"` and `"/srv/my data"` whole for destructive and
@@ -229,13 +233,9 @@ or `./install.sh --system`): the guard version changes to 27.
   quoted paths, attached short options, globs, home aliases and nested
   substitutions are handled; `..` escapes no longer false-positive.
 
-## 0.2.0-solo-guard — guard 26
+### Guard 26 — policy visibility, guard configuration and derived-command analysis
 
-Policy visibility, guard configuration and derived-command analysis. Reinstall
-after pulling (`./autoinstall.sh --system` or `./install.sh --system`): the
-guard version changes to 26.
-
-### Added
+#### Added
 
 - **Rule catalog and action intents** (`extensions/pi-security-guard/rules.mjs`):
   every built-in rule has a group, intent (`hard_stop`, `use_alternative`,
@@ -279,7 +279,7 @@ guard version changes to 26.
   `tests/guard-config.test.mjs` and `tests/residual-risk.test.mjs`; the
   policy, extension, installer and sandbox suites cover the new paths.
 
-### Changed
+#### Changed
 
 - Refusals and questions carry the rule id, optional `Segment:` evidence, any
   load-time `Config warning:` and the rule's intent footer.

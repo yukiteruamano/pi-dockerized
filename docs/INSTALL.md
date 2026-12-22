@@ -45,7 +45,7 @@ step. `./autoinstall.sh --help` lists everything.
 |---|---|
 | *(none, in a terminal)* | Guided: asks the mode, the floors and what to do with `settings.json`/`AGENTS.md`, shows the `install.sh` command, runs it when you confirm |
 | `--system` / `--user` | Root-owned install in `/opt/pi-guard` (recommended) / user-owned, no root. Neither: the mode already installed |
-| `--policy M`, `--git-writable`, `--network-none` | The system floors, as in `install.sh --system` |
+| `--policy M`, `--git-writable`, `--network-none` | The system floors, as in `install.sh --system` (`M`: `strict`, `balanced`, `off`; `none` is `off`) |
 | `--enforce-settings`, `--force-agents` | Write the security keys into `settings.json` / replace `AGENTS.md` with the sandbox rules |
 | `--dry-run` | Detect and check, write nothing |
 | `--uninstall` | Remove the guard, the launcher and `auto.conf` (asks first in a terminal; your config and env file are kept) |
@@ -107,7 +107,8 @@ process of yours can change them, so the manifest is a real trust anchor.
 - Your side gets links: `~/.pi/agent/extensions/pi-security-guard` (so a plain
   `pi` loads the root-owned guard), `~/.local/bin/pi-guarded`
   and, when you have none of your own, `~/.pi/agent/AGENTS.md`.
-- `system.conf` holds **floors**: `--policy MODE` (default `balanced`), Git
+- `system.conf` holds **floors**: `--policy MODE` (default `balanced`;
+  `strict`, `balanced`, `off`, with `none` as the alias of `off`), Git
   hardening (always), Git read-only (`--git-writable` drops this one and
   leaves it to your config), `--network-none`. Your config and `pi-guarded --policy` may be stricter,
   never weaker. The guard reads the policy and Git floors from its

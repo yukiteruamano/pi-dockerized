@@ -62,7 +62,10 @@ step.
   in every policy mode unless `setting.tool_homes=rw`, their `bin`
   read-only either way —, agent dir as tmpfs with per-entry binds (and
   the `hide` entries inside it on top),
-  read-only Git metadata, masks as an empty regular file (`mask_bind`),
+  read-only Git metadata (a `.git` symlink/gitfile or `commondir` outside the
+  project and the top repository's common git dir is refused by
+  `git_target_in_repo`, exit 2; one `system_conf_floors` parser shared with
+  the installers, `none` -> `off`), masks as an empty regular file (`mask_bind`),
   environment built as the `LAUNCH_ENV` list from the caller's environment
   (`CALLER_ENV`), never exported into the launcher's shell, with the time zone and the
   variables of `collect_env_pass`), runs the guard's end-to-end check in that
@@ -70,7 +73,8 @@ step.
   fails or cannot run stops either) and, with Git hardening, reports Git
   changes after the session. `config_list_problems` judges `env.pass`,
   `agent.rw` and `agent.tmp` for the launcher and `autoinstall.sh --diff`
-  alike. Exit 2 config errors, exit 5 guard/preflight failures.
+  alike (`config_file_problems` for a single config file); exit 2 config
+  errors, exit 5 guard/preflight failures.
 - `share/` — what the installer copies: `AGENTS.md` (sandbox rules for the
   model), `settings.base.json` (the settings' security keys), `ext-agent.mjs`
   (seed/enforce/check them; defaults to the `settings.base.json` next to it),
@@ -91,7 +95,10 @@ step.
   execution for strict), `backstops.mjs`
   (mode-independent deny-lists in named groups: `named()`, `ruleId()`; text
   a command only carries: `blankGitMessages`, `blankDataWords`), `words.mjs`
-  (word-level reading of a command), `destructive.mjs` (actions asked about
+  (word-level reading of a command; the canonical `SHELL_NAMES`/
+  `INTERPRETER_NAMES`/`MULTICALL`/`DEFERRED_RUNNERS`/`WRAPPERS` vocabularies
+  every layer imports, `commandIndex`/`runnerCommandIndex`, `MAX_DYNAMIC`),
+  `destructive.mjs` (actions asked about
   in `balanced`/`off`, refused in `strict`), `questions.mjs` (push, rebase,
   pipe-to-shell, decode-exec, the project's `.pi/`; uploads strict refuses), `tools.mjs`
   (the modelled tools of Pi and its packages; local paths of any other
@@ -107,8 +114,11 @@ step.
 - `tests/` — `security-guard.test.mjs` (policy, and the corpus),
   `guard-config.test.mjs` (configured allow/deny paths, `rule.off`/`rule.message`,
   wrappers, declared command tools), `audit-fixes.test.mjs` (guard 27 security-audit
-  regression probes), `guard-extension.test.mjs` (wiring),
-  `ext-agent.test.mjs` (settings),
+  regression probes), `audit-fixes-28.test.mjs`, `audit-fixes-29.test.mjs` and
+  `audit-fixes-30.test.mjs` (the guard 28–30 audit-hardening suites),
+  `guard-extension.test.mjs` (wiring), `ext-agent.test.mjs` (settings),
+  `explain.test.mjs`, `rules-catalog.test.mjs`, `rules-cli.test.mjs` and
+  `status-report.test.mjs` (offline lookups and the rule catalog),
   `pi-guarded.test.sh` (installer, sandbox and end-to-end check, user and
   system mode; skips without usable bwrap), `threat-matrix.test.mjs` (the
   docs below against the guard and the tests), `residual-risk.test.mjs`

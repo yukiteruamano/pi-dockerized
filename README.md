@@ -24,7 +24,7 @@ Two layers, both installed by `install.sh`:
 | Guard still wired | end-to-end check: the installed Pi loads the guard and sends its tool calls through it (`--check`, and once after every Pi, guard, settings or package change) |
 | Every session | a process-wide hook judges sessions started without extensions too (isolated subagents); where it cannot be installed, starting a subagent is refused |
 | Questions | destructive actions, `git push`/`rebase`, a download piped into a shell, decoded text run as code, writes to the project's `.pi/`, `.agents/` and `.rpiv/workflows/`: asked per call; `strict` asks about every command and write and refuses uploads; no dialog means refused |
-| Audit | every refusal and every answered question, with its rule (an approved strict blanket question is not logged; a refused one is): `pi-guarded --audit` |
+| Audit | every refusal and every answered question, with its rule (the strict blanket question included, granted or refused): `pi-guarded --audit` |
 | Dotenv files | the project's `.env*` read as empty in the session; values reach programs only through the environment you chose |
 | Pi settings | security keys checked before every launch (`share/ext-agent.mjs`) |
 | Clean environment | rebuilt from nothing and handed to bwrap on a file descriptor (no value on any command line); secrets only from `~/.config/pi-guard/env` or by name |
@@ -106,7 +106,9 @@ node tests/ext-agent.test.mjs
 node tests/threat-matrix.test.mjs   # docs/THREAT-MODEL.md and GUARD-RULES.md against the guard and the tests
 node tests/residual-risk.test.mjs   # residual-risk.json, RESIDUAL-RISK.md and hostile.json gaps against the code
 node tests/guard-config.test.mjs    # configured allow/deny paths, rule.off/rule.message, wrappers, command tools
+node tests/rules-catalog.test.mjs   # rule catalog ids and intents against docs/GUARD-RULES.md
 node tests/explain.test.mjs && node tests/rules-cli.test.mjs && node tests/status-report.test.mjs
+node tests/audit-fixes.test.mjs && node tests/audit-fixes-28.test.mjs && node tests/audit-fixes-29.test.mjs && node tests/audit-fixes-30.test.mjs
 bash tests/pi-guarded.test.sh       # skips without usable bwrap
 ```
 

@@ -162,7 +162,9 @@ host home.
   `destructive/git`, `destructive/dotenv-overwrite`,
   `destructive/code-delete` and every catastrophic rule stay active. The
   launcher refuses `rule.off` together with `strict` (exit 2); the guard
-  also ignores disabled rules when it runs in strict.
+  also ignores disabled rules when it runs in strict. It applies to modelled
+  tools too (their `ask/*` questions, including the `tool.command` cwd
+  question).
 - **`rule.message=RULE_ID: TEXT`** — replaces the reason body shown for
   one built-in rule (one line, at most 400 characters) while the rule id,
   `Segment:` evidence, intent footer, audit entry and dialog stay the
@@ -182,7 +184,9 @@ host home.
 ## The audit log
 
 `~/.local/state/pi-guard/audit.jsonl` (JSON lines, credentials redacted,
-`0600`, rotated to `.1` at 5 MiB) holds a line per call the guard refused or
+`0600`, rotated at 5 MiB: `.1` shifts to `.2` so one previous archive is
+kept, and a log that cannot be rotated stops being appended to at twice the
+cap) holds a line per call the guard refused or
 asked about (verdict, your answer, rule, intent, reason, tool, session,
 whether a subagent made it, project, the redacted input; the answer is
 `approved`, `declined`, `session` — approved for the rest of the session —
@@ -299,7 +303,7 @@ in the next refusal or question message.
 
 ## Explaining a verdict and listing rules
 
-`pi-guarded --explain [--json] [--cwd DIR] <command>` runs the same
+`pi-guarded --explain [--json] [--cwd DIR] [--tool NAME] <command>` runs the same
 `evaluateToolCall` in the effective mode (after `--policy` and floors) with
 an optional allow file and prints each stage (`options`, `tool name`,
 `modelled tool`, `size limits`, `vendored patterns`, `prompt-injection

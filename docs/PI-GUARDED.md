@@ -19,7 +19,7 @@ pi-guarded --shell -c 'findmnt -R /'   # one command in it
 pi-guarded --dry-run          # print the bwrap command and the names of the session's variables
 pi-guarded --check            # preflight, mounts and variables, diagnostics, end-to-end check
 pi-guarded --audit            # what the guard refused or asked about (--since 7d, --rule ID, --json)
-pi-guarded --explain [--json] [--cwd DIR] CMD  # why a shell command would be allowed, asked about or refused
+pi-guarded --explain [--json] [--cwd DIR] [--tool NAME] CMD  # why a shell command would be allowed, asked about or refused
 pi-guarded --rules [--json]   # the built-in rules with their intents and the vendored pattern counts
 pi-guarded --status [--json]  # the effective policy, install, settings, environment, audit and rule counts
 pi-guarded --doctor [--json]  # preflight and session diagnostics without the end-to-end check
@@ -28,7 +28,8 @@ pi-guarded --help-guarded     # the launcher's own help (--help goes to Pi)
 
 `--shell` runs `bash --noprofile --norc` with the arguments that follow, in
 the sandbox a session would get; it does not run (or record) the end-to-end
-check. `--explain`, `--rules` and `--status` are offline lookups against the
+`--tool NAME` judges the command as that tool instead of `bash`. `--explain`,
+`--rules` and `--status` are offline lookups against the
 installed guard: no sandbox, no project and no preflight; `--policy M` before
 them changes the mode they explain, list or report. `--status` validates the
 config lists (an invalid one still exits 2) and prints a read-only report in
@@ -84,7 +85,11 @@ to `~/.config` itself or into a `~/.config` directory `config.ro=` would
 refuse stops the launch (exit 2). The home is an
 empty tmpfs with what the layers mount (`~/.local/bin`, `~/.npm`,
 `~/.pi-lens`, `~/.cache`, the detected tools and toolchain homes) and the
-synthesized `~/.gitconfig`.
+synthesized `~/.gitconfig`. In the project, `.git`, `.gitmodules` and the
+top repository's common git directory (a linked worktree's main repository)
+are shown read-only; a `.git` symlink or gitfile whose target is missing,
+protected or outside the project and that common git directory stops the
+launch (exit 2).
 
 ## Which home
 

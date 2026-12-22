@@ -6,7 +6,7 @@ SSH/GnuPG/passwd workarounds, read-only git and dotenv masking are in
 [SANDBOX-EXTRAS.md](SANDBOX-EXTRAS.md). Line numbers refer to
 `bin/pi-guarded` unless stated.
 
-## 1. Building the `bwrap` command — `build_bwrap_args` (`:2097`) — `[CORE]`
+## 1. Building the `bwrap` command — `build_bwrap_args` (`:2619`) — `[CORE]`
 
 Exact emission order. bwrap applies mounts in that order and the last one wins:
 
@@ -19,27 +19,27 @@ Exact emission order. bwrap applies mounts in that order and the last one wins:
 | 5 | `--hostname pi-guarded` | uts | Identifies the session |
 | 6 | `--die-with-parent` | | `PR_SET_PDEATHSIG`: if the launcher dies, the sandbox dies |
 | 7 | `--cap-drop ALL` | | No capabilities inside the userns. bwrap always sets `no_new_privs` |
-| 8 | `--unshare-net` | only with `NETWORK=none` (`:2108`) | No network. By default the network is the toolbox's, which is the host's |
-| 9 | `--new-session` | only if `/proc/sys/dev/tty/legacy_tiocsti` ≠ 0 (`:2111`) | Prevents keystroke injection through `TIOCSTI` |
-| 10 | `--tmpfs` × (`HIDDEN_ALWAYS` + `HOST_HOME_REAL` + `HOME_REAL` + `hide=` dirs) | (`:2116-2135`) | Hide host, home, `/run` and `/tmp`. Recorded in `HIDDEN_DIRS`. `hide=` files go to `HIDE_FILES` (masked at the end) |
-| 11 | `--dir /tmp/pi --perms 0700 --dir /run/user/<uid>` | (`:2138`) | Scratch dir; `XDG_RUNTIME_DIR` with 0700 (GnuPG refuses a looser one) |
-| 12 | `--symlink /usr/share/zoneinfo/<TZ> <target of /etc/localtime>`, or `bind_host_file` (`:1571`) for each `/etc/*` pointing to `/run/host/*` (`:2152-2161`) | Toolbx `/etc/resolv.conf`, `hosts`, `localtime`… | DNS, hosts and the time zone keep working under the `/run` tmpfs. A target the host replaced (0 links) is bound from a copy in `STATE_DIR/host-etc/` |
-| 13 | `--ro-bind` × `RUN_KEEP` | (`:2162`) | Toolbox markers |
-| 14 | `add_ssh_config_binds` (`:1589`) | copies in `STATE_DIR/ssh-config/` → files included by `/etc/ssh/ssh_config` | [SANDBOX-EXTRAS.md §1](SANDBOX-EXTRAS.md) |
-| 15 | `add_passwd_bind` (`:1467`) | `STATE_DIR/passwd` → the real target of `/etc/passwd` | [SANDBOX-EXTRAS.md §1](SANDBOX-EXTRAS.md) |
-| 16 | `add_agent_binds` (`:1431`) | SSH and GPG sockets, `known_hosts`, `~/.gnupg` | [SANDBOX-EXTRAS.md §1](SANDBOX-EXTRAS.md) |
-| 17 | `--tmpfs ~/.pi/agent` + per-entry binds | (`:2174-2211`) | [§2](#2-the-agent-dir--agent-specific) |
-| 18 | system mode: `--tmpfs extensions/`, the user's other extensions RO, `--ro-bind /opt/pi-guard/guard …/pi-security-guard`, `--ro-bind /opt/pi-guard/AGENTS.md`, `--remount-ro extensions/` | (`:2216-2230`) | The root-owned guard is the one Pi discovers, whatever the agent dir holds |
-| 19 | `hide=` inside the agent dir, again | (`:2238-2260`) | The binds above brought the entries back: hidden on top (a writable entry's dir an empty tmpfs, another an empty read-only one, a file masked). Hiding the agent dir, `settings.json`, `AGENTS.md` or the guard is `die 2` |
+| 8 | `--unshare-net` | only with `NETWORK=none` (`:2630`) | No network. By default the network is the toolbox's, which is the host's |
+| 9 | `--new-session` | only if `/proc/sys/dev/tty/legacy_tiocsti` ≠ 0 (`:2633`) | Prevents keystroke injection through `TIOCSTI` |
+| 10 | `--tmpfs` × (`HIDDEN_ALWAYS` + `HOST_HOME_REAL` + `HOME_REAL` + `hide=` dirs) | (`:2638-2657`) | Hide host, home, `/run` and `/tmp`. Recorded in `HIDDEN_DIRS`. `hide=` files go to `HIDE_FILES` (masked at the end) |
+| 11 | `--dir /tmp/pi --perms 0700 --dir /run/user/<uid>` | (`:2660`) | Scratch dir; `XDG_RUNTIME_DIR` with 0700 (GnuPG refuses a looser one) |
+| 12 | `--symlink /usr/share/zoneinfo/<TZ> <target of /etc/localtime>`, or `bind_host_file` (`:1910`) for each `/etc/*` pointing to `/run/host/*` (`:2666-2682`) | Toolbx `/etc/resolv.conf`, `hosts`, `localtime`… | DNS, hosts and the time zone keep working under the `/run` tmpfs. A target the host replaced (0 links) is bound from a copy in `STATE_DIR/host-etc/` |
+| 13 | `--ro-bind` × `RUN_KEEP` | (`:2684-2686`) | Toolbox markers |
+| 14 | `add_ssh_config_binds` (`:1928`) | copies in `STATE_DIR/ssh-config/` → files included by `/etc/ssh/ssh_config` | [SANDBOX-EXTRAS.md §1](SANDBOX-EXTRAS.md) |
+| 15 | `add_passwd_bind` (`:1806`) | `STATE_DIR/passwd` → the real target of `/etc/passwd` | [SANDBOX-EXTRAS.md §1](SANDBOX-EXTRAS.md) |
+| 16 | `add_agent_binds` (`:1770`) | SSH and GPG sockets, `known_hosts`, `~/.gnupg` | [SANDBOX-EXTRAS.md §1](SANDBOX-EXTRAS.md) |
+| 17 | `--tmpfs ~/.pi/agent` + per-entry binds | (`:2700-2745`) | [§2](#2-the-agent-dir--agent-specific) |
+| 18 | system mode: `--tmpfs extensions/`, the user's other extensions RO, `--ro-bind /opt/pi-guard/guard …/pi-security-guard`, `--ro-bind /opt/pi-guard/AGENTS.md`, `--remount-ro extensions/` | (`:2747-2766`) | The root-owned guard is the one Pi discovers, whatever the agent dir holds |
+| 19 | `hide=` inside the agent dir, again | (`:2768-2795`) | The binds above brought the entries back: hidden on top (a writable entry's dir an empty tmpfs, another an empty read-only one, a file masked). Hiding the agent dir, `settings.json`, `AGENTS.md` or the guard is `die 2` |
 | 20 | `--ro-bind-data 9 $HOME/.gitconfig` | fd 9 (synthesized gitconfig) | [§5](#5-environment-exec_clean-and-file-descriptors) |
-| 21 | `add_home_mounts` (`:1852`) | `MOUNT_MODE` sorted (parent before child) | [§3](#3-home-mounts--add_home_mounts-1852-mounted_mode-2074-sandbox_visible-2084--core--parity-check) |
-| 22 | `add_git_ignore` (`:2464`) | `STATE_DIR/gitignore` → `$HOME/.config/git/ignore` | Copy of the global gitignore (max 256 KiB) |
-| 23 | `--ro-bind ~/.config/pi-guard/allow.json` | (`:2269`) when it exists | The guard's extra allow rules, named by `PI_DOCKERIZED_ALLOW_FILE` |
-| 24 | `--bind ~/.local/state/pi-guard` | (`:2277`) only an owned directory, not a symlink, canonical | The audit log: the only writable part of `~/.local/state` |
-| 25 | `--bind $PROJECT $PROJECT` | (`:2286`) | The project, read-write |
-| 26 | `reapply_inside_project` (`:2048`) | | Mounts and `hide` *inside* the project, emitted again after the project bind (which would undo them) |
-| 27 | `add_git_readonly` (`:1644`) | `--ro-bind` of `.git`, `.gitmodules`, gitdirs and the worktree common dir | [SANDBOX-EXTRAS.md §2](SANDBOX-EXTRAS.md) |
-| 28 | `add_file_masks` (`:2407`) | `mask_bind` of visible `HIDE_FILES` and the dotenv files | Last of all: nothing brings them back |
+| 21 | `add_home_mounts` (`:2333`) | `MOUNT_MODE` sorted (parent before child) | [§3](#3-home-mounts--add_home_mounts-2333-mounted_mode-2596-sandbox_visible-2606--core--parity-check) |
+| 22 | `add_git_ignore` (`:3015`) | `STATE_DIR/gitignore` → `$HOME/.config/git/ignore` | Copy of the global gitignore (max 256 KiB) |
+| 23 | `--ro-bind ~/.config/pi-guard/allow.json` | (`:2805-2808`) when it exists | The guard's extra allow rules, named by `PI_DOCKERIZED_ALLOW_FILE` |
+| 24 | `--bind ~/.local/state/pi-guard` | (`:2810-2817`) only an owned directory, not a symlink, canonical | The audit log: the only writable part of `~/.local/state` |
+| 25 | `--bind $PROJECT $PROJECT` | (`:2822`) | The project, read-write |
+| 26 | `reapply_inside_project` (`:2566`) | | Mounts and `hide` *inside* the project, emitted again after the project bind (which would undo them) |
+| 27 | `add_git_readonly` (`:2056`) | `--ro-bind` of `.git`, `.gitmodules` and the top repository's common git dir; a `.git` pointer outside the project and that dir, or protected, stops the launch (exit 2) | [SANDBOX-EXTRAS.md §2](SANDBOX-EXTRAS.md) |
+| 28 | `add_file_masks` (`:2954`) | `mask_bind` of visible `HIDE_FILES` and the dotenv files | Last of all: nothing brings them back |
 | 29 | `--chdir $PROJECT` | | |
 
 What is **not** used (verified in `build_bwrap_args`):
@@ -59,11 +59,11 @@ What is **not** used (verified in `build_bwrap_args`):
 
   | List | Line | Mode | Entries |
   |---|---|---|---|
-  | `AGENT_RW_DEFAULT` + `agent.rw` | 125 | `--bind` RW | `sessions auth.json mcp-auth.json mcp.log models-store.json` + what the installer detects (`memory`, `agent-memory`, `subagents.json`, `powerline-footer`, `vibes`, …) |
-  | `AGENT_RO_FORCED` | 134 | always RO (an `agent.rw` on them is `die 2`) | `settings.json npm git extensions AGENTS.md mcp.json trust.json models.json bin install skills prompts themes agents workflows` |
-  | `AGENT_TMP` / `AGENT_TMP_ALLOWED` | 496-497 | `--overlay-src X --tmp-overlay X` if `overlay_works` (bwrap ≥ 0.10 and overlayfs in a userns); otherwise RO | `agents` by default; `skills prompts themes` allowed (data, not code) |
+  | `AGENT_RW_DEFAULT` + `agent.rw` | 70 | `--bind` RW | `sessions auth.json mcp-auth.json mcp.log models-store.json` + what the installer detects (`memory`, `agent-memory`, `subagents.json`, `powerline-footer`, `vibes`, …) |
+  | `AGENT_RO_FORCED` | 72 | always RO (an `agent.rw` on them is `die 2`) | `settings.json npm git extensions AGENTS.md mcp.json trust.json models.json bin install skills prompts themes agents workflows` |
+  | `AGENT_TMP` / `AGENT_TMP_ALLOWED` | 633-634 | `--overlay-src X --tmp-overlay X` if `overlay_works` (bwrap ≥ 0.10 and overlayfs in a userns); otherwise RO | `agents` by default; `skills prompts themes` allowed (data, not code) |
   | the rest | — | `--ro-bind` | |
-  | a linked `AGENT_RO_FORCED` entry (dotfiles) | — | `--ro-bind` of its canonical target at the entry's name (recorded in `AGENT_LINKS`); `check_agent_links` (`:2344`) runs `agent_link_refused` (`:2304`) on each once the mounts are known: a target in the project, one the session writes (an `agent.rw`/default writable or `agent.tmp` entry, a `rw` or `session` mount, the audit dir), `~/.config` itself, a `~/.config/<dir>` `config.ro` refuses (`CONFIG_NEVER`, `pi-guard`), or another protected place outside the agent dir is `die 2` | the file the preflight checked, never a link that dangles in the hidden home or points at something writable |
+  | a linked `AGENT_RO_FORCED` entry (dotfiles) | — | `--ro-bind` of its canonical target at the entry's name (recorded in `AGENT_LINKS`); `check_agent_links` (`:2891`) runs `agent_link_refused` (`:2840`) on each once the mounts are known: a target in the project, one the session writes (an `agent.rw`/default writable or `agent.tmp` entry, a `rw` or `session` mount, the audit dir), `~/.config` itself, a `~/.config/<dir>` `config.ro` refuses (`CONFIG_NEVER`, `pi-guard`), or another protected place outside the agent dir is `die 2` | the file the preflight checked, never a link that dangles in the hidden home or points at something writable |
   | other symlinks | — | `--symlink $(readlink)` | |
   | `*.lock` | — | skipped | stale locks |
   | system mode: `extensions`, `AGENTS.md` | — | from `/opt/pi-guard` (row 18 above) | |
@@ -77,7 +77,7 @@ What is **not** used (verified in `build_bwrap_args`):
   reading them, and `setting.network=none` is the only bound on a program
   that reads them (THREAT-MODEL §5, credentials).
 
-## 3. Home mounts — `add_home_mounts` (`:1852`), `mounted_mode` (`:2074`), `sandbox_visible` (`:2084`) — `[CORE]` / `[PARITY-CHECK]`
+## 3. Home mounts — `add_home_mounts` (`:2333`), `mounted_mode` (`:2596`), `sandbox_visible` (`:2606`) — `[CORE]` / `[PARITY-CHECK]`
 
 - **What:** collects every home mount in
   `MOUNT_MODE[src]=ro|rw|session|hide|empty|mask` and emits them sorted with
@@ -110,7 +110,7 @@ What is **not** used (verified in `build_bwrap_args`):
   8. **Hidden inside mounts:** `hide=` and `~/.cache/keyring-*`: `hide`
      (tmpfs) when inside a visible mount and not inside a `session` cache.
      Then `~/.cache/{pi-guard,claude-guard,claude,claude-cli-nodejs,emacs,mozilla,chromium,google-chrome,BraveSoftware,microsoft-edge,vivaldi,thumbnails,pre-commit,nvim,zsh,oh-my-zsh,prezto,gitstatus,antidote,dein,fish}`
-     (`CACHE_HIDDEN`, `:553`) and `~/.npm/_npx` (`NPM_HIDDEN`, `:558`),
+     (`CACHE_HIDDEN`, `:593`) and `~/.npm/_npx` (`NPM_HIDDEN`, `:598`),
      whether or not they exist, unless their base is a `session` cache or
      hidden: an existing directory is `hide`, an existing regular file
      `mask`, a link only a warning (when its parent is read-write), and a
@@ -118,7 +118,7 @@ What is **not** used (verified in `build_bwrap_args`):
      empty mount point in the toolbox's directory, and the session's
      writes to it go to the tmpfs).
   9. **Shell start-up files in `~/.cache`** (`CACHE_STARTUP_GLOB`,
-     `p10k-*`, `:565`): when `~/.cache` is read-write, each existing regular
+     `p10k-*`, `:605`): when `~/.cache` is read-write, each existing regular
      `p10k-*` file is `ro`, and a missing
      `p10k-instant-prompt-$USER.zsh`, `p10k-dump-$USER.zsh` or their
      `.zwc` is `mask` (an empty read-only file, left behind empty), whether
@@ -133,25 +133,25 @@ What is **not** used (verified in `build_bwrap_args`):
   and claude-guard's (`e2e.stamp`, git marks) must not be writable by the
   session.
 
-**Session cache** (`:1747-1850`), active with `setting.cache=session` (the
+**Session cache** (`:2232-2327`), active with `setting.cache=session` (the
 default under `strict`):
 
-- `prepare_session_cache` (`:1816`): `mktemp -d ~/.cache/pi-guard/session-cache/XXXXXXXXXX`
+- `prepare_session_cache` (`:2297`): `mktemp -d ~/.cache/pi-guard/session-cache/XXXXXXXXXX`
   (on disk: a build cache can take gigabytes), `owner` = `PID STARTTIME PIDNS`
-  (`process_id`, `:1757`, reads field 22 of `/proc/<pid>/stat`), and `cache/`
+  (`process_id`, `:2238`, reads field 22 of `/proc/<pid>/stat`), and `cache/`
   and `npm/` inside, each bound over `~/.cache` / `~/.npm`. In `--dry-run`
   nothing is made.
-- `clean_stale_session_caches` (`:1788`): removes caches whose owner is
+- `clean_stale_session_caches` (`:2269`): removes caches whose owner is
   gone; one from another PID namespace only after a day; one without an
   owner after a minute.
 - `own_dir`: `STATE_DIR` and the session-cache base must be real
   directories owned by the user, not links; otherwise nothing is cleaned
   (a warning) and a session cache is not made (`die 5`): a link planted from
   outside a sandbox would turn the cleanup on the home.
-- `remove_session_dir` (`:1770`): only a direct child of the base, `chmod -R
+- `remove_session_dir` (`:2251`): only a direct child of the base, `chmod -R
   u+rwX` first (Go's module cache is read-only), `rm -rf --one-file-system`,
   links not followed.
-- `remove_session_cache` (`:1836`), called by `launcher_exit` (`:1847`).
+- `remove_session_cache` (`:2317`), called by `launcher_exit` (`:2328`).
 - **Why:** under strict, nothing a session leaves in a cache (a wheel, a
   ccache object, a Go build artifact) reaches a later build outside.
 
@@ -167,46 +167,46 @@ Toolbox example: `HOME_REAL=/var/home/u/toolboxes/dev`,
 
 | Path in the sandbox | Mode | Source | Justification | Line |
 |---|---|---|---|---|
-| `/` (everything not listed: `/usr`, `/etc`, `/opt`, `/var`, `/sys`…) | RO | Toolbx root | system binaries and configuration; `/opt/pi-guard` visible and immutable | 2100 |
-| `/dev` | minimal devtmpfs | bwrap | no real devices | 2101 |
-| `/proc` | procfs of the pid ns | bwrap | sandbox processes only | 2102 |
-| `/run` | tmpfs | — | hides `/run/host`, the buses, the host's `/run/user/<uid>` and the podman socket | 295 |
-| `/run/.containerenv`, `/run/.toolboxenv`, `/run/.toolbxenv` | RO | Toolbx | toolbox detection | 299 |
-| `/run/host/etc/{resolv.conf,hosts,…}` | RO (or a copy) | host via Toolbx | DNS and hosts inside a tmpfs `/run` | 2152-2161 |
-| target of `/etc/localtime` | symlink → `/usr/share/zoneinfo/<TZ>` | toolbox | keeps the zone name | 2157 |
-| `/run/user/<uid>` | 0700 dir | — | empty `XDG_RUNTIME_DIR` | 2138 |
-| `/run/user/<uid>/ssh-agent.socket` | RO socket bind | the agent | opt-in `ssh_agent` | 1433 |
-| `/run/user/<uid>/gnupg/S.gpg-agent` | RO bind (*extra* socket) | gpg-agent | opt-in `gpg_agent` | 1437 |
-| `/tmp`, `/tmp/pi` | private tmpfs, scratch dir | — | `TMPDIR`; a write root of the guard | 295, 2138 |
-| `/var/mnt`, `/var/log/journal`, `/var/lib/systemd/coredump` | tmpfs | — | media, journal and core dumps | 295 |
-| `/var/home/u` (real home) | tmpfs | — | fully hidden | 2117 |
-| `/var/home/u/toolboxes/dev` (custom home) | tmpfs | — | empty home; only what is mounted on top exists | 2118 |
-| `~/.pi/agent` | tmpfs + per-entry binds | custom home | [§2](#2-the-agent-dir--agent-specific) | 2184 |
-| `~/.pi/agent/{sessions,auth.json,mcp-auth.json,mcp.log,models-store.json,agent.rw…}` | RW | custom home | runtime state | 57 |
-| `~/.pi/agent/{settings.json,npm,git,extensions,AGENTS.md,mcp.json,trust.json,models.json,bin,install,skills,prompts,themes,workflows}` | RO | custom home (system: guard and `AGENTS.md` from `/opt`) | what later sessions load | 59, 2216 |
-| `~/.pi/agent/agents` (+ `agent.tmp`) | discarded overlay (or RO) | custom home | packages that rewrite at start | 593, 2207 |
-| `~/.gitconfig` | RO (`--ro-bind-data 9`) | generated | identity and harmless keys | 2264 |
-| `~/.config/git/ignore` | RO (copy) | `core.excludesFile` | consistent `git status` | 2469 |
-| `~/.config/<name>` | RO / RW | `config.ro` / `config.rw` | a package's settings | 1916 |
-| `~/.config/pi-guard/allow.json` | RO | the user | extra allow rules | 2269 |
-| `~/.local/bin` | RO | custom home | tools; never writable | 531 |
-| `~/.cache` | RW (`persist`) / session dir (`session`) | custom home | build caches | 536, 1958 |
-| `~/.cache/{pi-guard,claude-guard,claude,…,thumbnails,pre-commit,nvim,zsh,…,fish}`, `~/.npm/_npx`, `~/.cache/keyring-*` | tmpfs | — | own state, the sibling's state, desktop programs, what a shell or editor outside runs; also when missing | 553, 1988, 1997 |
-| `~/.cache/p10k-*`; missing `p10k-{instant-prompt,dump}-$USER.zsh{,.zwc}` | RO; empty RO mask | custom home | what the next zsh sources | 565, 2013 |
-| `~/.npm`, `~/.pi-lens` | RW / session (`~/.npm`) | custom home | npm cache, pi-lens | 536 |
-| `mount.tool` (e.g. `~/.cargo`, `~/go`, `~/.rustup`, `~/.local/share/uv`, `~/.local/share/virtualenvs`) | RO (default) / RW with `bin/` and start-up files RO | custom home | toolchains | 1875-1897 |
-| `mount.tool/{credentials,credentials.toml}` | empty RO mask | — | registry tokens | 575, 1892 |
-| user or `auto.conf` `mount.ro` / `mount.rw` | RO / RW | validated; `mount.rw` never a launcher `PATH` directory or what holds one | version managers, a cache directory… | 1898-1954 |
-| `~/.local/state/pi-guard` | RW | custom home | the audit log | 2277 |
-| `~/.ssh/known_hosts` | RO | custom home (never the real one) | SSH host verification | 1398 |
-| `~/.gnupg` | 0700 dir + `pubring.gpg` RO (fd 8) | generated | only the public signing key | 1438-1440 |
-| real target of `/etc/passwd` | RO (copy) | `STATE_DIR/passwd` | home = `$HOME` for ssh and `getpwuid` | 1497 |
-| `Include` files of `/etc/ssh/ssh_config` | RO (copies) | `STATE_DIR/ssh-config/` | correct owner for OpenSSH | 1612 |
-| `$PROJECT` | RW | wherever it is | the work | 2286 |
-| `$PROJECT/**/.git`, `.gitmodules`, inner gitdirs | RO (`GIT_READONLY`) | project | T-01 | 1644 |
-| common repo of a linked worktree | RO | outside the project | T-01 | 1720 |
-| `$PROJECT/**/.env*`, `*.env` (not templates) | empty RO mask | — | the dotenv threat | 2407 |
-| `hide=` (dir / file) | tmpfs / mask | — | secrets under other names | 2120-2135, 2409 |
+| `/` (everything not listed: `/usr`, `/etc`, `/opt`, `/var`, `/sys`…) | RO | Toolbx root | system binaries and configuration; `/opt/pi-guard` visible and immutable | 2622 |
+| `/dev` | minimal devtmpfs | bwrap | no real devices | 2623 |
+| `/proc` | procfs of the pid ns | bwrap | sandbox processes only | 2624 |
+| `/run` | tmpfs | — | hides `/run/host`, the buses, the host's `/run/user/<uid>` and the podman socket | 317 |
+| `/run/.containerenv`, `/run/.toolboxenv`, `/run/.toolbxenv` | RO | Toolbx | toolbox detection | 321 |
+| `/run/host/etc/{resolv.conf,hosts,…}` | RO (or a copy) | host via Toolbx | DNS and hosts inside a tmpfs `/run` | 2666-2682 |
+| target of `/etc/localtime` | symlink → `/usr/share/zoneinfo/<TZ>` | toolbox | keeps the zone name | 2679 |
+| `/run/user/<uid>` | 0700 dir | — | empty `XDG_RUNTIME_DIR` | 2660 |
+| `/run/user/<uid>/ssh-agent.socket` | RO socket bind | the agent | opt-in `ssh_agent` | 1772 |
+| `/run/user/<uid>/gnupg/S.gpg-agent` | RO bind (*extra* socket) | gpg-agent | opt-in `gpg_agent` | 1776 |
+| `/tmp`, `/tmp/pi` | private tmpfs, scratch dir | — | `TMPDIR`; a write root of the guard | 317, 2660 |
+| `/var/mnt`, `/var/log/journal`, `/var/lib/systemd/coredump` | tmpfs | — | media, journal and core dumps | 317 |
+| `/var/home/u` (real home) | tmpfs | — | fully hidden | 2639 |
+| `/var/home/u/toolboxes/dev` (custom home) | tmpfs | — | empty home; only what is mounted on top exists | 2640 |
+| `~/.pi/agent` | tmpfs + per-entry binds | custom home | [§2](#2-the-agent-dir--agent-specific) | 2706 |
+| `~/.pi/agent/{sessions,auth.json,mcp-auth.json,mcp.log,models-store.json,agent.rw…}` | RW | custom home | runtime state | 70 |
+| `~/.pi/agent/{settings.json,npm,git,extensions,AGENTS.md,mcp.json,trust.json,models.json,bin,install,skills,prompts,themes,workflows}` | RO | custom home (system: guard and `AGENTS.md` from `/opt`) | what later sessions load | 72, 2747 |
+| `~/.pi/agent/agents` (+ `agent.tmp`) | discarded overlay (or RO) | custom home | packages that rewrite at start | 633, 2737 |
+| `~/.gitconfig` | RO (`--ro-bind-data 9`) | generated | identity and harmless keys | 2800 |
+| `~/.config/git/ignore` | RO (copy) | `core.excludesFile` | consistent `git status` | 3022 |
+| `~/.config/<name>` | RO / RW | `config.ro` / `config.rw` | a package's settings | 2404 |
+| `~/.config/pi-guard/allow.json` | RO | the user | extra allow rules | 2805 |
+| `~/.local/bin` | RO | custom home | tools; never writable | 571 |
+| `~/.cache` | RW (`persist`) / session dir (`session`) | custom home | build caches | 576, 2425 |
+| `~/.cache/{pi-guard,claude-guard,claude,…,thumbnails,pre-commit,nvim,zsh,…,fish}`, `~/.npm/_npx`, `~/.cache/keyring-*` | tmpfs | — | own state, the sibling's state, desktop programs, what a shell or editor outside runs; also when missing | 593, 2489, 2497 |
+| `~/.cache/p10k-*`; missing `p10k-{instant-prompt,dump}-$USER.zsh{,.zwc}` | RO; empty RO mask | custom home | what the next zsh sources | 605, 2509 |
+| `~/.npm`, `~/.pi-lens` | RW / session (`~/.npm`) | custom home | npm cache, pi-lens | 576 |
+| `mount.tool` (e.g. `~/.cargo`, `~/go`, `~/.rustup`, `~/.local/share/uv`, `~/.local/share/virtualenvs`) | RO (default) / RW with `bin/` and start-up files RO | custom home | toolchains | 2356-2388 |
+| `mount.tool/{credentials,credentials.toml}` | empty RO mask | — | registry tokens | 2382-2384 |
+| user or `auto.conf` `mount.ro` / `mount.rw` | RO / RW | validated; `mount.rw` never a launcher `PATH` directory or what holds one | version managers, a cache directory… | 2389-2445 |
+| `~/.local/state/pi-guard` | RW | custom home | the audit log | 2815 |
+| `~/.ssh/known_hosts` | RO | custom home (never the real one) | SSH host verification | 1721 |
+| `~/.gnupg` | 0700 dir + `pubring.gpg` RO (fd 8) | generated | only the public signing key | 1779 |
+| real target of `/etc/passwd` | RO (copy) | `STATE_DIR/passwd` | home = `$HOME` for ssh and `getpwuid` | 1806 |
+| `Include` files of `/etc/ssh/ssh_config` | RO (copies) | `STATE_DIR/ssh-config/` | correct owner for OpenSSH | 1928 |
+| `$PROJECT` | RW | wherever it is | the work | 2822 |
+| `$PROJECT/**/.git`, `.gitmodules`, inner gitdirs | RO (`GIT_READONLY`) | project | T-01 | 2056 |
+| common repo of a linked worktree | RO | outside the project | T-01 | 2050 |
+| `$PROJECT/**/.env*`, `*.env` (not templates) | empty RO mask | — | the dotenv threat | 2954 |
+| `hide=` (dir / file) | tmpfs / mask | — | secrets under other names | 2655, 2789 |
 
 What stays **visible read-only** through `--ro-bind / /`: `/sys`, the
 toolbox's `/etc`, other directories of `/var/home/*` (if their permissions
@@ -215,18 +215,18 @@ allow), and any mount Toolbx brings from the host outside the hidden list.
 
 ## 5. Environment, exec_clean and file descriptors
 
-**`read_caller_env` (`:2560`)**: reads `/proc/self/environ` (NUL-separated)
+**`read_caller_env` (`:3112`)**: reads `/proc/self/environ` (NUL-separated)
 into `CALLER_ENV`, so a launcher variable (`PROJECT`, `TZ_NAME`…) never
 stands in for one of the caller, and one the caller exported under such a
 name changes nothing. Missing: `die 2`.
 
-**`collect_env_pass` (`:2575`)**: passes `ENV_PASS` (terminal, locale,
+**`collect_env_pass` (`:3127`)**: passes `ENV_PASS` (terminal, locale,
 editor and pager names, plus `env.pass`) when the caller has them;
 `ENV_PASS_PATHS` (`GOPATH`, `CARGO_HOME`, `RUSTUP_HOME`, `XDG_*_HOME`,
 `UV_*`, …) only if every directory they name is absolute and visible, or a
 session cache.
 
-**`launch_env` (`:2604`)**: builds `LAUNCH_ENV`, the session's whole
+**`launch_env` (`:3156`)**: builds `LAUNCH_ENV`, the session's whole
 environment, nothing exported into the launcher's shell. Precedence (each
 step overrides the previous): the project's `.env` (with `dotenv=env`), the
 pass-through variables, the env file, then the fixed variables:
@@ -248,7 +248,7 @@ pass-through variables, the env file, then the fixed variables:
 `DISPLAY`, `WAYLAND_DISPLAY`, `XAUTHORITY`, `DBUS_*` and `SSH_ASKPASS`
 never pass: the sandbox has none of those sockets.
 
-**`exec_clean` (`:2671`)**
+**`exec_clean` (`:3236`)**
 
 - **What:** starts bwrap with the session environment without any value
   appearing on a command line.
@@ -266,22 +266,22 @@ never pass: the sandbox has none of those sockets.
 | fd | Opened in | Content | Consumed by |
 |---|---|---|---|
 | 7 | `exec_clean` | NUL-separated `--setenv` arguments | `bwrap --args 7` |
-| 8 | `main` subshell (`:3368`) / `e2e_run` (`:3237`) | decoded GPG public key | `--ro-bind-data 8 ~/.gnupg/pubring.gpg` |
-| 9 | `main` subshell (`:3367`) / `e2e_run` (`:3236`) | `GITCONFIG_DATA` | `--ro-bind-data 9 ~/.gitconfig` |
+| 8 | `main` subshell (`:4038`) / `e2e_run` (`:3802`) | decoded GPG public key | `--ro-bind-data 8 ~/.gnupg/pubring.gpg` |
+| 9 | `main` subshell (`:4037`) / `e2e_run` (`:3801`) | `GITCONFIG_DATA` | `--ro-bind-data 9 ~/.gitconfig` |
 
 The gitconfig and the key travel through a pipe, never a file.
 
-## 6. Lifecycle, signals and cleanup (`main`, `:3319-3374`) — `[CORE]` / `[PARITY-CHECK]`
+## 6. Lifecycle, signals and cleanup (`main`, `:3976-4050`) — `[CORE]` / `[PARITY-CHECK]`
 
 | Mechanism | Where | What / why |
 |---|---|---|
-| `trap launcher_exit EXIT`, `trap 'exit 129' HUP`, `trap 'exit 143' TERM` | `:3322-3324`, **every mode** | A closed terminal or a TERM goes through `exit`, which runs `launcher_exit`: the Git report and the session cache removal (`prepare_session_cache` sets the same EXIT trap, `:1829`) |
-| `trap ':' INT` during the session, `trap - INT` afterwards | `:3363`, `:3372` | A handler, not an ignore: Pi gets `SIGINT` with its default action, and the launcher survives Ctrl-C to report |
+| `trap launcher_exit EXIT`, `trap 'exit 129' HUP`, `trap 'exit 143' TERM` | `:3976-3978`, **every mode** | A closed terminal or a TERM goes through `exit`, which runs `launcher_exit`: the Git report and the session cache removal (`prepare_session_cache` sets the same EXIT trap, `:2310`) |
+| `trap ':' INT` during the session, `trap - INT` afterwards | `:4033`, `:4042` | A handler, not an ignore: Pi gets `SIGINT` with its default action, and the launcher survives Ctrl-C to report |
 | `--die-with-parent` | bwrap | If the launcher dies, bwrap and the whole pid ns die |
-| `GIT_MARK` | `:3357-3361`, only with git hardening | `mktemp STATE_DIR/git-mark.*`; marks older than 1440 min are deleted at start |
-| `git_watch_report` | `:2737` | `find -cnewer GIT_MARK` over `.git/hooks` and `.git/modules/*/hooks` (the directory itself, of any type: one replaced by a link is named with its target), `.git/hooks/*` (not `.sample`), `.git/config`/`config.worktree` (also under `modules/*`; a config replaced by a link is named and the keys of the file it points at read), `commondir`, gitfiles, `.gitmodules`, submodules. A changed config is read by git itself (`git_config_keys`: `git config --file F --no-includes --list --name-only`, so a key on its section's line counts) and its keys matched against `GIT_RISKY_KEY_RE` (`:2688`: hooks, `hook.*.command`, editors, pagers, `core.fsmonitor`/`sshCommand`/`gitProxy`/`worktree`/`alternateRefsCommand`, credential helpers, `diff.external`, `diff.*.textconv`/`command`, `merge.*.driver`, filters, `gpg.*program`, `gpg.ssh.defaultKeyCommand`, `alias.*`, `submodule.*.update`, `remote.*.uploadpack`/`receivepack`, `trailer.*.cmd`/`command`, `guitool.*.cmd`, the `sendemail.*` commands, `protocol.*.allow`, includes, ...); any other changed config, or one git cannot parse, is listed too. Warns, undoes nothing; removes the mark, so it runs once |
-| `clean_stale_session_caches` | `:1788`, every start | Deferred cleanup after a `SIGKILL` |
-| `seed_state` with `umask 077` in a subshell | `:1244` | The session keeps the user's umask |
+| `GIT_MARK` | `:4027-4031`, only with git hardening | `mktemp STATE_DIR/git-mark.*`; marks older than 1440 min are deleted at start |
+| `git_watch_report` | `:3302` | `find -cnewer GIT_MARK` over `.git/hooks` and `.git/modules/*/hooks` (the directory itself, of any type: one replaced by a link is named with its target), `.git/hooks/*` (not `.sample`), `.git/config`/`config.worktree` (also under `modules/*`; a config replaced by a link is named and the keys of the file it points at read), `commondir`, gitfiles, `.gitmodules`, submodules. A changed config is read by git itself (`git_config_keys`: `git config --file F --no-includes --list --name-only`, so a key on its section's line counts) and its keys matched against `GIT_RISKY_KEY_RE` (`:3253`: hooks, `hook.*.command`, editors, pagers, `core.fsmonitor`/`sshCommand`/`gitProxy`/`worktree`/`alternateRefsCommand`, credential helpers, `diff.external`, `diff.*.textconv`/`command`, `merge.*.driver`, filters, `gpg.*program`, `gpg.ssh.defaultKeyCommand`, `alias.*`, `submodule.*.update`, `remote.*.uploadpack`/`receivepack`, `trailer.*.cmd`/`command`, `guitool.*.cmd`, the `sendemail.*` commands, `protocol.*.allow`, includes, ...); any other changed config, or one git cannot parse, is listed too. Warns, undoes nothing; removes the mark, so it runs once |
+| `clean_stale_session_caches` | `:2269`, every start | Deferred cleanup after a `SIGKILL` |
+| `seed_state` with `umask 077` in a subshell | `:1583` | The session keeps the user's umask |
 
 **`[PARITY-CHECK]` against claude:**
 
@@ -302,7 +302,7 @@ The gitconfig and the key travel through a pipe, never a file.
 | UTS ns | isolated | `--unshare-uts --hostname pi-guarded` | |
 | Cgroup ns | isolated if the kernel allows | `--unshare-cgroup-try` | |
 | Mount ns | new | bwrap | every bind of [§4](#4-filesystem-surface-inside-the-sandbox) |
-| **Net ns** | **shared** by default; isolated with `setting.network=none` or `--network-none` | `--unshare-net` (`:2108`) | Toolbx uses the host network. Services on `localhost` and **abstract UNIX sockets** stay reachable |
+| **Net ns** | **shared** by default; isolated with `setting.network=none` or `--network-none` | `--unshare-net` (`:2630`) | Toolbx uses the host network. Services on `localhost` and **abstract UNIX sockets** stay reachable |
 | Capabilities | none | `--cap-drop ALL` | |
 | `no_new_privs` | on | bwrap | setuid/file caps inert |
 | Session / TTY | new session if `legacy_tiocsti≠0` | `--new-session` | mitigates `TIOCSTI` |
