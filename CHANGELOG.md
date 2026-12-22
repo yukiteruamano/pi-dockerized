@@ -5,6 +5,178 @@ Notable changes per release. The guard version is `GUARD_VERSION` in
 Releases up to 0.18.1 were `pi-dockerized`, a Docker wrapper around the same
 guard; their entries are kept below for history.
 
+## 0.2.4-solo-guard — guard 30
+
+Security-audit hardening (third round): the findings of the guard audit.
+Reinstall after pulling (`./autoinstall.sh --system` or `./install.sh --system`):
+the guard version changes to 30.
+
+### Fixed
+
+- **Shared vocabulary:** one canonical list of shell names, interpreters,
+  multi-call binaries, wrappers and deferred runners in `words.mjs` (`sudo`,
+  `doas`, `busybox` and `toybox` peel through `commandIndex`, `flock` and
+  `watch` through `runnerCommandIndex`); every layer imports it instead of
+  keeping its own copy, so `flock /tmp/l wipefs -a /dev/sda` is refused and
+  `xonsh`, `nu`, `tclsh`, `powershell`, `luajit` and `Rscript` are recognised
+  everywhere.
+- **Shell extraction:** substitution bodies that run a shell or interpreter
+  are queued; positional operator forms (`.e${1:0:0}nv`) normalize; glob
+  classes escape regex metacharacters; one `arithmeticEnd` in `lex.mjs`;
+  ANSI-C heredoc delimiters decode; `sh -c "$@"` through xargs/parallel is
+  not dynamic while `$0` as a command word is; echo-piped payloads count
+  against the nested scan cap; a `tee` heredoc owner is read from every
+  command of its segment.
+- **Interpreters:** `eval`/`exec` through `globalThis`, `builtins` and
+  `window`; Python triple-quoted strings; compound assignments become
+  dynamic; `execv`/`execl` keep the program path; awk piped code is analyzed
+  in its interpreter's language and stdin shells keep reading the printed
+  text; one shared `MAX_DYNAMIC` cap and blank-command predicate; a
+  positional awk program is taken only when no `-e` program was given.
+- **Destructive, dotenv and paths:** `cp`/`mv -t DIR` dotenv classification;
+  `destructive.allow_paths` symlinks resolved; `.pi`/`.agents` matching is
+  case-insensitive; more `parted` mutating verbs; deny-path `~user` and
+  quoted `~` fail closed; `git clean --no-force`; remote `rsync --delete`
+  destinations; one path normalizer (`scope.mjs` `piToolPath`,
+  `resolveWriteTarget`) and shared `guard-env` path validators.
+- **Policy and config:** `rule.off` applies to modelled tools and the
+  declared-command-tool `cwdField` question; a malformed `cwdField` is asked
+  about; `SPAWN_TOOLS` is derived from the tool models; `tool.command`
+  refuses modelled tool names; `0`, `false`, `"false"` and `"off"` all turn
+  off destructive-git hardening; duplicate catalog ids fail at load;
+  `balanced-excluded.json` is validated with warnings; a missing allow file
+  warns; the RegExp cache is bounded and `compile` reports skip reasons;
+  dead code removed (`localPaths`, the dead catalog branch, `FILE_TOOLS`).
+- **Budget and derived analysis:** invalid budget overrides keep the default
+  cap; a truncated derived result fails closed on its own.
+- **Extension and dialog:** one dialog per session key (concurrent calls wait
+  and re-check the session grant); control bytes stripped from dialog and
+  audit text; ask-path input guarded; `context.args` re-read after handlers;
+  the fail-closed audit entry uses the load-time policy mode.
+- **Audit, status and end-to-end check:** the audit reader uses the writer's
+  predicate and honours `PI_DOCKERIZED_AUDIT_FILE=off`; rotation keeps one
+  previous archive (`.1` → `.2`) and stops appending at twice the cap;
+  `--status` checks the log file; `--answer`/`--mode` validated; `--doctor`
+  reports an unreadable stdin; `--probe-audit` refuses any path outside the
+  scratch dir and any existing file; the audit summary read is guarded.
+- **Launcher, installers and scripts:** a `.git` gitdir/commondir is accepted
+  only inside the project or the top repository's own common git directory;
+  the config validator is required in the stage and fails closed;
+  `--explain`/`--rules` validate every config group; one `system.conf` parser
+  (`none` → `off`); p10k symlinks warned and masked; `add_git_ignore` failure
+  reported; `--json` validated after parsing; install/uninstall rollbacks;
+  `set -o pipefail` and kept backups; `ext-agent` validates `npm:` package
+  names and keeps dangling symlinks; `refresh-policies` validates
+  `policies/VERSION`, reads tar operands as options and rolls back on a
+  failing suite.
+- **CLIs:** `selftest` refuses unknown arguments (exit 2) and warns on an
+  unknown policy; `rules-cli` wraps failures as exit 1 and reads rules
+  through `ruleMeta()`; `explain-cli` accepts `--tool NAME`.
+
+## 0.2.3-solo-guard — guard 29
+
+Security-audit hardening (second round). Reinstall after pulling (`./autoinstall.sh
+--system` or `./install.sh --system`): the guard version changes to 29.
+
+### Fixed
+
+- **Backstops:** GNU sed `e`/`s///e` execution is refused (`backstop/sed-exec`)
+  and its `r`/`R` and attached `w`/`W` files are judged; `grep`/`rg` stop option
+  parsing at `--`; `${HOME}`/`${PWD}`/`file://localhost` `.npmrc` spellings and
+  `env`/`watch` environment dumps are caught; credential taint follows chained
+  assignments, `${!indirect}` and quoted `eval`; git long-option abbreviations,
+  `-c alias` destructive aliases, `git config` abbreviations, deferred runners,
+  `printf -v`/`read` `GIT_*` assignments and `submodule foreach` config are
+  refused; `git log --grep`/`-S` prose is no longer refused; glob matching is
+  linear and bounded (no regex stack overflow).
+- **Policy:** symlink resolution stays active with `agentHomeAliases`; `cwd "/"`
+  keeps resolving paths; reads after `cd` into protected directories are
+  re-judged; shell `.npmrc` symlinks, powershell patterns, bare `find *.pem`
+  roots, non-string modelled URLs, home-alias project paths and `/etc/hosts`
+  are fixed; sed checks, brace overflow and dequoted disk commands are wired.
+- **Destructive:** failed `cd` and `cd` in subshells/pipelines/conditionals no
+  longer hide root deletes; unresolved globs classify their literal prefix;
+  `find` narrowing is operator-aware and the cache exemption follows symlinks;
+  git aliases/abbreviations, `restore --pathspec-from-file`, `update-ref
+  --stdin`, `rsync -e n`, `chmod --reference` and `uv`/`poetry run` code-deletes
+  are handled; `parted`/`diskutil`/`wipefs` and podman global options fixed.
+- **Interpreters and awk/pipelines:** literal masking is language-aware again
+  (f-strings, templates, interpolation, regex literals, PHP `#`, `eval`
+  strings), `<<<` parsing is fixed, comments no longer hide calls, string
+  variables resolve by position with newline assignments, deno/python options,
+  here-string pipelines, dynamic evaluation, awk regex/stale env/line
+  continuations/printf `*` and deep parens, xargs/parallel option tables,
+  replacement-string dynamics and `env -S` are fixed.
+- **Shell/words:** `<<<` substitutions, ANSI-C heredoc delimiters, brace-expanded
+  script runs, brace overflow fail-closed and `{a..b}` ranges, heredoc consumer
+  detection, `cd --`, default-cwd sweeps, option `file://` URLs and sed script
+  helpers are fixed.
+- **Questions, scopes and site:** project-pi scoping follows symlinks; deny-path
+  cwd tracking handles failed `cd`, `pushd -n`/rotation and `>&`; brace ranges
+  and overflow fail closed; flock options and wrapper command position, strict
+  upload forms, URL schemes/percent-encoding/path symlinks and `null` site
+  floors are fixed.
+- **Wiring and launcher:** e2e-check only truncates an explicit `--probe-audit`
+  file; empty session ids never store session approvals; selftest verifies
+  allow/deny paths independently; `auditRedact` covers more forms; guard-env
+  rejects alias/symlink homes; out-of-project and in-project `commondir`s are
+  bound read-only, hidden roots and `hide=` are respected; agent-dir links are
+  collected recursively; `--diff` checks manifests and AGENTS.md symlinks;
+  empty `mount.ro=` is gone; attached `-e` clusters are refused; env quote
+  stripping is pair-aware; root staging is verified against `HEAD`; e2e receives
+  `--probe-audit`.
+
+## 0.2.2-solo-guard — guard 28
+
+Security-audit hardening. Reinstall after pulling (`./autoinstall.sh --system`
+or `./install.sh --system`): the guard version changes to 28.
+
+### Fixed
+
+- **Backstops:** `SECRET_PATH_RE` matches `<>@,` delimiters (`cat <auth.json`,
+  `curl -F file=@trust.json`); host paths whose spelling is normalized away
+  (`/run/../run/host/...`) are re-judged; home/root sweeps after `cd` and `/*`
+  globs are refused; absolute home `bin/`/`go/bin/` persistence paths are
+  caught; `chmod --recursive 777 /` and reordered/long `rm` flags hit
+  `backstop/system-destroy`; key material read by `vim`/`ex`/`ed`/`emacs` or
+  `curl file://…` is refused, as are `id_rsa_backup`-style copies; padded fork
+  bombs and credential taint across statements (`T=$(gh auth token); echo`)
+  are caught; clustered git flags are recognized; command-position-aware
+  `git config` and `printf` blanking, `.ssh/`-scoped `authorized_keys`, the
+  project's own absolute `.npmrc` and root glob sweeps are fixed.
+- **Destructive actions:** `**`/`/*//` delete targets, write-tool dotenv
+  overwrites through `@`/`file://`/symlinks/trailing slash, clustered git
+  flags, `find -exec` wrappers, and `wipefs --al`/`parted` stdin now ask or
+  are refused; `chmod -R go-rwx`, `cd` back into the project and code-delete
+  prose false positives are gone.
+- **Interpreters, awk, shell:** double-quoted escapes reach interpreter code
+  intact; silent command caps no longer hide a later command (they fail
+  closed through the analysis budget); heredoc/here-string code is analyzed
+  only for the interpreter that reads it; wrapper options with values are
+  skipped; `os.exec*`/`spawn*`, `getoutput`, backticks and language
+  interpolation are derived; `shell=True` lists are one shell string; awk
+  parentheses/redirections are evaluated; `$(( 1 << 2 ))` no longer parses as
+  a heredoc; heredoc quotes, line continuations, attached option arguments,
+  brace lists with operators and indirect heredoc script runs are caught;
+  appending data heredocs stays data.
+- **Configured paths, scopes and tools:** `secret.deny_paths` catches brace
+  lists, ANSI-C quoting, inline code with URLs and `pushd`/`popd`; URL scopes
+  compare explicit ports; `localPaths` truncation fails closed; `edit` checks
+  every path alias; `site.json` refuses a non-array `agentHomeAliases`.
+- **Wiring and audit:** strict session approvals are per session; reasons
+  shown in dialogs/refusals are redacted; `auditRedact` covers pass/pwd/key
+  assignments and tool-specific secrets; `--audit` fails on unreadable logs
+  and warns about malformed `--json` lines; the process hook's failure
+  refusal is tagged and audited; load warnings are redacted; the boot
+  self-test and status report honor the effective git hardening and guard
+  configuration; `--expect-version` needs a value.
+- **Launcher and installers:** `auto.conf` values are sanitized against
+  control-character config injection; out-of-project `.git` gitdirs are
+  bound read-only or the launch is refused; `-e`/`--extension` are refused;
+  agent-dir symlinks inside read-only entries are checked; user-mode support
+  files are manifest-covered; `--check`/`--diff` prefer installed copies;
+  preflight runs the self-test with the session's effective environment.
+
 ## 0.2.1-solo-guard — guard 27
 
 Security-audit hardening. Reinstall after pulling (`./autoinstall.sh --system`
